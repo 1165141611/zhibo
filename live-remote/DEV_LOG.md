@@ -48,6 +48,18 @@
      Studio One Mackie 报"没找到端口"。配置(注册表 `HKCU\Software\Tobias Erichsen\loopMIDI\Ports`)
      和 teVirtualMIDI 驱动其实都正常,**把 loopMIDI 进程退出重开一次即可自动重建两个端口**,
      然后重启 pc-service(它启动时才打开 MIDI 口),Studio One 一般会自动找回端口。
+   - **补充(2026-09-15,深挖)**:开机后"退出重开也不恢复"。黑盒排查结论:注册表配置/驱动
+     (teVirtualMIDI64 运行中)/会话/权限/环境变量/工作目录全部正常且与成功启动无差异;
+     开机后的坏状态下,**经 explorer 链路启动**(开机自启 Run 键、双击 exe、双击快捷方式、
+     bat 里 start)的 loopMIDI 实例"启动时恢复注册表已存端口"一步会**静默失败**(列表空、
+     无报错、事件日志无痕迹),而从命令行进程树启动则正常;折腾若干轮端口创建后 explorer
+     启动也会恢复正常(状态性问题,当场难稳定复现,与老记录"重启后**可能**出现"吻合)。
+     **关键事实:同一个"坏"实例里,手动在输入框填端口名点 `+` 补建是完全好用的**。
+     故正确修法不是重启,而是**缺哪个补哪个**:`fix_loopmidi.py`(自愈脚本,winmm 枚举缺失
+     端口 → 对 loopMIDI 窗口 WM_SETTEXT + BM_CLICK 程序化点 `+` 补建,带重试;loopMIDI 没
+     运行会先拉起),入口 **`restart_loopmidi.bat`**(与 run_server.bat 同目录)。开机后
+     列表空了 → 双击该 bat 即可;验证 = winmm 枚举出 `loopMIDI Port` + `MackieFB`。
+     (注:先前"点 ✕ 只缩托盘所以没真重启"的解释是错的,已推翻。)
 2. Studio One(打开工程)
 3. 双击 `run_server.bat`
 4. 手机开控制台
