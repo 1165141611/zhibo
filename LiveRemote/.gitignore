@@ -13,3 +13,6 @@
 .externalNativeBuild
 .cxx
 local.properties
+
+# WSOLA 对照向量(tools/gen_wsola_vectors.py 可再生)
+app/src/test/resources/wsola/

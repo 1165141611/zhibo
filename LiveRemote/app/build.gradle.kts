@@ -34,6 +34,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true   // EngineSelfTest 只在 debug 包生效
     }
 }
 

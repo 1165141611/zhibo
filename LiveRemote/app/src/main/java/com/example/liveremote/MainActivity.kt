@@ -3,6 +3,7 @@ package com.example.liveremote
 import android.media.AudioManager
 import android.os.Bundle
 import android.view.KeyEvent
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -25,39 +26,45 @@ import androidx.compose.foundation.layout.windowInsetsTopHeight
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.liveremote.model.Mode
+import com.example.liveremote.ui.components.BgmFabOverlay
 import com.example.liveremote.ui.components.TabQueueIcon
 import com.example.liveremote.ui.components.TabRemoteIcon
 import com.example.liveremote.ui.components.TabSingIcon
-import com.example.liveremote.ui.components.BgmFabOverlay
 import com.example.liveremote.ui.components.noRippleClick
+import com.example.liveremote.ui.components.rememberEnginePlayhead
+import com.example.liveremote.ui.components.rememberPlayhead
+import com.example.liveremote.ui.screens.ModeSelectScreen
 import com.example.liveremote.ui.screens.PickerSheet
 import com.example.liveremote.ui.screens.QueueScreen
 import com.example.liveremote.ui.screens.RemoteScreen
 import com.example.liveremote.ui.screens.SettingsScreen
 import com.example.liveremote.ui.screens.SingScreen
+import com.example.liveremote.ui.screens.SyncScreen
 import com.example.liveremote.ui.theme.C
 import com.example.liveremote.ui.theme.F
 import com.example.liveremote.ui.theme.LiveRemoteTheme
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val vm: RemoteViewModel by viewModels()
@@ -65,18 +72,51 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()   // 自绘状态栏/导航栏区域,由 Compose 用 WindowInsets 留白
-        setContent { LiveRemoteTheme { App(vm) } }
+        volumeControlStream = AudioManager.STREAM_MUSIC   // 音量键默认调媒体流(手机模式=本机伴奏)
+        setContent {
+            LiveRemoteTheme {
+                val mode by vm.mode.collectAsStateWithLifecycle()
+                if (mode == null) ModeSelectScreen(onPick = vm::setMode) else App(vm)
+            }
+        }
+        maybeRunEngineSelfTest(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        vm.onResume()   // 手机模式:回前台重查「通知使用权」与音乐 App 会话(用户可能刚去设置里授了权)
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        maybeRunEngineSelfTest(intent)
+    }
+
+    /** adb 触发的本地引擎无头自测(见 EngineSelfTest),仅 debug 包生效。 */
+    private fun maybeRunEngineSelfTest(intent: android.content.Intent?) {
+        if (!BuildConfig.DEBUG) return
+        if (intent?.action == com.example.liveremote.audio.EngineSelfTest.ACTION_PARAM) {
+            com.example.liveremote.audio.EngineSelfTest.param(this, intent.getStringExtra("set"), intent.getStringExtra("get"))
+            return
+        }
+        if (intent?.action != com.example.liveremote.audio.EngineSelfTest.ACTION) return
+        com.example.liveremote.audio.EngineSelfTest.run(
+            this,
+            intent.getStringExtra("dir") ?: "test",
+            intent.getIntExtra("key", 0),
+            intent.getIntExtra("secs", 60),
+        )
     }
 
     /**
-     * 音量键 → 伴奏音量:唱歌时(已连接且有当前曲)按键先正常调手机媒体音量(弹系统音量条),
+     * 音量键 → 伴奏音量(PC 模式):唱歌时(已连接且有当前曲)按键先正常调手机媒体音量(弹系统音量条),
      * 再把新的百分比经 WS 同步给电脑播放器,伴奏音量始终 = 手机媒体音量百分比。
-     * 空闲/未连接时不拦截,音量键保持系统默认行为。长按连发同样生效(onKeyDown 会重复回调)。
+     * 手机模式不拦截:媒体音量本身就是本机伴奏的音量(引擎增益固定 1.0)。
      */
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
             val st = vm.state.value
-            if (st.connected && st.hasSong) {
+            if (st.mode == Mode.PC && st.connected && st.hasSong) {
                 val am = getSystemService(AUDIO_SERVICE) as AudioManager
                 am.adjustStreamVolume(
                     AudioManager.STREAM_MUSIC,
@@ -97,24 +137,31 @@ private fun App(vm: RemoteViewModel) {
     val library by vm.library.collectAsStateWithLifecycle()
     val lyrics by vm.lyrics.collectAsStateWithLifecycle()
     val bgmAutoFollow by vm.bgmAutoFollow.collectAsStateWithLifecycle()
+    val sync by vm.sync.progress.collectAsStateWithLifecycle()
 
     var tab by rememberSaveable { mutableStateOf("sing") }
     var showSettings by remember { mutableStateOf(false) }
+    var showSync by remember { mutableStateOf(false) }
     var pickerOpen by remember { mutableStateOf(false) }
+    if (!st.hasRemoteTab && tab == "remote") tab = "sing"
 
     // Toast
     var toastMsg by remember { mutableStateOf<String?>(null) }
     var toastSeq by remember { mutableIntStateOf(0) }
     LaunchedEffectCollectToast(vm) { toastMsg = it; toastSeq++ }
     if (toastMsg != null) {
-        androidx.compose.runtime.LaunchedEffect(toastSeq) { delay(1600); toastMsg = null }
+        LaunchedEffect(toastSeq) { delay(1600); toastMsg = null }
     }
 
-    // 返回键:浮层(设置/点歌抽屉)开着先关浮层;否则两次返回才退出(2s 内第二次生效),防误触退到桌面。
-    val activity = androidx.compose.ui.platform.LocalContext.current as? ComponentActivity
+    // 有歌在台上 / 同步中 → 保持亮屏(手机模式伴奏就靠这台手机,别让它熄屏)
+    KeepScreenOn(st.hasSong || sync.running)
+
+    // 返回键:浮层(同步/设置/点歌抽屉)开着先关浮层;否则两次返回才退出(2s 内第二次生效),防误触退到桌面。
+    val activity = LocalContext.current as? ComponentActivity
     var lastBackAt by remember { mutableLongStateOf(0L) }
     BackHandler {
         when {
+            showSync -> showSync = false
             showSettings -> showSettings = false
             pickerOpen -> pickerOpen = false
             else -> {
@@ -129,9 +176,12 @@ private fun App(vm: RemoteViewModel) {
         }
     }
 
-    // 进度本地插值(时钟源=电脑播放器,每 ~500ms WS 推一次真实进度)。帧驱动、只在绘制作用域读取,
-    // 不再像老版那样每 50ms 重建全局 st 触发整树重组——那是卡顿主因。见 rememberPlayhead。
-    val playhead = com.example.liveremote.ui.components.rememberPlayhead(st.posMs, st.playing, st.durMs)
+    // 播放头:PC 模式=电脑播放器时钟经 WS ~500ms 回推 + 本地帧驱动插值驯化;
+    // 手机模式=本机引擎时钟,每帧直读。两者都只在绘制作用域读取(性能红线),切模式时重建。
+    val playhead = key(st.mode) {
+        if (st.isPhone) rememberEnginePlayhead(vm::positionMs, st.posMs, st.playing, st.durMs)
+        else rememberPlayhead(st.posMs, st.playing, st.durMs)
+    }
 
     val goPick = { tab = "queue"; pickerOpen = true }
 
@@ -139,7 +189,7 @@ private fun App(vm: RemoteViewModel) {
         Column(Modifier.fillMaxSize()) {
             // 状态栏留白(不与系统时间/电量重叠)
             Spacer(Modifier.fillMaxWidth().windowInsetsTopHeight(WindowInsets.statusBars))
-            AnimatedVisibility(!st.connected) { DisconnectedBanner() }
+            AnimatedVisibility(!st.isPhone && !st.connected) { DisconnectedBanner() }
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 when (tab) {
                     "sing" -> SingScreen(
@@ -147,6 +197,7 @@ private fun App(vm: RemoteViewModel) {
                         onOpenSettings = { showSettings = true },
                         onScene = vm::setScene, onKeyDelta = vm::keyDelta, onSeek = vm::seekDelta,
                         onPlayPause = vm::playPause, onToggleSource = vm::toggleVocal, onGoPick = goPick,
+                        onSaveKey = if (st.isPhone) vm::saveKeyAsDefault else null,
                     )
                     "queue" -> QueueScreen(
                         st = st, onOpenPicker = { pickerOpen = true }, onSkipNext = vm::playNext,
@@ -163,12 +214,13 @@ private fun App(vm: RemoteViewModel) {
                     )
                 }
             }
-            TabBar(tab) { tab = it }
+            TabBar(tab, showRemote = st.hasRemoteTab) { tab = it }
         }
 
-        // 悬浮 QQ音乐(除设置/抽屉外常驻,含遥控页——遥控页不再单列 QQ音乐控制区,统一走这枚悬浮球)
-        if (!showSettings && !pickerOpen) {
-            BgmFabOverlay(st, bgmAutoFollow, vm::bgmPrev, vm::bgmToggle, vm::bgmNext, vm::setVolume, vm::setBgmAutoFollow)
+        // 悬浮 QQ音乐(除设置/抽屉外常驻,含遥控页)。手机模式 compact:只剩联动开关(QQ音乐 在本机,走音频焦点)
+        if (!showSettings && !pickerOpen && !showSync) {
+            BgmFabOverlay(st, bgmAutoFollow, vm::bgmPrev, vm::bgmToggle, vm::bgmNext, vm::setVolume, vm::setBgmAutoFollow,
+                compact = st.isPhone, onGrant = vm::openBgmPermission)
         }
 
         // Toast
@@ -181,7 +233,7 @@ private fun App(vm: RemoteViewModel) {
             }
         }
 
-        // 点歌抽屉。每次打开重拉曲库:点歌次数在服务端随点随涨,只在连接时拉一次的话
+        // 点歌抽屉。每次打开重拉曲库:点歌次数随点随涨,只在连接时拉一次的话
         // 本场点过的歌次数/排序都是旧的,看着就"没按次数倒序"。
         if (pickerOpen) {
             LaunchedEffect(Unit) { vm.refreshLibrary() }
@@ -191,16 +243,41 @@ private fun App(vm: RemoteViewModel) {
         // 设置(全屏覆盖)
         if (showSettings) {
             SettingsScreen(
-                host = vm.currentHost(), connected = st.connected, onClose = { showSettings = false },
-                onConnect = { vm.connect(it); showSettings = false }, onDisconnect = vm::disconnect,
+                host = vm.currentHost(), connected = st.connected, mode = st.mode, localCount = library.size,
+                onClose = { showSettings = false },
+                onConnect = { vm.connect(it); if (!st.isPhone) showSettings = false }, onDisconnect = vm::disconnect,
+                onSetMode = { vm.setMode(it) },
+                onOpenSync = { showSync = true },
+            )
+        }
+
+        // 曲库同步(全屏覆盖,手机模式)
+        if (showSync) {
+            SyncScreen(
+                p = sync, host = vm.currentHost(), localCount = library.size, freeBytes = vm.localLibrary.freeBytes(),
+                onStart = { vm.sync.start(vm.currentHost()) }, onCancel = vm.sync::cancel,
+                onDeleteRemoved = { vm.sync.deleteRemoved(); vm.refreshLibrary() },
+                onClose = { showSync = false; vm.refreshLibrary() },
             )
         }
     }
 }
 
+/** 条件常亮:加/清 FLAG_KEEP_SCREEN_ON。 */
+@Composable
+private fun KeepScreenOn(on: Boolean) {
+    val activity = LocalContext.current as? ComponentActivity
+    DisposableEffect(on, activity) {
+        val w = activity?.window
+        if (on) w?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else w?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        onDispose { w?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+    }
+}
+
 @Composable
 private fun LaunchedEffectCollectToast(vm: RemoteViewModel, onMsg: (String) -> Unit) {
-    androidx.compose.runtime.LaunchedEffect(Unit) { vm.toast.collect { onMsg(it) } }
+    LaunchedEffect(Unit) { vm.toast.collect { onMsg(it) } }
 }
 
 @Composable
@@ -215,13 +292,13 @@ private fun DisconnectedBanner() {
 }
 
 @Composable
-private fun TabBar(current: String, onTab: (String) -> Unit) {
+private fun TabBar(current: String, showRemote: Boolean, onTab: (String) -> Unit) {
     Row(
         Modifier.fillMaxWidth().background(C.TabBar).navigationBarsPadding().padding(top = 7.dp, bottom = 4.dp),
     ) {
         TabItem("sing", "演唱", current, onTab) { c, s -> TabSingIcon(c, s) }
         TabItem("queue", "队列", current, onTab) { c, s -> TabQueueIcon(c, s) }
-        TabItem("remote", "遥控", current, onTab) { c, s -> TabRemoteIcon(c, s) }
+        if (showRemote) TabItem("remote", "遥控", current, onTab) { c, s -> TabRemoteIcon(c, s) }
     }
 }
 

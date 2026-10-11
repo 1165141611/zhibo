@@ -82,6 +82,24 @@ fun rememberPlayhead(posMs: Int, playing: Boolean, durMs: Int): State<Int> {
 }
 
 /**
+ * 手机直播模式的播放头:时钟源就是本机引擎,**每帧直接读** [clock](LocalEngine.positionMs,单调、本地、无传输抖动),
+ * 不需要驯化。[posMs] 只在 载入/seek/暂停 时由 LocalBackend 改,用来在暂停中刷新显示。
+ * 同样只应在绘制作用域 / derivedStateOf 里读返回的 State(性能红线不变)。
+ */
+@Composable
+fun rememberEnginePlayhead(clock: () -> Int, posMs: Int, playing: Boolean, durMs: Int): State<Int> {
+    val out = remember { mutableIntStateOf(posMs) }
+    val clk = rememberUpdatedState(clock)
+    LaunchedEffect(playing, durMs, posMs) {
+        fun clampV(v: Int) = if (durMs > 0) v.coerceIn(0, durMs) else v.coerceAtLeast(0)
+        out.intValue = clampV(clk.value())
+        if (!playing) return@LaunchedEffect
+        while (true) withFrameMillis { out.intValue = clampV(clk.value()) }
+    }
+    return out
+}
+
+/**
  * 帧驱动的平滑进度条。[progress] 在**绘制作用域**内被调用(通常读 [rememberPlayhead] 的 State),
  * 因此进度随帧平滑推进却只重绘自身、不引发重组。
  */

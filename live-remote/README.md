@@ -106,7 +106,14 @@ pc-service 现在也是**电脑端 K歌中枢**(总体方案见根 [`../KARAOKE_
 ### K歌 API(手机点歌/控制 · 阶段②-2,已接入)
 pc-service 把播放器 IPC 接进 WebSocket,并加曲库列表/点歌队列(供手机 App)。
 
-- **`GET /library`** → `{count, songs:[{mid,title,artist}]}`(曲库列表,供点歌页;曲库变化时 WS 会推状态,手机重拉)。
+- **`GET /library`** → `{count, songs:[{mid,title,artist,plays,key}]}`(曲库列表,供点歌页;曲库变化时 WS 会推状态,手机重拉;`key`=每曲默认调,2026-10-11 加)。
+- **手机直播模式曲库下发(2026-10-11,`phone_sync.py`,在 StaticFiles 挂载前注册)**:
+  - **`GET /library/manifest`** → `{version, count, songs:[{mid,title,artist,key,plays,has_notes,acc_size,acc_mtime,vocal_size,vocal_mtime,lyr_mtime}]}`
+    (缺任一 PCM 的歌不列;手机据尺寸/mtime 增量同步)。
+  - **`GET /song/{mid}/pcm/{acc|vocal}`** → 伴奏/原唱 **明文 PCM**(s16le 立体声 44100):`StreamingResponse` 包同步生成器**边读边解 XOR**
+    (1 MiB 块、Python 大整数整块异或 ≥150 MB/s,密钥相位=绝对偏移%256,**密钥不出 PC**),支持 `Range: bytes=S-[E]`(206 + `Content-Range`,
+    416 越界),`Accept-Ranges/Content-Length` 齐全。两条路由都是同步 `def`,FastAPI 跑线程池,不堵事件循环。
+    手机 140 首 ≈ 17 GB 不压缩直传;**别边直播边同步**(与播放器同盘争 IO)。
 - **`GET /song/{mid}/karaoke`** → `{mid, lines:[{start,end,chars:[{text,start,dur}]}], notes:[{start,dur,pitch}], chorus:[[s,e]...]}`
   (某首歌的**逐字歌词**(QRC 解析,绝对 ms)+ **音高线**(`.note`,pitch 归一化 0..1),供**演唱页卡拉OK渲染**;
   手机在正唱歌切换时拉一次。解析见 `karaoke_data.py`,复用 `tripledes`(不引 numpy),按 mid 缓存;支持 WeSing

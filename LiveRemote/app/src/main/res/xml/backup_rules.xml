@@ -6,6 +6,8 @@
    See https://developer.android.com/about/versions/12/backup-restore
 -->
 <full-backup-content>
+    <!-- 手机直播模式的本地曲库(~17 GB 裸 PCM)不进自动备份 -->
+    <exclude domain="external" path="library"/>
     <!--
    <include domain="sharedpref" path="."/>
    <exclude domain="sharedpref" path="device.xml"/>

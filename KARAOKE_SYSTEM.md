@@ -185,6 +185,21 @@ brief([`LiveRemote/UI_DESIGN.md`](LiveRemote/UI_DESIGN.md),已作历史 brief �
 - **待做**:第④步进一步端到端联调 + 直播绿幕接入细化;手机端持续打磨(新增的音准线开关等改动需重打 APK)。
   **第①②③步(曲库导入器 + 播放器托管 + 音频控制/队列 WS API + 原生 App)均已完成。**
 
+### 手机直播拓扑(2026-10-11 新增,与上面的 PC 中枢拓扑并存)
+
+```
+伴奏手机(LiveRemote 手机直播模式,前台全屏)          推流手机(抖音)
+ ├─ LocalEngine:mmap 明文 PCM → WSOLA 变调 → AudioTrack ─AUX─→ 声卡 ─→ 推流手机麦输入
+ ├─ 本地队列(语义同 pc-service)+ 本地曲库(同步自 PC)
+ ├─ 演唱页歌词/音准线:引擎时钟每帧直读(主播自己看;观众看不到歌词)
+ └─ BGM:本机 QQ音乐,经媒体会话直控(需通知使用权;QQ音乐 不理会音频焦点,焦点只作辅助):开唱 pause,停唱 2s 后 play
+            ▲ 同步曲库(开播前,LAN HTTP,~17 GB 不压缩)
+pc-service phone_sync.py:/library/manifest + /song/{mid}/pcm/{acc|vocal}(边读边解 XOR,Range 续传)
+```
+决策:两台手机;明文直传、密钥不出 PC;变调 Kotlin 移植 audiotsm WSOLA(与 PC 同算法同音色,无 NDK);
+BGM 媒体会话直控(焦点方案真机证明对 QQ音乐 无效,已改)。详见 [LiveRemote/README.md](LiveRemote/README.md)「手机直播模式」。
+性能红线同样适用:`rememberEnginePlayhead` 仍只在绘制作用域读。2026-10-11 真机全部验证通过(引擎/同步/本地点歌/BGM 联动)。
+
 ## 八、关键事实速查
 
 - Python:`C:\Users\11651\AppData\Local\Programs\Python\Python313\python.exe`(PATH 里的是 Store 占位版,不能用)。

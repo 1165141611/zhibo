@@ -12,6 +12,7 @@ import os
 import sys
 import time
 
+from fastapi import Header
 from fastapi.responses import JSONResponse, StreamingResponse
 
 import config
@@ -124,7 +125,7 @@ def register(app):
         return build_manifest()
 
     @app.get("/song/{mid}/pcm/{track}")
-    def get_pcm(mid: str, track: str, range: str = None):  # noqa: A002
+    def get_pcm(mid: str, track: str, range: str = Header(None)):  # noqa: A002  Range 请求头
         suffix = _TRACKS.get(track)
         if suffix is None or mid not in library.manifest():
             return JSONResponse({"error": "not found"}, status_code=404)

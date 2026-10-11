@@ -1173,3 +1173,48 @@ live 预览、松手/选色 `save=True` 存盘。`_STYLE_KEYS`(歌单/歌词 8 �
 **验证(无声 headless)**:①新旧重采样 7 档升降调 × 40 随机块(含跨块余量/空块)数值 allclose;
 ②AudioEngine 升 2 半音端到端:主频 494.0Hz(期望 493.9)、时长 5.98s/6s、最大样本跳变 0.035、
 中段零丢块。作者试听待直播实测。
+
+## 二十五、手机直播模式:曲库下发 + 手机本地播放(2026-10-11)
+
+**背景**:作者准备改用手机声卡直播(伴奏手机 AUX 进声卡、另一台手机抖音推流),但 App 要保留电脑直播模式。
+决策(作者定):两台手机(App 全屏前台跑,免前台服务/悬浮窗);曲库**不压缩**明文 PCM 直传(手机 80 GB 空);
+变调用 **Kotlin 移植 audiotsm WSOLA**(本机无 NDK/CMake);BGM 联动先音频焦点、按需再加媒体会话。
+已知取舍:手机直播观众看不到歌词(抖音推摄像头画面),歌词/音准线只给主播。
+
+**pc-service 侧(本节)**:新增 `phone_sync.py`,`register(app)` 在 `app.mount("/", StaticFiles…)` 之前调。
+1. `GET /library/manifest`:`library.manifest()` + 四件套 `os.stat`,输出尺寸/mtime 供手机增量比对;缺 PCM 的不列。
+2. `GET /song/{mid}/pcm/{acc|vocal}`:`StreamingResponse(同步生成器)`——Starlette 自动 `iterate_in_threadpool`,磁盘 IO 不碰事件循环
+   (项目红线)。解密用 **Python 大整数整块 XOR**(`int.from_bytes(buf) ^ ks_int`,1 MiB 块是 256 倍数→块内相位恒定,
+   起点相位 `start % 256`),裸生成器 155 MB/s、本机 HTTP 300 MB/s,WiFi 才是瓶颈;不引 numpy。Range 单段 `bytes=S-[E]`/`bytes=-N`,
+   多段退化整文件,S≥size→416。**坑**:路由参数 `range: str = None` 会被 FastAPI 当查询参数,必须 `Header(None)` 才读请求头。
+3. `/library` 顺手加 `key`。
+验证:TestClient 跨块边界/开放区间/416/404 + 整文件与 `assets.load_pcm`(numpy)逐字节一致;重启正式服务后 curl 206/Content-Range 复核。
+
+**手机侧**:后端抽象(`KaraokeBackend` / `RemoteBackend` / `LocalBackend`)、本地曲库与同步、Kotlin 音频引擎、音频焦点联动,
+全部细节见 [LiveRemote/README.md「手机直播模式」](../LiveRemote/README.md)。要点:
+- WSOLA 移植用 PC audiotsm 生成对照向量(`LiveRemote/tools/gen_wsola_vectors.py`,monkey-patch `convert_frame` 记逐跳 argmax),
+  JVM 单测逐跳 delta 全等、输出 |diff|<1e-3。**发现**:WSOLA 的 delta 均值并不≈512——每跳理想 delta = 上跳 + 512 − H,会被推到 [0,1024]
+  边界再按信号周期回跳(慢放偏 1024、快放偏 0),是有界常偏(≤11.6 ms)而非漂移;时钟公式 `base + (H−512) + o·factor·H/512` 据此只保证
+  "不累积",PC 端 `base+out` 的截断累积漂移(+7 调 4 分钟约 0.5 s)在手机端不复现。
+- 引擎拉模型:输出不够才喂恰好一跳,PC 推模型的 rbuf 无界增长问题随之消失(PC 端暂不改,切调/seek 会清)。
+
+**真机验证(同日下午,vivo V2408A / Android 16,uiautomator 驱动)**:引擎自测各调式/切轨/seek/暂停正常,作者试听 −2 调与原调音质 OK;
+实测输出延迟 130–147 ms(默认值由 50 改 130);PC 模式回归全通;140 首 13.2 GB 同步约 7 分钟、续传正确;本地点歌/队列/切歌/默认调/焦点联动全通。
+揪出两个 bug:①`LocalBackend.publish { copy(queue = queue.toList()) }` 的 `queue` 被 lambda 接收者 `AppState.queue` 遮蔽,拷的是旧队列
+→ 队列页永远"队列空了"(点歌次数却在涨);后端字段改名 `pending`。**教训:带接收者的 lambda 里引用外层同名字段必须加 `this@Xxx.`**。
+②歌尾瞬间切轨:新代 `outTotal` 只剩几帧,AudioTrack head 永远追不上 written,排空死等 → playing 卡 true、ended 不触发;加"剩余帧时长 + 600 ms"超时,
+结束后位置钉在歌尾(`endedFlag`)。另:PC 模式回归时服务端 `k_pos` 一度不前进(播放器侧,与本次改动无关,后续复测已前进)。
+③**音频焦点联动对 QQ音乐 无效**:`dumpsys audio` 焦点栈显示我们拿到 GAIN_TRANSIENT、QQ音乐 条目 `loss: LOSS_TRANSIENT notified: true`,
+但 `dumpsys media_session` 里它仍 PLAYING——QQ音乐 不响应瞬时焦点丢失。改为**媒体会话直控**(`NotificationListenerService` 空实现当权限锚点 +
+`MediaSessionManager.getActiveSessions` 挑 QQ音乐 的 `MediaController`,有方向 pause/play/next/prev,焦点保留作辅助),与 PC 端 SMTC 方案同构。
+授权用 `cmd notification allow_listener com.example.liveremote/.bgm.BgmSessionListener`(写全限定类名的写法在 vivo 上不生效)。
+验证:QQ音乐 PLAYING → App 开唱 → PAUSED;停唱 2 s → PLAYING;缓冲内再开唱不恢复;QQ音乐 本未播放则不动它(`wasPlaying=false → noop`)。
+④**vivo 分应用音量逆向 → BGM 音量联动**(作者提出"系统能单独调 QQ音乐 音量,App 能不能也调")。排查链:`settings list system` 发现
+`app_individual_mediavol_saved_string=VIVO_MEDIA_VOL_INDIVIDUAL:…com.tencent.qqmusic=2;…`(面板拖动会改它,但**外部写入不生效**,只是持久化);
+`dumpsys audio/media.*` 看不到实时值;拉 `vivo-media.jar` 解析 dex 字符串表找到 `VivoAudioVolumePolicy.setMediaVolumeForApp /
+setAppMediaVolToNative "appMediaVol_" / setParameters_VolumeAdjusterEvent`,再拉 `SystemUIPlugin.apk` 证实音量面板 `VivoVolumeDialogImpl`
+用 `AudioManager.setParameters` + 前缀 `appMediaVol_`。App 加 `MODIFY_AUDIO_SETTINGS` + adb 探针 `AUDIO_PARAM` 实测
+`setParameters("appMediaVol_com.tencent.qqmusic=N")` 立即改声音、设置字串同步变;量程 0–15(作者确认 15 最大、0 静音;系统面板滑块不随之动)。
+`getParameters` 读不到(返回空),改读设置字串 + `ContentObserver`。据此做 `BgmAppVolume`:面板滑块、开唱 0.7 s 渐降→暂停、停唱 2 s 后
+播放→渐升、prefs 兜底恢复。**坑**:adb `settings put` 的值含 `;` 必须整体加引号,否则手机 shell 当命令分隔符把设置截断(已复原)。
+

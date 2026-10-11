@@ -9,9 +9,13 @@ data class Song(
     val plays: Int = 0,      // 点歌次数(pc-service 记录);点歌列表默认按它倒序
 )
 
-/** App 全局状态。由 pc-service 的 WS `state` 消息 + 本地 UI 聚合。字段映射见 UI_SPEC.md 第四节。 */
+/** 直播模式:PC=遥控电脑播放器(原有);PHONE=手机本机播放伴奏(2026-10 新增,曲库先从电脑同步)。 */
+enum class Mode { PC, PHONE }
+
+/** App 全局状态。PC 模式由 pc-service 的 WS `state` 消息归约;手机模式由本地引擎/队列产生。字段映射见 UI_SPEC.md 第四节。 */
 data class AppState(
-    val connected: Boolean = false,
+    val mode: Mode = Mode.PC,
+    val connected: Boolean = false,   // PC:WS 已连;PHONE:恒 true(无链路可断,横幅/状态点零改动)
     // —— 正在唱 ——
     val hasSong: Boolean = false,
     val nowMid: String = "",
@@ -34,6 +38,9 @@ data class AppState(
     val bgmArtist: String = "",
     val bgmPos: Int = 0,           // 秒
     val bgmDur: Int = 0,           // 秒
+    val bgmSession: Boolean = false, // 手机模式:已授通知使用权且找到本机音乐 App 会话(可直控)
+    val bgmGranted: Boolean = false, // 手机模式:通知使用权已授
+    val bgmAppVolume: Boolean = false, // 手机模式:本机支持分应用音量(vivo),BGM 面板显示音量滑块
     // —— 窗口 ——
     val studioVisible: Boolean = true,
     val playerVisible: Boolean = false,
@@ -48,6 +55,11 @@ data class AppState(
         else -> "$key"
     }
     val sourceLabel: String get() = if (vocal) "原唱" else "伴奏"
+    val isPhone: Boolean get() = mode == Mode.PHONE
+    /** 能力标志:声卡场景/遥控页/BGM 传输控制(上下首·音量)都只在 PC 模式有。 */
+    val hasScenes: Boolean get() = !isPhone
+    val hasRemoteTab: Boolean get() = !isPhone
+    val hasBgmTransport: Boolean get() = !isPhone || bgmSession
     /** BGM 只读展示行:`歌名 - 歌手  0:43 / 4:27`。 */
     val bgmNowLine: String get() {
         val name = listOf(bgmTitle, bgmArtist).filter { it.isNotBlank() }.joinToString(" - ")

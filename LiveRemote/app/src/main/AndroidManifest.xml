@@ -2,6 +2,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 手机直播模式:AudioManager.setParameters(vivo 分应用音量)需要;普通权限,安装即授 -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
 
     <application
         android:allowBackup="true"
@@ -24,6 +26,16 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- 手机直播模式 BGM 直控的权限锚点:授「通知使用权」后才能读其它 App 的媒体会话(控制本机 QQ音乐) -->
+        <service
+            android:name=".bgm.BgmSessionListener"
+            android:exported="true"
+            android:label="LiveRemote 背景音乐联动"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
     </application>
 
 </manifest>

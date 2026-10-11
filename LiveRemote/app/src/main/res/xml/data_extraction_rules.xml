@@ -5,6 +5,8 @@
 -->
 <data-extraction-rules>
     <cloud-backup>
+        <!-- 手机直播模式的本地曲库(~17 GB 裸 PCM)不进云备份 -->
+        <exclude domain="external" path="library"/>
         <!-- TODO: Use <include> and <exclude> to control what is backed up.
         <include .../>
         <exclude .../>

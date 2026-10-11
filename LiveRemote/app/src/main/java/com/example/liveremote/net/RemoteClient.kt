@@ -5,6 +5,7 @@ import com.example.liveremote.model.LyricLine
 import com.example.liveremote.model.Note
 import com.example.liveremote.model.Song
 import com.example.liveremote.model.SongLyrics
+import com.example.liveremote.model.parseKaraokeJson
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -129,23 +130,7 @@ class RemoteClient(
             http.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
                 val body = resp.body?.string() ?: return null
-                val j = JSONObject(body)
-                val la = j.optJSONArray("lines") ?: JSONArray()
-                val lines = (0 until la.length()).map { i ->
-                    val lo = la.getJSONObject(i)
-                    val ca = lo.optJSONArray("chars") ?: JSONArray()
-                    val chars = (0 until ca.length()).map { c ->
-                        val co = ca.getJSONObject(c)
-                        LyricChar(co.optString("text"), co.optInt("start"), co.optInt("dur"))
-                    }
-                    LyricLine(lo.optInt("start"), lo.optInt("end"), chars)
-                }
-                val na = j.optJSONArray("notes") ?: JSONArray()
-                val notes = (0 until na.length()).map { i ->
-                    val no = na.getJSONObject(i)
-                    Note(no.optInt("start"), no.optInt("dur"), no.optDouble("pitch").toFloat())
-                }
-                SongLyrics(mid, lines, notes)
+                parseKaraokeJson(mid, body)
             }
         } catch (_: Exception) { null }
     }

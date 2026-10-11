@@ -7,6 +7,8 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -63,6 +65,7 @@ fun SingScreen(
     onPlayPause: () -> Unit,
     onToggleSource: () -> Unit,
     onGoPick: () -> Unit,
+    onSaveKey: (() -> Unit)? = null,   // 手机模式:长按调式胶囊把当前调存为这首的默认调
 ) {
     // 无歌(队列唱完/空闲)时**不整页替换**:布局保持,声卡快切与悬浮 BGM 照常可用,
     // 只禁用演唱相关控件、把歌词舞台换成"去点歌"引导。
@@ -85,7 +88,8 @@ fun SingScreen(
                 }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Box(Modifier.size(11.dp).clip(CircleShape).background(connColor(st.connected)).noRippleClick { onOpenSettings() })
-                    Pill(st.keyLabel, accent = active, modifier = Modifier.alpha(if (active) 1f else 0.4f))  // 原调:纯标签
+                    Pill(st.keyLabel, accent = active, modifier = Modifier.alpha(if (active) 1f else 0.4f)
+                        .then(if (onSaveKey != null && active) Modifier.pointerInput(Unit) { detectTapGestures(onLongPress = { onSaveKey() }) } else Modifier))
                     // 原唱/伴奏:可点切换。青底+青边+切换箭头,凸显它可点,与左侧"原调"标签区分。
                     Row(
                         Modifier.alpha(if (active) 1f else 0.4f)
@@ -133,8 +137,8 @@ private fun ControlBar(
     onPlayPause: () -> Unit,
 ) {
     Column(Modifier.fillMaxWidth().background(C.ControlBarBg).padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 14.dp)) {
-        // 声卡场景快切行
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 9.dp)) {
+        // 声卡场景快切行(手机直播模式没有声卡 MIDI,整行隐藏)
+        if (st.hasScenes) Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 9.dp)) {
             Text("声卡", color = C.TextFaint, fontSize = F.micro, fontWeight = FontWeight.Bold)
             Row(Modifier.padding(start = 6.dp).weight(1f), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 SCENES.forEach { (id, name) ->

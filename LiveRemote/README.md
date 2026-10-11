@@ -1,7 +1,10 @@
 # LiveRemote —— 直播K歌手机端(原生 Kotlin / Jetpack Compose)
 
-直播K歌系统的**手机歌房遥控台**。局域网连 PC 中枢(pc-service),给**主播本人**看卡拉OK逐字字幕+音准线、
-点歌管队列、切声卡场景、控 QQ音乐 背景音乐。人可以离开电脑。
+直播K歌系统的**手机歌房遥控台**,**两种模式**(首启选择,设置页可切):
+- **电脑直播**(原有):局域网连 PC 中枢(pc-service),给**主播本人**看卡拉OK逐字字幕+音准线、
+  点歌管队列、切声卡场景、控 QQ音乐 背景音乐。人可以离开电脑。
+- **手机直播**(2026-10-11 新增):**本机播放伴奏**(AUX 进声卡,另一台手机开抖音推流),曲库先从电脑同步到本机,
+  之后可离线独立点歌/播放;歌词+音准线由本机引擎时钟驱动;BGM 联动用本机 QQ音乐(音频焦点)。见下「手机直播模式」。
 
 > 属于 `zhibo` 直播项目子项目。总览见 [../README.md](../README.md);跨项目规则见 [../CLAUDE.md](../CLAUDE.md)。
 > 整合大方案见根 [`../KARAOKE_SYSTEM.md`](../KARAOKE_SYSTEM.md);配套 PC 端在 [`../live-remote/`](../live-remote/)。
@@ -12,8 +15,8 @@
 
 1. **演唱**(默认):卡拉OK逐字字幕 + 音准线(Compose Canvas)+ 控制条(声卡快切/步进步退/升降调/音源)。
 2. **队列**(含点歌):演唱中卡片(切下一首)+ 点歌按钮(→ 底部选歌抽屉)+ 长按拖动重排的等待队列。
-3. **遥控**:声卡场景(**只留「归位」**,场景切换在演唱页)+ **自动切镜运镜**(开关 + 主镜头放大滑块,
-   开自动时滑块禁用;关闭时切回主机、可数字放大远近)+ 窗口开关(Studio One / 滚动歌单 / **悬浮绿幕**(=K歌播放器窗,2026-08-06 由"K歌歌词"改名)/ 音准线 / 礼物菜单)。
+3. **遥控**(仅电脑直播模式):声卡场景(**只留「归位」**,场景切换在演唱页)+ 窗口开关(Studio One / 滚动歌单 /
+   **悬浮绿幕**(=K歌播放器窗,2026-08-06 由"K歌歌词"改名)/ 音准线 / 礼物菜单)。(原"自动切镜运镜"区已随 OBS 链路于 2026-07-23 移除。)
    QQ音乐 背景音乐**不再单列控制区**,改由常驻悬浮球统一承载(见下),避免同页两处重复。
 - 全局:可拖动的**悬浮 QQ音乐迷你控制台**(现三页签**含遥控页**均常驻)、连接状态点/重连横幅、设置页(填电脑 IP)。
 
@@ -27,17 +30,90 @@ WebSocket 客户端连 pc-service(`ws://<电脑IP>:8765/ws`),曲库走 `GET /lib
 > 手机版 WeSing 上)对应的是"手机跑 K歌"的老路线;新架构下 K歌伴奏/歌词由 PC karaoke-player 出,
 > 手机只当主播的控制+看词屏,故改全屏原生。scrcpy 就绪门槛等旧逻辑一并移除。
 
+## 手机直播模式(2026-10-11)
+
+**场景**:手机声卡直播——一台手机跑本 App 放伴奏(3.5mm/USB-C **有线** AUX 进声卡;蓝牙延迟会让歌词超前),另一台手机开抖音推流。
+电脑不在现场也能用:曲库事先同步到本机。**取舍**:抖音推的是摄像头画面,**观众看不到歌词**,歌词/音准线只给主播自己看(提词器)。
+
+**架构(后端抽象)**:UI 不变,`RemoteViewModel` 变薄门面,按模式持有一个 `backend/KaraokeBackend`:
+- `RemoteBackend` = 原 ViewModel 主体原样搬入(WS/归约/乐观锁/全部指令),PC 专有指令(场景/窗口/BGM 传输/连接)不进接口,
+  门面用 `as? RemoteBackend` 转发;手机模式下相应 UI 隐藏(遥控页签、演唱页声卡行、断线横幅、BGM 面板的上下首/音量)。
+- `LocalBackend` = `audio/LocalEngine` + `local/LocalLibrary` + 本地队列。**队列语义镜像 pc-service**:点歌空闲时载入暂停不自动开唱、
+  ⏭=载入并播、唱完→下一首载入暂停/清空、载歌下发默认调(本地覆盖 `key_<mid>` 优先,否则 PC 清单 `key`)。`connected` 恒 true。
+  长按演唱页调式胶囊 = 把当前调存为这首默认调。
+- `AppState.mode` + `isPhone/hasScenes/hasRemoteTab/hasBgmTransport` 能力标志;模式存 `cfg.mode`(`pc|phone`),null → `ModeSelectScreen`。
+
+**本地曲库** `local/LocalLibrary`:`<外部私有目录>/library/<mid>/{acc.pcm, vocal.pcm, karaoke.json, meta.json}`。PCM 为**明文** s16le 立体声
+44100(pc-service 下发时边读边解 XOR,**密钥不出 PC**);`karaoke.json` 就是 `/song/{mid}/karaoke` 的原文(共用 `model/LyricsJson.parseKaraokeJson`);
+`meta.json` 最后写=完整标记,含 PC 侧 `acc_size/acc_mtime/vocal_*/lyr_mtime` 供增量比对。点歌次数/调式覆盖在 SharedPreferences `local_lib`;
+**点歌次数手机端独立从 0 计、不与 PC 同步**(作者定,2026-10-11;`plays_seed` 只是快照不参与计数)。
+**卸载/清数据即清空**(重同步≈10 分钟);`backup_rules`/`data_extraction_rules` 已排除该目录。
+
+**同步** `sync/SyncManager` + `SyncScreen`(设置页「同步曲库 →」):拉 `/library/manifest` → 逐歌比对 → 单连接顺序下载 `/song/{mid}/pcm/{acc|vocal}`
+(`.part` + `.part.json{size,mtime}`,`Range: bytes=N-` 续传,收 200 则重来;长度校验后 rename)+ `karaoke.json` → 写 meta。取消保留 .part;
+PC 已删的歌只列出、按钮删;同步前查空间。140 首 ≈ 17 GB,WiFi 20–40 MB/s ≈ 8–15 分钟。**开播前同步完**,别边直播边同步。
+
+**音频引擎** `audio/`(纯 Kotlin,无 NDK):
+- `Wsola.kt` 逐跳等价移植 Python audiotsm WSOLA(`L=1024,S=512,tolerance=512`,周期 Hann,`H=int(512*speed)` 保留截断语义,**逐声道独立 delta 搜索**),
+  线性缓冲+arraycopy 平移替代环形缓冲;`Resampler.kt` 逐行移植 PC `audio_engine.py` 的向量化线性插值;`PitchPipeline.kt` **拉模型**
+  (输出不够才喂恰好一跳,余量有界;PC 的推模型 rbuf 会随截断误差无限增长)。`semi==0` 直通。
+- `PcmSource.kt`:两轨 **mmap**(`FileChannel.map`),不进 Java 堆;切轨=换引用;越界补零。
+- `LocalEngine.kt`:一条生产者线程独占 `AudioTrack`(MODE_STREAM / float / 300 ms 缓冲 / 阻塞 write 自然限速),控制线程只改 `gen/base/semi/vocal/playing`,
+  生产者见 gen 变化 `pause+flush` 重建管线(切调/seek/切轨=当前输出位置硬切,同 PC)。**不申请、不响应音频焦点**(App 抢焦点是为了让 QQ音乐 暂停,伴奏绝不因焦点丢失而停)。
+  播完:全部写出后等混音器排空再发 `onEnded`,**排空等待有超时**(剩余帧时长 + 600 ms;歌尾瞬间切轨时新代只剩几帧,head 可能永远追不上
+  written,不设超时会 playing 卡 true 不触发 ended——2026-10-11 真机踩坑);结束后位置钉在歌尾(`endedFlag`),再按播放从头来(同 PC)。
+- **位置时钟(修掉 PC 端歌词超前漂移)**:`srcFrame(o) = base + (H−512) + o·factor·H/512`,o=本代混音器已消费帧(`playbackHeadPosition−headBase`)−输出延迟
+  (默认 130 ms = vivo V2408A 实测 `getTimestamp` 130–147 ms,播放中每秒 EMA 校正)。残差=WSOLA 对齐偏移 ∈ ±512 帧(≤11.6 ms),随调式有恒定偏向但**有界不累积**(PC 的 `base+out` 会累积到 0.5 s)。
+  **注意自测里"相对墙钟的漂移"是预期的**:`int(512·speed)` 截断让音频本身慢 0.1–0.2%(−2 调 ≈ −1.2 ms/s、+7 调 ≈ −2.2 ms/s),时钟跟音频不跟墙钟。
+- 播放头:`rememberEnginePlayhead(clock,…)` 每帧直读引擎时钟,无需驯化;仍只在绘制作用域读(性能红线不变)。音量键不拦截,媒体音量即伴奏音量(增益 1.0)。
+- 有歌在台上/同步中 `FLAG_KEEP_SCREEN_ON`。
+
+**BGM 联动**(手机模式,`bgm/`):**主路径是媒体会话直控**——实测 QQ音乐 对音频焦点的 `LOSS_TRANSIENT` 不理会(焦点栈显示已通知、
+会话仍 PLAYING,2026-10-11 vivo V2408A),与 PC 端"媒体键不可靠 → SMTC 会话有方向控制"同一结论。
+- `BgmSessionListener`:空实现的 `NotificationListenerService`,只作权限锚点——用户授「通知使用权」后 App 才能
+  `MediaSessionManager.getActiveSessions` 读到其它 App 的会话。授权入口在 BGM 悬浮面板「去授权」(跳系统设置),回前台 `onResume` 自动重查;
+  调试机可 `adb shell cmd notification allow_listener com.example.liveremote/.bgm.BgmSessionListener`。
+- `BgmMediaControl`:按 `MUSIC_PACKAGES`(QQ音乐 优先,网易云/酷狗/酷我备选,否则任一有播放态的会话)挑 `MediaController`,
+  提供有方向 `pauseIfPlaying/play/pause/next/prev` + 歌名/播放态回读(`registerCallback`),状态经 `LocalBackend.setBgmSession` 进 `AppState`
+  (`bgmSession/bgmGranted/bgmPlaying/bgmTitle/bgmArtist`),悬浮面板因此能显示"小行迹 - 赵雷"并有上/下一首。
+- `BgmFocusLinker`:开唱 → 申请 `AUDIOFOCUS_GAIN_TRANSIENT`(辅助,对守规矩的播放器仍有效)+ `pauseIfPlaying()` 记"是我们暂停的";
+  停唱 2 s 后 → 释放焦点 + 仅当是我们暂停的才 `play()`;缓冲内再开唱取消恢复;手动操作悬浮球 `userTookOver()` 忘掉记账。
+  焦点丢失回调故意忽略。ViewModel 的 `interlockBgm` 边沿检测两模式共用,PHONE 分支转给 linker。
+- 真机验证:开唱 QQ音乐 立即 PAUSED,停唱约 2 s 后 PLAYING,缓冲内再开唱不恢复、再停唱才恢复;QQ音乐 本来没播则全程不动它。
+- **BGM 音量(vivo 分应用音量,`BgmAppVolume`,2026-10-11 逆向)**:Android 标准 API 无按 App 调音量,但 vivo 系统音量面板
+  (`SystemUIPlugin` 的 `VivoVolumeDialogImpl`)就是用**公开 API** `AudioManager.setParameters("appMediaVol_<包名>=<0..15>")` 下发的,
+  由 `vivo-media.jar` 的 `VivoAudioVolumePolicy.setMediaVolumeForApp` 接收并持久化到 `Settings.System.app_individual_mediavol_saved_string`
+  (`VIVO_MEDIA_VOL_INDIVIDUAL:pkg=v;…`,未出现的包 = 满格 15)。普通 App 只需 `MODIFY_AUDIO_SETTINGS`(普通权限)。
+  **读回走设置字串**(`getParameters` 对这些键返回空,面板用隐藏方法);**直接写设置字串不生效**(只是持久化)。系统面板的滑块不随我们
+  的写入联动,但声音确实变。据此复刻 PC 端联动:①BGM 面板在手机模式显示**音量滑块**(满格 = **8/15**,`SLIDER_MAX`——BGM 不需要太响,量程压在前半段、分辨率更细,数值显示 n/15;`ContentObserver` 回读系统侧手动改动,超出量程的档显示为满格);
+  ②开唱 **~0.7 s 渐降到 0 再暂停**;停唱**立刻恢复播放并从 0 用 2 s 渐入回原值**(作者定:不要空等 2 s 再直接放),渐入途中又开唱则中断、
+  从当前音量渐降回 0 再暂停(无分应用音量的机型退化为 2 s 后直接播放);③演唱中拖滑块只更新恢复目标;手动点播放/暂停
+  (`userTookOver`)立刻恢复音量;④渐降前把原值记进 prefs `bgm_prev_vol`,App 若在演唱中被杀,下次进手机模式 `restorePrevIfAny()` 恢复,
+  不会让 QQ音乐 一直静音。仅 vivo 且 `app_volume_adjust_individual=1` 时启用(`supported`),其它机型无滑块、无渐变、只 pause/play。
+  真机:开唱 2→0 再 PAUSED;停唱立即 PLAYING 且 2 s 内 0→原值渐入;滑块驱动 QQ音乐 音量。
+
+**验证**:`gradlew :app:testDebugUnitTest --tests "com.example.liveremote.audio.*"`(先 `python tools/gen_wsola_vectors.py` 用 PC audiotsm 生成对照向量,
+已 .gitignore)——逐跳 delta 序列、拉伸输出、重采样输出、拉/推模型等价、速度 1 脉冲滞后恰 512 帧。真机无头自测 `audio/EngineSelfTest`:
+`adb push acc.pcm vocal.pcm /sdcard/Android/data/com.example.liveremote/files/test/` 后
+`adb shell am start -n com.example.liveremote/.MainActivity -a com.example.liveremote.ENGINE_TEST --es dir test --ei key -2 --ei secs 60`,
+logcat 看 `wall/pos/drift/lat/hop`(通过:|drift|<30 ms、无欠载、ended 一次)。
+
 ## 代码结构
 
 | 路径 | 作用 |
 |---|---|
 | `ui/theme/` | 设计系统:`Color.kt`(青#45D6FF 等 token)、`Type.kt`、`Theme.kt`。 |
 | `net/RemoteClient.kt` | OkHttp WebSocket 客户端:连 `/ws`、解析 `state` JSON、自动重连;HTTP `GET /library`。 |
-| `model/Models.kt` | 数据模型:`AppState`/`Song`/`QueueItem` 等。 |
-| `RemoteViewModel.kt` | 持连接与状态,暴露 `StateFlow<AppState>` + 指令函数;演唱↔BGM 联动。 |
-| `MainActivity.kt` | Compose 入口:三页签脚手架、连接横幅、设置页、悬浮 BGM、Toast。 |
-| `ui/screens/` | `SingScreen` / `QueueScreen` / `RemoteScreen` + `PickerSheet`。 |
-| `ui/components/` | `KaraokeStage`(音准线+逐字歌词 Canvas)、`Playhead`(帧驱动本地插值+`SmoothProgressBar`)、`BgmFab`、通用卡片/胶囊/按钮。 |
+| `model/Models.kt` | 数据模型:`Mode`/`AppState`/`Song` 等;`LyricsJson.kt` 卡拉OK JSON 解析(远端/本地共用)。 |
+| `RemoteViewModel.kt` | 薄门面:按模式持有后端、聚合 state/library/lyrics/toast、转发指令;演唱↔BGM 联动边沿检测(两模式共用)。 |
+| `backend/` | `KaraokeBackend` 接口;`RemoteBackend`(PC 模式,原 ViewModel 主体);`LocalBackend`(手机模式:引擎+本地队列)。 |
+| `audio/` | 手机本地引擎:`Wsola`/`Resampler`/`PitchPipeline`(变调管线)、`PcmSource`(mmap)、`LocalEngine`(AudioTrack)、`EngineSelfTest`。 |
+| `local/LocalLibrary.kt` | 本机曲库目录/meta/歌词/点歌次数/调式覆盖。 |
+| `sync/SyncManager.kt` | 曲库增量同步(Range 续传、进度/速度)。 |
+| `bgm/` | 手机模式 BGM 联动:`BgmSessionListener`(通知使用权锚点)、`BgmMediaControl`(媒体会话直控 QQ音乐)、`BgmAppVolume`(vivo 分应用音量 setParameters + 回读/渐变/兜底)、`BgmFocusLinker`(开唱渐降暂停/停唱恢复渐升编排 + 辅助焦点)。 |
+| `MainActivity.kt` | Compose 入口:模式门控、页签脚手架(手机模式无遥控页)、连接横幅、设置/同步页、悬浮 BGM、亮屏、Toast、自测 intent。 |
+| `ui/screens/` | `SingScreen` / `QueueScreen` / `RemoteScreen` + `PickerSheet`;`ModeSelectScreen`、`SettingsScreen`(模式切换)、`SyncScreen`。 |
+| `ui/components/` | `KaraokeStage`(音准线+逐字歌词 Canvas)、`Playhead`(`rememberPlayhead` 驯化版 / `rememberEnginePlayhead` 引擎直读版 + `SmoothProgressBar`)、`BgmFab`(`compact` 手机模式)、通用卡片/胶囊/按钮。 |
 
 > **性能红线(2026-07-13,卡顿排查后立)**:进度/歌词的本地插值用 `rememberPlayhead` 返回的 `State<Int>`,
 > **只能在绘制作用域(`Canvas` onDraw)或 `derivedStateOf` 里读 `.value`**。切勿把插值后的进度写回全局
@@ -125,3 +201,10 @@ WebSocket 客户端连 pc-service(`ws://<电脑IP>:8765/ws`),曲库走 `GET /lib
 - **命令行构建**:先 `$env:JAVA_HOME='D:\Android Studio\jbr'`(JDK21),再 `./gradlew.bat :app:assembleDebug`。
 - **待联调**:装机连真实 pc-service 跑一遍(WS 状态/进度插值/切歌卡拉OK/拖拽重排/悬浮球);逐字与音准的
   视觉细节按主播反馈微调。详见 [`../KARAOKE_SYSTEM.md`](../KARAOKE_SYSTEM.md) 路线图第③④步。
+- **手机直播模式(2026-10-11,真机 vivo V2408A / Android 16 全部验证通过)**:引擎自测(−2 调/原调/+7 调、切轨、seek、暂停恢复,
+  作者 AUX 试听音质 OK,每 1024 帧渲染 2–3 ms);PC 模式回归(连接/点歌/播停/调/seek/原唱/BGM 联动);模式切换双向;
+  同步 140 首 13.2 GB 约 7 分钟(26–37 MB/s),取消→续传正确;本地点歌/队列/⏭/空队列清台/默认调(本地覆盖 +2 与 PC 清单 −2)/长按存调/
+  BGM 联动(**音频焦点对 QQ音乐 无效 → 改媒体会话直控**,需通知使用权,已真机验证开唱暂停/停唱 2 s 恢复)+ **vivo 分应用音量**
+  (`setParameters("appMediaVol_<pkg>=0..15")`,面板滑块 + 开唱渐降/恢复渐升,真机验证);歌尾与"歌尾切轨"两条 ended 路径。真机揪出两个 bug 已修:①`publish{ copy(queue = queue.toList()) }`
+  里 `queue` 被接收者 `AppState.queue` 遮蔽(拷了旧队列,队列页永远空)→ 后端列表改名 `pending`;②排空死等(见上引擎节)。
+  Compose lambda 里读后端字段时留心与 `AppState` 同名字段遮蔽。

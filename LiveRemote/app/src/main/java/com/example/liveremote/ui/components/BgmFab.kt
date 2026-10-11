@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -63,6 +64,8 @@ fun BgmFabOverlay(
     onNext: () -> Unit,
     onVol: (Int) -> Unit,
     onAutoFollow: (Boolean) -> Unit,
+    compact: Boolean = false,   // 手机直播模式:QQ音乐 在本机,经媒体会话直控(需通知使用权),无音量滑块
+    onGrant: (() -> Unit)? = null,   // 手机模式:去授「通知使用权」
 ) {
     androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize()) {
         val density = LocalDensity.current
@@ -112,6 +115,7 @@ fun BgmFabOverlay(
                 st, autoFollow, onPrev, onToggle, onNext, onVol, onAutoFollow,
                 onClose = { open = false },
                 modifier = Modifier.offset { IntOffset(px.roundToInt(), py.roundToInt()) },
+                compact = compact, onGrant = onGrant,
             )
         } else {
             BgmBall(
@@ -184,6 +188,8 @@ private fun BgmPanel(
     onAutoFollow: (Boolean) -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
+    compact: Boolean = false,
+    onGrant: (() -> Unit)? = null,
 ) {
     Column(
         modifier
@@ -197,13 +203,27 @@ private fun BgmPanel(
     ) {
         Row(Modifier.padding(bottom = 9.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(6.dp).clip(CircleShape).background(C.Accent))
-            Text("  QQ音乐 · 背景音乐", color = C.Accent, fontSize = F.pill, fontWeight = FontWeight.Bold)
+            Text(if (compact) "  QQ音乐 · 背景音乐(本机)" else "  QQ音乐 · 背景音乐", color = C.Accent, fontSize = F.pill, fontWeight = FontWeight.Bold)
             WeightSpacer()
             Box(Modifier.size(26.dp).clip(RoundedCornerShape(8.dp)).background(Color.White.copy(alpha = 0.06f))
                 .noRippleClick { onClose() }, contentAlignment = Alignment.Center) {
                 CloseIcon(C.TextDim, 15.dp)
             }
         }
+        if (compact && !st.bgmSession) {
+            // 手机模式但还控不了本机音乐 App:未授权给授权入口;已授权则提示先在 QQ音乐 里开始播放
+            if (!st.bgmGranted) {
+                Text("要控制本机 QQ音乐(开唱自动暂停 · 停唱恢复 · 上下首),需授予「通知使用权」",
+                    color = Color(0xFFC3C8D2), fontSize = F.pill, modifier = Modifier.padding(bottom = 10.dp))
+                Box(Modifier.fillMaxWidth().padding(bottom = 10.dp).clip(RoundedCornerShape(10.dp)).background(C.Accent)
+                    .noRippleClick { onGrant?.invoke() }.padding(vertical = 9.dp), contentAlignment = Alignment.Center) {
+                    Text("去授权", color = C.OnAccent, fontSize = F.pill, fontWeight = FontWeight.Bold)
+                }
+            } else {
+                Text("已授权 · 未找到正在播放的音乐 App,先在 QQ音乐 里开始播放", color = Color(0xFFC3C8D2), fontSize = F.pill,
+                    modifier = Modifier.padding(bottom = 12.dp))
+            }
+        } else {
         Text(st.bgmNowLine, color = Color(0xFFC3C8D2), fontSize = F.pill, maxLines = 1, overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(bottom = 12.dp))
         Row(Modifier.padding(bottom = 11.dp).align(Alignment.CenterHorizontally),
@@ -212,14 +232,16 @@ private fun BgmPanel(
             CircleButton(48.dp, C.Accent, onToggle) { if (st.bgmPlaying) PauseIcon(C.OnAccent, 20.dp) else PlayIcon(C.OnAccent, 22.dp) }
             CircleButton(38.dp, Color.White.copy(alpha = 0.07f), onNext) { SkipNextIcon(C.Text, 18.dp) }
         }
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        if (!compact || st.bgmAppVolume) Row(verticalAlignment = Alignment.CenterVertically) {   // 手机模式仅 vivo 分应用音量可用时显示
             VolumeIcon(C.TextDim, 15.dp)
             Slider(
                 value = st.bgmVol.toFloat(), onValueChange = { onVol(it.roundToInt()) },
                 valueRange = 0f..100f, modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
                 colors = SliderDefaults.colors(thumbColor = C.Accent, activeTrackColor = C.Accent, inactiveTrackColor = C.Stroke2),
             )
-            Text("${st.bgmVol}", color = C.Text, fontSize = F.pill, fontWeight = FontWeight.Bold)
+            Text(if (compact) "${com.example.liveremote.bgm.BgmAppVolume.fromPercent(st.bgmVol)}/${com.example.liveremote.bgm.BgmAppVolume.MAX}" else "${st.bgmVol}",
+                color = C.Text, fontSize = F.pill, fontWeight = FontWeight.Bold)   // 手机模式显示分应用档位 n/15(滑块满格=8)
+        }
         }
         // 演唱联动开关:开唱自动暂停 BGM,停唱 2 秒后自动恢复;关掉则互不干涉
         Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {

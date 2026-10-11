@@ -7,7 +7,8 @@
 
 三个正式子项目 + 一个隔离实验,详见 [README.md](README.md)。一句话:
 - `live-remote/` = PC 遥控服务(Python/FastAPI),已完成。
-- `LiveRemote/` = 安卓遥控 App(Kotlin),开发中。
+- `LiveRemote/` = 安卓遥控 App(Kotlin),开发中。**双模式**(2026-10-11):电脑直播(遥控 pc-service)/ 手机直播
+  (本机 `audio/LocalEngine` 放伴奏,曲库从 pc-service `phone_sync.py` 同步到手机私有目录,离线可用)。
 - `karaoke-player/` = 自制K歌播放器(Python/PySide6),单曲 Demo 已通。
 - `experiments/karaoke-led-prototype/` = 两版《成都》的灯管联动对比实验,独立端口 8770,不接正式 pc-service。
 
@@ -115,6 +116,16 @@
   轻触感三层叠加,缩放的 `graphicsLayer` 前置到链最外层包住整枚按钮(含底色)。
   **窗口开关区加"礼物菜单 显示/隐藏"**(`gifts_toggle`,`giftsVisible` 随 state 广播;2026-08-05)。
   **注意:改了手机端功能需重新 `assembleDebug` + adb 装机才生效**。
+  **手机直播模式(2026-10-11)**:首启选模式(`cfg.mode`);`RemoteViewModel` 是薄门面,按模式持有 `backend/RemoteBackend`
+  (原逻辑)或 `backend/LocalBackend`(本机引擎 + 本地队列,语义镜像 pc-service)。曲库同步 `sync/SyncManager` 走
+  `GET /library/manifest` + `GET /song/{mid}/pcm/{acc|vocal}`(明文 PCM、Range 续传,**密钥不出 PC**),存
+  `<外部私有目录>/library/<mid>/`(卸载即清空;~17 GB 不压缩)。引擎 `audio/`:Kotlin 移植 audiotsm WSOLA(JVM 单测对照
+  `tools/gen_wsola_vectors.py` 生成的向量)+ mmap 两轨 + AudioTrack 生产者线程;**引擎不申请/不响应音频焦点**——
+  手机模式 BGM 联动走**媒体会话直控**(`bgm/BgmMediaControl`,需「通知使用权」,`BgmSessionListener` 是权限锚点)——**QQ音乐 不理会音频焦点
+  LOSS_TRANSIENT**(真机实测),焦点只作辅助;`BgmFocusLinker` 开唱 pause、停唱 2 s 后仅恢复我们暂停过的;焦点丢失回调故意忽略,别"修复"。
+  **BGM 音量走 vivo 分应用音量**(`bgm/BgmAppVolume`:公开 API `AudioManager.setParameters("appMediaVol_<pkg>=0..15")`,读回解析
+  `Settings.System.app_individual_mediavol_saved_string`,直接写该字串无效),开唱 0.7 s 渐降→暂停、停唱立即播放并 2 s 渐入;仅 vivo 可用。
+  真机自测 `audio/EngineSelfTest`(adb intent)。观众看不到歌词是已知取舍。**手机模式点歌次数独立从 0 计,不与 PC 同步**。
 - **karaoke-player**:已从单曲 Demo 演进为多曲直播字幕源。**KTV 双行错开歌词(经典 KTV 双色描边:未唱白底黑边/
   已唱蓝底白边+黑 keyline)+ 压扁音准线**、
   竖屏 3:4 窗、绿幕抠图、实时升降调、原唱/伴奏、`Q` 字体循环、`P` 音准线显隐、**`O`+`Ctrl+↑↓` 顶端滚动歌单**、
