@@ -26,6 +26,23 @@ object EngineSelfTest {
         if (!get.isNullOrBlank()) Log.i(TAG, "getParameters(\"$get\") → \"${am.getParameters(get)}\"")
     }
 
+    const val ACTION_IR = "com.example.liveremote.IR_PROBE"
+
+    /** 探针:红外发射器能力(hasIrEmitter / 载波频率范围),`--es tx "38000:9000,4500,560,..."` 可试发一帧。 */
+    fun irProbe(ctx: Context, tx: String?) {
+        val ir = ctx.getSystemService(Context.CONSUMER_IR_SERVICE) as? android.hardware.ConsumerIrManager
+        if (ir == null) { Log.i(TAG, "IR: service null"); return }
+        val ranges = try { ir.carrierFrequencies?.joinToString { "${it.minFrequency}-${it.maxFrequency}Hz" } } catch (e: Exception) { "err $e" }
+        Log.i(TAG, "IR: hasIrEmitter=${ir.hasIrEmitter()} carriers=$ranges")
+        if (!tx.isNullOrBlank()) {
+            val (f, pat) = tx.split(":", limit = 2)
+            val pattern = pat.split(",").map { it.trim().toInt() }.toIntArray()
+            val t0 = System.nanoTime()
+            try { ir.transmit(f.trim().toInt(), pattern); Log.i(TAG, "IR: transmit ok ${pattern.size} marks, ${(System.nanoTime() - t0) / 1_000_000} ms") }
+            catch (e: Exception) { Log.e(TAG, "IR: transmit failed $e") }
+        }
+    }
+
     fun run(ctx: Context, dir: String, key: Int, secs: Int) {
         val root = File(ctx.getExternalFilesDir(null), dir)
         val acc = File(root, "acc.pcm"); val voc = File(root, "vocal.pcm")

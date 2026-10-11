@@ -208,3 +208,9 @@ logcat 看 `wall/pos/drift/lat/hop`(通过:|drift|<30 ms、无欠载、ended 一
   (`setParameters("appMediaVol_<pkg>=0..15")`,面板滑块 + 开唱渐降/恢复渐升,真机验证);歌尾与"歌尾切轨"两条 ended 路径。真机揪出两个 bug 已修:①`publish{ copy(queue = queue.toList()) }`
   里 `queue` 被接收者 `AppState.queue` 遮蔽(拷了旧队列,队列页永远空)→ 后端列表改名 `pending`;②排空死等(见上引擎节)。
   Compose lambda 里读后端字段时留心与 `AppState` 同名字段遮蔽。
+- **DBS 二代声卡红外遥控(2026-10-11 立项,待取码)**:vivo V2408A 真机确认 `ConsumerIrManager.hasIrEmitter()=true`、载波
+  30/33/36/38/40/56 kHz、试发 NEC 帧成功(调试 intent `com.example.liveremote.IR_PROBE --es tx "38000:9000,4500,..."`,
+  `EngineSelfTest.irProbe`,已声明 `TRANSMIT_IR`)。卡在遥控器码表:手机/电脑都无红外接收器。方案:①VS1838B 接收头接电脑
+  音频输入按 96 kHz 录波形、Python 解 NEC(已下单,保底);②备选"麦克风检测 + 盲扫 NEC 地址/命令"(静音键做探测器)。
+  码到手后做 `ir/IrBlaster`(码表 JSON → `transmit`)+ 手机模式遥控页声卡按键面板。遥控器键位:+48/蓝牙/伴奏±/降噪/原音/唱歌/大厅/
+  变声1·2/录音±/闪避/高音±/低音±/话筒±/耳机±/静音/混响±/音效停止/数字 0–9±。

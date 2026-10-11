@@ -95,6 +95,9 @@ class MainActivity : ComponentActivity() {
     /** adb 触发的本地引擎无头自测(见 EngineSelfTest),仅 debug 包生效。 */
     private fun maybeRunEngineSelfTest(intent: android.content.Intent?) {
         if (!BuildConfig.DEBUG) return
+        if (intent?.action == com.example.liveremote.audio.EngineSelfTest.ACTION_IR) {
+            com.example.liveremote.audio.EngineSelfTest.irProbe(this, intent.getStringExtra("tx")); return
+        }
         if (intent?.action == com.example.liveremote.audio.EngineSelfTest.ACTION_PARAM) {
             com.example.liveremote.audio.EngineSelfTest.param(this, intent.getStringExtra("set"), intent.getStringExtra("get"))
             return

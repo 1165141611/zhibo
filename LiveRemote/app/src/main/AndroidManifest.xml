@@ -4,6 +4,8 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- 手机直播模式:AudioManager.setParameters(vivo 分应用音量)需要;普通权限,安装即授 -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- 红外发射(DBS 声卡遥控,普通权限) -->
+    <uses-permission android:name="android.permission.TRANSMIT_IR" />
 
     <application
         android:allowBackup="true"
