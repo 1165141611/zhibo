@@ -63,6 +63,7 @@ import library
 import mobile_import
 import karaoke_data
 import gifts
+import phone_sync
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
@@ -1255,7 +1256,7 @@ async def ws_endpoint(ws: WebSocket):
 async def get_library():
     man = library.manifest()
     songs = [{"mid": m, "title": v.get("title", ""), "artist": v.get("artist", ""),
-              "plays": int(v.get("plays", 0))}
+              "plays": int(v.get("plays", 0)), "key": int(v.get("key", 0))}
              for m, v in man.items()]
     # 默认按点歌次数倒序(常点的浮到最前),同次数按歌名升序稳定排列
     songs.sort(key=lambda s: (-s["plays"], s["title"] or ""))
@@ -1270,6 +1271,9 @@ async def get_song_karaoke(mid: str):
         return JSONResponse({"error": "not found"}, status_code=404)
     return data
 
+
+# 手机直播模式:曲库清单 + PCM 流式解密下载(Range 续传),见 phone_sync.py。必须在 StaticFiles 挂载前注册。
+phone_sync.register(app)
 
 # 测试网页(static/index.html)挂在根路径。ws / library 路由已先注册,不受影响。
 if os.path.isdir(STATIC_DIR):
