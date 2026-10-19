@@ -126,6 +126,9 @@
   **BGM 音量走 vivo 分应用音量**(`bgm/BgmAppVolume`:公开 API `AudioManager.setParameters("appMediaVol_<pkg>=0..15")`,读回解析
   `Settings.System.app_individual_mediavol_saved_string`,直接写该字串无效),开唱 0.7 s 渐降→暂停、停唱立即播放并 2 s 渐入;仅 vivo 可用。
   真机自测 `audio/EngineSelfTest`(adb intent)。观众看不到歌词是已知取舍。**手机模式点歌次数独立从 0 计,不与 PC 同步**。
+  **DBS 二代声卡红外遥控(2026-10-19)**:`ir/IrBlaster` + `assets/ir_codes.json`(NEC 扩展,地址按发送顺序 0B 0F,32 键命令字节全录,
+  用 QUNDA 解码仪取码:电路 6121=NEC,数据码末位是重复计数);手机模式遥控页=五组红外面板,演唱页=原音/唱歌(互斥选中)/闪避/静音。
+  vivo 吞 Debug 日志,发射日志用 Log.i。
 - **karaoke-player**:已从单曲 Demo 演进为多曲直播字幕源。**KTV 双行错开歌词(经典 KTV 双色描边:未唱白底黑边/
   已唱蓝底白边+黑 keyline)+ 压扁音准线**、
   竖屏 3:4 窗、绿幕抠图、实时升降调、原唱/伴奏、`Q` 字体循环、`P` 音准线显隐、**`O`+`Ctrl+↑↓` 顶端滚动歌单**、

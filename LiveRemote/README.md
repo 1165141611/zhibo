@@ -110,9 +110,11 @@ logcat 看 `wall/pos/drift/lat/hop`(通过:|drift|<30 ms、无欠载、ended 一
 | `audio/` | 手机本地引擎:`Wsola`/`Resampler`/`PitchPipeline`(变调管线)、`PcmSource`(mmap)、`LocalEngine`(AudioTrack)、`EngineSelfTest`。 |
 | `local/LocalLibrary.kt` | 本机曲库目录/meta/歌词/点歌次数/调式覆盖。 |
 | `sync/SyncManager.kt` | 曲库增量同步(Range 续传、进度/速度)。 |
+| `ir/IrBlaster.kt` | DBS 声卡红外遥控:读 `assets/ir_codes.json`,NEC 扩展帧生成 + `ConsumerIrManager.transmit`。 |
 | `bgm/` | 手机模式 BGM 联动:`BgmSessionListener`(通知使用权锚点)、`BgmMediaControl`(媒体会话直控 QQ音乐)、`BgmAppVolume`(vivo 分应用音量 setParameters + 回读/渐变/兜底)、`BgmFocusLinker`(开唱渐降暂停/停唱恢复渐升编排 + 辅助焦点)。 |
 | `MainActivity.kt` | Compose 入口:模式门控、页签脚手架(手机模式无遥控页)、连接横幅、设置/同步页、悬浮 BGM、亮屏、Toast、自测 intent。 |
 | `ui/screens/` | `SingScreen` / `QueueScreen` / `RemoteScreen` + `PickerSheet`;`ModeSelectScreen`、`SettingsScreen`(模式切换)、`SyncScreen`。 |
+| `ui/components/IrKeys.kt` | 红外键按钮(三态:未录码/选中/按下闪烁)+ `rememberIrFlash`。 |
 | `ui/components/` | `KaraokeStage`(音准线+逐字歌词 Canvas)、`Playhead`(`rememberPlayhead` 驯化版 / `rememberEnginePlayhead` 引擎直读版 + `SmoothProgressBar`)、`BgmFab`(`compact` 手机模式)、通用卡片/胶囊/按钮。 |
 
 > **性能红线(2026-07-13,卡顿排查后立)**:进度/歌词的本地插值用 `rememberPlayhead` 返回的 `State<Int>`,
@@ -208,9 +210,17 @@ logcat 看 `wall/pos/drift/lat/hop`(通过:|drift|<30 ms、无欠载、ended 一
   (`setParameters("appMediaVol_<pkg>=0..15")`,面板滑块 + 开唱渐降/恢复渐升,真机验证);歌尾与"歌尾切轨"两条 ended 路径。真机揪出两个 bug 已修:①`publish{ copy(queue = queue.toList()) }`
   里 `queue` 被接收者 `AppState.queue` 遮蔽(拷了旧队列,队列页永远空)→ 后端列表改名 `pending`;②排空死等(见上引擎节)。
   Compose lambda 里读后端字段时留心与 `AppState` 同名字段遮蔽。
-- **DBS 二代声卡红外遥控(2026-10-11 立项,待取码)**:vivo V2408A 真机确认 `ConsumerIrManager.hasIrEmitter()=true`、载波
-  30/33/36/38/40/56 kHz、试发 NEC 帧成功(调试 intent `com.example.liveremote.IR_PROBE --es tx "38000:9000,4500,..."`,
-  `EngineSelfTest.irProbe`,已声明 `TRANSMIT_IR`)。卡在遥控器码表:手机/电脑都无红外接收器。方案:①VS1838B 接收头接电脑
-  音频输入按 96 kHz 录波形、Python 解 NEC(已下单,保底);②备选"麦克风检测 + 盲扫 NEC 地址/命令"(静音键做探测器)。
-  码到手后做 `ir/IrBlaster`(码表 JSON → `transmit`)+ 手机模式遥控页声卡按键面板。遥控器键位:+48/蓝牙/伴奏±/降噪/原音/唱歌/大厅/
-  变声1·2/录音±/闪避/高音±/低音±/话筒±/耳机±/静音/混响±/音效停止/数字 0–9±。
+- **DBS 二代声卡红外遥控(2026-10-19 完成,真机全键生效)**:
+  - 发射:`ir/IrBlaster` 封装 `ConsumerIrManager`(vivo V2408A `hasIrEmitter()=true`,载波 30/33/36/38/40/56 kHz,NEC 帧 ~108 ms),
+    `TRANSMIT_IR` 普通权限;码表 `assets/ir_codes.json`(`addr` 两字节按发送顺序、`keys` 键名→命令字节、`groups` 面板分组行列),
+    `necPattern()` 生成 9000/4500 引导 + 32 位(addr0, addr1, cmd, ~cmd,LSB 先行)+ 560 结束 + 40 ms 静默;连发间隔 ≥120 ms。
+  - 取码:VS1838B 接麦克风口那条路被 Realtek 的 +30 dB 增益/交流耦合搞得信噪比太差、没解出来(`tools/ir_capture.py` 留作备用);
+    最终用 **QUNDA QD-JMY2025 红外解码仪**:显示"电路 6121"= NEC,用户码 0B0F,"数据码"前两位 = 命令字节,末位是重复帧计数(不是数据)。
+    七段管字形:8 缺底边 = A、小写 b/d。**地址字节顺序用手机真机试出**:先发 0B 再发 0F 声卡有反应。
+  - 全部 32 键已入码表并真机逐键验证:原音 02/唱歌 06/大厅 0A/降噪 03/闪避 1F/音效停止 18;伴奏−01 +05/话筒−43 +40/耳机−15 +09/
+    录音−46 +1D/静音 44;混响−0C +5E/高音−0D +1A/低音−07 +1B/话筒增益 0B(遥控器放大镜键);气氛音−08 +5A、气氛0–6 = 1C/42/52/4A/58/16/11
+    (遥控器底部 −/0/+ 与数字键);蓝牙 47/48V电源 45。
+  - UI:手机模式下**遥控页**变为五组红外面板(`IrKeyButton`,未录码置灰;按下整键青色闪 180 ms `rememberIrFlash` 作发射反馈);
+    **演唱页**控制条原声卡场景行换成 原音/唱歌/闪避/静音 四键——原音/唱歌互斥保持选中(`RemoteViewModel.irMode`,红外无法回读,
+    只记本 App 最后发出的),闪避/静音只闪一下。`AppState.irAvailable` 控制遥控页签在手机模式是否显示。
+  - 调试:`IR_PROBE` intent 仍可用;vivo 会吞 App 的 Debug 级日志,发射日志用 `Log.i`(tag `IrBlaster`/`IrSend`)。

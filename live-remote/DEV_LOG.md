@@ -1204,6 +1204,12 @@ live 预览、松手/选色 `save=True` 存盘。`_STYLE_KEYS`(歌单/歌词 8 �
 → 队列页永远"队列空了"(点歌次数却在涨);后端字段改名 `pending`。**教训:带接收者的 lambda 里引用外层同名字段必须加 `this@Xxx.`**。
 ②歌尾瞬间切轨:新代 `outTotal` 只剩几帧,AudioTrack head 永远追不上 written,排空死等 → playing 卡 true、ended 不触发;加"剩余帧时长 + 600 ms"超时,
 结束后位置钉在歌尾(`endedFlag`)。另:PC 模式回归时服务端 `k_pos` 一度不前进(播放器侧,与本次改动无关,后续复测已前进)。
+⑤**DBS 二代声卡红外遥控(2026-10-15 → 10-19)**:vivo 红外发射对第三方开放(`hasIrEmitter` true,六档载波,NEC 试发成功)。
+取码走了弯路:VS1838B 接收头 OUT 接电脑麦克风口,Realtek 麦克风口 +30 dB 增益 + AGC(被 `RiotClientServices.exe` 占着的另一个口
+还会把音量顶回满格)+ 交流耦合把 5 V 方波削成尖峰,按住键只能看到 61 ms 的周期相关(很可能是松线当天线收到遥控器的电磁干扰),
+解不出位时序;**sounddevice 坑**:`sd.play` 蜂鸣提示会把正在进行的 `sd.rec` 停掉(改 `playrec` 同一流)。最终作者买了 QUNDA
+QD-JMY2025 解码仪,直接读出协议(电路 6121=NEC)、用户码 0B0F、每键数据码;地址字节顺序用手机真机两种各发一次试出(先 0B 后 0F)。
+32 键全部录入 `LiveRemote/app/src/main/assets/ir_codes.json`,真机逐键生效。详见 LiveRemote/README「DBS 二代声卡红外遥控」。
 ③**音频焦点联动对 QQ音乐 无效**:`dumpsys audio` 焦点栈显示我们拿到 GAIN_TRANSIENT、QQ音乐 条目 `loss: LOSS_TRANSIENT notified: true`,
 但 `dumpsys media_session` 里它仍 PLAYING——QQ音乐 不响应瞬时焦点丢失。改为**媒体会话直控**(`NotificationListenerService` 空实现当权限锚点 +
 `MediaSessionManager.getActiveSessions` 挑 QQ音乐 的 `MediaController`,有方向 pause/play/next/prev,焦点保留作辅助),与 PC 端 SMTC 方案同构。

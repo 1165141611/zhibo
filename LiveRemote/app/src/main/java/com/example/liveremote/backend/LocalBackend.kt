@@ -204,6 +204,8 @@ class LocalBackend(
             bgmTitle = if (available) title else "", bgmArtist = if (available) artist else "") }
     }
 
+    fun setIrAvailable(v: Boolean) { publish { copy(irAvailable = v) } }
+
     /** 分应用音量回读(vivo):supported + 当前百分比。 */
     fun setBgmAppVolume(supported: Boolean, percent: Int) {
         publish { copy(bgmAppVolume = supported, bgmVol = if (supported) percent else bgmVol) }

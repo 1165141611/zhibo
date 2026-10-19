@@ -22,6 +22,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.liveremote.model.AppState
 import com.example.liveremote.ui.components.HoldToConfirmButton
+import com.example.liveremote.ui.components.IrKeyButton
+import com.example.liveremote.ui.components.rememberIrFlash
 import com.example.liveremote.ui.components.SectionLabel
 import com.example.liveremote.ui.components.ToggleSwitch
 import com.example.liveremote.ui.components.WeightSpacer
@@ -44,7 +46,12 @@ fun RemoteScreen(
     onSetlist: () -> Unit,
     onGifts: () -> Unit,
     onOpenSettings: () -> Unit,
+    irGroups: List<com.example.liveremote.ir.IrBlaster.Group> = emptyList(),   // 手机模式:声卡红外键位(分组→行列)
+    irEnabled: Set<String> = emptySet(),          // 已配码的键
+    irMode: String = "",                          // 原音/唱歌 互斥保持态
+    onIr: (String) -> Unit = {},
 ) {
+    val flash = rememberIrFlash()
     Column(Modifier.fillMaxSize()) {
         // 吸顶标题行(不随内容滚动)
         Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 14.dp),
@@ -57,9 +64,34 @@ fun RemoteScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Box(Modifier.size(9.dp).clip(androidx.compose.foundation.shape.CircleShape).background(connColor(st.connected)))
-                Text("  ${if (st.connected) "已连 $host" else "未连接"}", color = C.TextDim, fontSize = F.pill)
+                Text(if (st.isPhone) "  红外 → 声卡" else "  ${if (st.connected) "已连 $host" else "未连接"}", color = C.TextDim, fontSize = F.pill)
             }
         }
+
+      if (st.isPhone) {
+        // 手机直播模式:整页是 DBS 声卡的红外遥控面板(手机顶部红外窗对准声卡接收窗)
+        Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())
+            .padding(start = 16.dp, end = 16.dp, bottom = 22.dp)) {
+            irGroups.forEachIndexed { gi, g ->
+                SectionLabel(g.title, Modifier.padding(top = if (gi == 0) 0.dp else 14.dp, bottom = 10.dp))
+                g.rows.forEach { row ->
+                    Row(Modifier.fillMaxWidth().padding(bottom = 10.dp), horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(10.dp)) {
+                        row.forEach { key ->
+                            IrKeyButton(
+                                label = key, enabled = key in irEnabled,
+                                selected = key == irMode, flashing = flash.key == key,
+                                onClick = { flash.trigger(key); onIr(key) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+            }
+            Text("手机顶部红外窗对准声卡接收窗,1 米内。码表 assets/ir_codes.json;灰色 = 未录码。",
+                color = C.TextFaint, fontSize = F.pill, modifier = Modifier.padding(top = 6.dp))
+        }
+        return@Column
+      }
 
       Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())
           .padding(start = 16.dp, end = 16.dp, bottom = 22.dp)) {

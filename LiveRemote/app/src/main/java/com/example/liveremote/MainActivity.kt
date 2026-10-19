@@ -141,6 +141,7 @@ private fun App(vm: RemoteViewModel) {
     val lyrics by vm.lyrics.collectAsStateWithLifecycle()
     val bgmAutoFollow by vm.bgmAutoFollow.collectAsStateWithLifecycle()
     val sync by vm.sync.progress.collectAsStateWithLifecycle()
+    val irMode by vm.irMode.collectAsStateWithLifecycle()
 
     var tab by rememberSaveable { mutableStateOf("sing") }
     var showSettings by remember { mutableStateOf(false) }
@@ -201,6 +202,7 @@ private fun App(vm: RemoteViewModel) {
                         onScene = vm::setScene, onKeyDelta = vm::keyDelta, onSeek = vm::seekDelta,
                         onPlayPause = vm::playPause, onToggleSource = vm::toggleVocal, onGoPick = goPick,
                         onSaveKey = if (st.isPhone) vm::saveKeyAsDefault else null,
+                        irMode = irMode, onIr = if (st.isPhone) vm::irSend else null,
                     )
                     "queue" -> QueueScreen(
                         st = st, onOpenPicker = { pickerOpen = true }, onSkipNext = vm::playNext,
@@ -214,6 +216,7 @@ private fun App(vm: RemoteViewModel) {
                         onPitch = vm::togglePitch, onSetlist = vm::toggleSetlist,
                         onGifts = vm::toggleGifts,
                         onOpenSettings = { showSettings = true },
+                        irGroups = vm.ir.groups, irEnabled = vm.ir.keyNames, irMode = irMode, onIr = vm::irSend,
                     )
                 }
             }

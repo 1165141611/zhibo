@@ -10,6 +10,7 @@ import com.example.liveremote.backend.RemoteBackend
 import com.example.liveremote.bgm.BgmFocusLinker
 import com.example.liveremote.bgm.BgmAppVolume
 import com.example.liveremote.bgm.BgmMediaControl
+import com.example.liveremote.ir.IrBlaster
 import com.example.liveremote.local.LocalLibrary
 import com.example.liveremote.model.AppState
 import com.example.liveremote.model.Mode
@@ -87,6 +88,18 @@ class RemoteViewModel(app: Application) : AndroidViewModel(app) {
         val sup = bgmAppVol.supported
         local?.setBgmAppVolume(sup, if (sup) BgmAppVolume.toPercent(bgmAppVol.get(bgmPkg)) else 0)
     }
+    // 声卡红外遥控(手机模式,DBS 二代 NEC 码表 assets/ir_codes.json)
+    val ir = IrBlaster(app)
+    /** 声卡模式键的互斥保持态("原音"/"唱歌"/""):红外无法回读,只记本 App 最后发出的那个。 */
+    private val _irMode = MutableStateFlow("")
+    val irMode = _irMode.asStateFlow()
+    fun irSend(key: String) {
+        android.util.Log.i("IrSend", "key=$key hasKey=${ir.hasKey(key)} available=${ir.available}")
+        if (!ir.send(key)) { toast(if (!ir.hasKey(key)) "「$key」还没录码" else "发送失败"); return }
+        if (key in IR_MODE_KEYS) _irMode.value = key
+    }
+    private companion object { val IR_MODE_KEYS = setOf("原音", "唱歌") }
+
     /** 打开系统「通知使用权」设置(授权后回到 App 自动生效)。 */
     fun openBgmPermission() = bgmControl.openPermissionSettings()
     /** 回到前台时重查授权/会话(用户可能刚去设置里授了权)。 */
@@ -139,7 +152,7 @@ class RemoteViewModel(app: Application) : AndroidViewModel(app) {
         }
         _backend.value = b
         b.start()
-        if (m == Mode.PHONE) { bgmControl.start(); bgmAppVol.start(); bgmAppVol.restorePrevIfAny(); pushBgmSession() }
+        if (m == Mode.PHONE) { bgmControl.start(); bgmAppVol.start(); bgmAppVol.restorePrevIfAny(); pushBgmSession(); local?.setIrAvailable(ir.available) }
         else { bgmControl.stop(); bgmAppVol.stop() }
     }
 

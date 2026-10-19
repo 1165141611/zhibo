@@ -66,6 +66,8 @@ fun SingScreen(
     onToggleSource: () -> Unit,
     onGoPick: () -> Unit,
     onSaveKey: (() -> Unit)? = null,   // 手机模式:长按调式胶囊把当前调存为这首的默认调
+    irMode: String = "",               // 手机模式:声卡 原音/唱歌 互斥保持态
+    onIr: ((String) -> Unit)? = null,  // 手机模式:红外发键(null = 无发射器,不显示该行)
 ) {
     // 无歌(队列唱完/空闲)时**不整页替换**:布局保持,声卡快切与悬浮 BGM 照常可用,
     // 只禁用演唱相关控件、把歌词舞台换成"去点歌"引导。
@@ -123,7 +125,7 @@ fun SingScreen(
         }
 
         // 控制条(声卡快切始终可用;演唱控件跟随 active 禁用)
-        ControlBar(st, active, onScene, onKeyDelta, onSeek, onPlayPause)
+        ControlBar(st, active, onScene, onKeyDelta, onSeek, onPlayPause, irMode, onIr)
     }
 }
 
@@ -135,9 +137,28 @@ private fun ControlBar(
     onKeyDelta: (Int) -> Unit,
     onSeek: (Int) -> Unit,
     onPlayPause: () -> Unit,
+    irMode: String = "",
+    onIr: ((String) -> Unit)? = null,
 ) {
     Column(Modifier.fillMaxWidth().background(C.ControlBarBg).padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 14.dp)) {
-        // 声卡场景快切行(手机直播模式没有声卡 MIDI,整行隐藏)
+        // 手机直播模式:声卡红外快捷行 —— 原音/唱歌 互斥保持选中,闪避/静音 瞬时闪烁
+        if (!st.hasScenes && st.irAvailable && onIr != null) {
+            val flash = com.example.liveremote.ui.components.rememberIrFlash()
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 9.dp)) {
+                Text("声卡", color = C.TextFaint, fontSize = F.micro, fontWeight = FontWeight.Bold)
+                Row(Modifier.padding(start = 6.dp).weight(1f), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    listOf("原音", "唱歌", "闪避", "静音").forEach { key ->
+                        com.example.liveremote.ui.components.IrKeyButton(
+                            label = key, enabled = true,
+                            selected = key == irMode, flashing = flash.key == key,
+                            onClick = { flash.trigger(key); onIr(key) },
+                            modifier = Modifier.weight(1f), height = 34.dp, fontSize = F.sub, radius = 10.dp,
+                        )
+                    }
+                }
+            }
+        }
+        // 声卡场景快切行(电脑直播模式;手机模式没有声卡 MIDI)
         if (st.hasScenes) Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 9.dp)) {
             Text("声卡", color = C.TextFaint, fontSize = F.micro, fontWeight = FontWeight.Bold)
             Row(Modifier.padding(start = 6.dp).weight(1f), horizontalArrangement = Arrangement.spacedBy(5.dp)) {

@@ -41,6 +41,7 @@ data class AppState(
     val bgmSession: Boolean = false, // 手机模式:已授通知使用权且找到本机音乐 App 会话(可直控)
     val bgmGranted: Boolean = false, // 手机模式:通知使用权已授
     val bgmAppVolume: Boolean = false, // 手机模式:本机支持分应用音量(vivo),BGM 面板显示音量滑块
+    val irAvailable: Boolean = false,  // 手机模式:有红外发射器 → 遥控页显示声卡红外面板
     // —— 窗口 ——
     val studioVisible: Boolean = true,
     val playerVisible: Boolean = false,
@@ -58,7 +59,7 @@ data class AppState(
     val isPhone: Boolean get() = mode == Mode.PHONE
     /** 能力标志:声卡场景/遥控页/BGM 传输控制(上下首·音量)都只在 PC 模式有。 */
     val hasScenes: Boolean get() = !isPhone
-    val hasRemoteTab: Boolean get() = !isPhone
+    val hasRemoteTab: Boolean get() = !isPhone || irAvailable
     val hasBgmTransport: Boolean get() = !isPhone || bgmSession
     /** BGM 只读展示行:`歌名 - 歌手  0:43 / 4:27`。 */
     val bgmNowLine: String get() {
