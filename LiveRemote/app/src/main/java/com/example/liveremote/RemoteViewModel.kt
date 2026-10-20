@@ -1,6 +1,9 @@
 package com.example.liveremote
 
 import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.liveremote.audio.LocalEngine
@@ -17,6 +20,7 @@ import com.example.liveremote.model.Mode
 import com.example.liveremote.model.Song
 import com.example.liveremote.model.SongLyrics
 import com.example.liveremote.sync.SyncManager
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -33,6 +37,7 @@ import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 薄门面 ViewModel:按模式持有一个 [KaraokeBackend](PC=[RemoteBackend] / PHONE=[LocalBackend]),
@@ -70,6 +75,17 @@ class RemoteViewModel(app: Application) : AndroidViewModel(app) {
     // 手机直播:本地曲库 + 同步器(与后端无关,设置页随时可用)
     val localLibrary = LocalLibrary(app)
     val sync = SyncManager(localLibrary, viewModelScope)
+
+    /** 同步页「导出歌单」:把上次同步得到的 PC 歌单(勾选次序)歌名一行一个复制到剪贴板;手机只读不改歌单。 */
+    fun exportSetlist() {
+        viewModelScope.launch {
+            val titles = withContext(Dispatchers.IO) { localLibrary.setlistTitles() }
+            if (titles.isEmpty()) { toast("歌单为空:先在电脑曲库管理页勾选,再同步一次"); return@launch }
+            val cm = getApplication<Application>().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("歌单", titles.joinToString("\n")))
+            toast("已复制 ${titles.size} 首到剪贴板")
+        }
+    }
 
     // 手机模式 BGM:媒体会话直控(主)+ 音频焦点(辅)。QQ音乐 不理会焦点 LOSS_TRANSIENT,必须走会话。
     private val bgmControl = BgmMediaControl(app) { pushBgmSession() }

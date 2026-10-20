@@ -108,8 +108,10 @@ pc-service 把播放器 IPC 接进 WebSocket,并加曲库列表/点歌队列(供
 
 - **`GET /library`** → `{count, songs:[{mid,title,artist,plays,key}]}`(曲库列表,供点歌页;曲库变化时 WS 会推状态,手机重拉;`key`=每曲默认调,2026-10-11 加)。
 - **手机直播模式曲库下发(2026-10-11,`phone_sync.py`,在 StaticFiles 挂载前注册)**:
-  - **`GET /library/manifest`** → `{version, count, songs:[{mid,title,artist,key,plays,has_notes,acc_size,acc_mtime,vocal_size,vocal_mtime,lyr_mtime}]}`
-    (缺任一 PCM 的歌不列;手机据尺寸/mtime 增量同步)。
+  - **`GET /library/manifest`** → `{version, count, setlist_count, songs:[{mid,title,artist,key,plays,has_notes,setlist_pos,acc_size,acc_mtime,vocal_size,vocal_mtime,lyr_mtime}]}`
+    (缺任一 PCM 的歌不列;手机据尺寸/mtime 增量同步)。**`setlist_pos`(2026-10-20)**=该曲在 PC 歌单(曲库管理页勾选,
+    `STATE["setlist"]`)里的勾选次序,-1=未勾选;`register(app, get_setlist=lambda: STATE["setlist"])` 注入、phone_sync 不 import server。
+    手机端**只读镜像**(落 meta.json),供同步页「导出歌单」按次序复制歌名到剪贴板;手机不会改 PC 歌单。
   - **`GET /song/{mid}/pcm/{acc|vocal}`** → 伴奏/原唱 **明文 PCM**(s16le 立体声 44100):`StreamingResponse` 包同步生成器**边读边解 XOR**
     (1 MiB 块、Python 大整数整块异或 ≥150 MB/s,密钥相位=绝对偏移%256,**密钥不出 PC**),支持 `Range: bytes=S-[E]`(206 + `Content-Range`,
     416 越界),`Accept-Ranges/Content-Length` 齐全。两条路由都是同步 `def`,FastAPI 跑线程池,不堵事件循环。

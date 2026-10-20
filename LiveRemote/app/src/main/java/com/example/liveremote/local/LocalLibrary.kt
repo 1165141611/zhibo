@@ -12,6 +12,7 @@ import java.io.File
  * 手机本地曲库(手机直播模式):`<外部私有目录>/library/<mid>/{acc.pcm, vocal.pcm, karaoke.json, meta.json}`。
  * - PCM 为明文 s16le 立体声 44100(pc-service 下发时已解 XOR),直接 mmap 喂引擎。
  * - `meta.json` **最后写**,存在即代表这首已完整;字段含 PC 侧尺寸/mtime 供增量同步比对。
+ * - `meta.json` 另存 `setlist_pos`(PC 歌单勾选次序,-1=未勾选):只读镜像,供同步页「导出歌单」按次序复制歌名。
  * - 点歌次数 / 每曲默认调覆盖存 SharedPreferences `local_lib`(`plays_<mid>` / `key_<mid>`),不引 Room。
  *   **点歌次数手机端独立从 0 计,与 PC 互不同步**(2026-10-11 作者定;meta.json 里的 `plays_seed` 只是 PC 侧快照,不参与计数)。
  * - 应用私有目录无需权限,但**卸载/清数据即清空**(重同步 ≈ 10 分钟)。
@@ -22,6 +23,7 @@ class LocalLibrary(ctx: Context) {
         val mid: String, val title: String, val artist: String, val key: Int, val playsSeed: Int,
         val hasNotes: Boolean, val accSize: Long, val accMtime: Long, val vocalSize: Long, val vocalMtime: Long,
         val lyrMtime: Long,
+        val setlistPos: Int = -1,   // PC 歌单(曲库管理页勾选)里的次序,-1=未勾选;手机只读镜像
     )
 
     val root: File = File(ctx.getExternalFilesDir(null), "library").apply { mkdirs() }
@@ -52,6 +54,7 @@ class LocalLibrary(ctx: Context) {
                 key = j.optInt("key", 0), playsSeed = j.optInt("plays_seed", 0), hasNotes = j.optBoolean("has_notes", true),
                 accSize = j.optLong("acc_size"), accMtime = j.optLong("acc_mtime"),
                 vocalSize = j.optLong("vocal_size"), vocalMtime = j.optLong("vocal_mtime"), lyrMtime = j.optLong("lyr_mtime"),
+                setlistPos = j.optInt("setlist_pos", -1),
             )
         } catch (_: Exception) { null }
     }
@@ -62,7 +65,8 @@ class LocalLibrary(ctx: Context) {
             .put("plays_seed", e.playsSeed).put("has_notes", e.hasNotes)
             .put("acc_size", e.accSize).put("acc_mtime", e.accMtime)
             .put("vocal_size", e.vocalSize).put("vocal_mtime", e.vocalMtime)
-            .put("lyr_mtime", e.lyrMtime).put("synced_at", System.currentTimeMillis() / 1000)
+            .put("lyr_mtime", e.lyrMtime).put("setlist_pos", e.setlistPos)
+            .put("synced_at", System.currentTimeMillis() / 1000)
         dir(e.mid).mkdirs()
         val tmp = File(dir(e.mid), "meta.json.tmp")
         tmp.writeText(j.toString())
@@ -80,6 +84,20 @@ class LocalLibrary(ctx: Context) {
     fun songs(): List<Song> = scan().values
         .map { Song(it.mid, it.title, it.artist, plays = plays(it.mid)) }
         .sortedWith(compareByDescending<Song> { it.plays }.thenBy { it.title })
+
+    /** PC 歌单(上次同步时的勾选状态)按勾选次序的歌名列表,IO 线程调;只读,手机端不改歌单。
+     *  歌名经 [cleanTitle] 去掉方括号注释(`成都[live][-1]` → `成都`),导出给人看的不带这些标记。 */
+    fun setlistTitles(): List<String> = scan().values
+        .filter { it.setlistPos >= 0 }
+        .sortedBy { it.setlistPos }
+        .map { cleanTitle(it.title).ifBlank { it.title.ifBlank { it.mid } } }
+
+    companion object {
+        private val BRACKET_NOTE = Regex("""\[[^\]]*]|【[^】]*】""")
+
+        /** 去掉歌名里的方括号注释(半角 `[live]`/`[-1]` 与全角 `【...】`),合并多余空白。 */
+        fun cleanTitle(title: String): String = title.replace(BRACKET_NOTE, "").replace(Regex("\\s+"), " ").trim()
+    }
 
     /** 手机本地点歌次数,独立从 0 起计,不取 PC 的值。 */
     fun plays(mid: String): Int = prefs.getInt("plays_$mid", 0)

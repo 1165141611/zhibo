@@ -32,15 +32,17 @@ import com.example.liveremote.ui.components.noRippleClick
 import com.example.liveremote.ui.theme.C
 import com.example.liveremote.ui.theme.F
 
-/** 曲库同步页(手机直播模式):进度 / 速度 / 预计剩余 / 开始·取消 / 删除 PC 已移除。 */
+/** 曲库同步页(手机直播模式):进度 / 速度 / 预计剩余 / 开始·取消 / 导出歌单(复制到剪贴板)/ 删除 PC 已移除。 */
 @Composable
 fun SyncScreen(
     p: SyncProgress,
     host: String,
     localCount: Int,
     freeBytes: Long,
+    setlistCount: Int,
     onStart: () -> Unit,
     onCancel: () -> Unit,
+    onExportSetlist: () -> Unit,
     onDeleteRemoved: () -> Unit,
     onClose: () -> Unit,
 ) {
@@ -81,6 +83,8 @@ fun SyncScreen(
                 ActionButton("取消", C.Card, C.Danger, onCancel)
             } else {
                 ActionButton("开始同步", C.Accent, C.OnAccent, onStart)
+                // PC 歌单只读镜像(同步时随清单落 meta.json):一键复制歌名到剪贴板,一行一个,按电脑勾选次序
+                ActionButton("导出歌单到剪贴板($setlistCount 首)", C.Card, C.Text, onExportSetlist)
             }
 
             if (p.removedOnPc.isNotEmpty() && !p.running) {

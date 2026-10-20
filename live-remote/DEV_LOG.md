@@ -1224,3 +1224,17 @@ setAppMediaVolToNative "appMediaVol_" / setParameters_VolumeAdjusterEvent`,再�
 `getParameters` 读不到(返回空),改读设置字串 + `ContentObserver`。据此做 `BgmAppVolume`:面板滑块、开唱 0.7 s 渐降→暂停、停唱 2 s 后
 播放→渐升、prefs 兜底恢复。**坑**:adb `settings put` 的值含 `;` 必须整体加引号,否则手机 shell 当命令分隔符把设置截断(已复原)。
 
+### 歌单勾选状态同步到手机 + 同步页「导出歌单」(2026-10-20)
+
+需求:手机直播模式下把电脑曲库管理页勾选的歌单带到手机,手机**只读不改**,用途是在「开始同步」按钮下面加「导出歌单」,一键把所有
+电脑端选中歌名复制到剪贴板、一行一个(发群/贴提词器用)。
+
+- **pc-service**:`phone_sync.build_manifest()` 每首加 `setlist_pos`(在 `STATE["setlist"]` 里的下标,-1=未勾选)+ 顶层 `setlist_count`;
+  `register(app, get_setlist=...)` 由 server 注入 `lambda: STATE["setlist"]`(phone_sync 不 import server,避免循环)。getter 异常兜底空表。
+- **LiveRemote**:`SyncManager.RemoteSong`/`LocalLibrary.Entry` 加 `setlistPos`,落 `meta.json` 的 `setlist_pos`;仅它变化也算 metaOnly 重写 meta
+  (电脑改勾选后再同步一次即刷新,不重下音频)。`LocalLibrary.setlistTitles()` 按次序出歌名;`RemoteViewModel.exportSetlist()` 复制到剪贴板 + Toast
+  条数;`SyncScreen` 加「导出歌单到剪贴板(N 首)」按钮(N 用 `produceState` 在 IO 线程扫 meta,随同步阶段/曲库变化刷新)。
+- 验证:真实曲库 142 首 / 歌单 73 首,清单 `setlist_count=73`、次序与 PC 勾选一致;APK assembleDebug 通过。
+  **pc-service 需重启**才带新字段(旧服务清单无 setlist_pos,手机按 -1 处理、按钮显示 0 首);手机需重装 APK。
+- **补(同日)**:导出时歌名**去方括号注释**(`成都[live][-1]` 变 `成都`;半角 `[]` 与全角 `【】` 都删,`LocalLibrary.cleanTitle`)。
+  「已复制 N 首」Toast 原本看不见:`MainActivity` 的 Toast 层画在设置/同步等全屏覆盖层**之前**,被同步页盖住;已挪到根 Box 最后绘制。

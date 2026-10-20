@@ -33,6 +33,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -64,7 +65,9 @@ import com.example.liveremote.ui.screens.SyncScreen
 import com.example.liveremote.ui.theme.C
 import com.example.liveremote.ui.theme.F
 import com.example.liveremote.ui.theme.LiveRemoteTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     private val vm: RemoteViewModel by viewModels()
@@ -229,16 +232,6 @@ private fun App(vm: RemoteViewModel) {
                 compact = st.isPhone, onGrant = vm::openBgmPermission)
         }
 
-        // Toast
-        toastMsg?.let { msg ->
-            Box(Modifier.fillMaxSize().padding(bottom = 150.dp), contentAlignment = Alignment.BottomCenter) {
-                Box(
-                    Modifier.clip(RoundedCornerShape(22.dp)).background(Color(0xFF1C1F27).copy(alpha = 0.96f))
-                        .padding(horizontal = 18.dp, vertical = 10.dp),
-                ) { Text(msg, color = C.Text, fontSize = F.sub) }
-            }
-        }
-
         // 点歌抽屉。每次打开重拉曲库:点歌次数随点随涨,只在连接时拉一次的话
         // 本场点过的歌次数/排序都是旧的,看着就"没按次数倒序"。
         if (pickerOpen) {
@@ -259,12 +252,29 @@ private fun App(vm: RemoteViewModel) {
 
         // 曲库同步(全屏覆盖,手机模式)
         if (showSync) {
+            // 歌单勾选数:同步结束/曲库变化时在 IO 线程重扫 meta.json
+            val setlistCount by produceState(0, sync.phase, library) {
+                value = withContext(Dispatchers.IO) { vm.localLibrary.setlistTitles().size }
+            }
             SyncScreen(
                 p = sync, host = vm.currentHost(), localCount = library.size, freeBytes = vm.localLibrary.freeBytes(),
+                setlistCount = setlistCount,
                 onStart = { vm.sync.start(vm.currentHost()) }, onCancel = vm.sync::cancel,
+                onExportSetlist = vm::exportSetlist,
                 onDeleteRemoved = { vm.sync.deleteRemoved(); vm.refreshLibrary() },
                 onClose = { showSync = false; vm.refreshLibrary() },
             )
+        }
+
+        // Toast:放在 Box 最后画,压在设置/同步/抽屉等全屏覆盖层之上(2026-10-20:原先画在覆盖层之前,
+        // 同步页「导出歌单」的"已复制"提示被同步页盖住看不见)
+        toastMsg?.let { msg ->
+            Box(Modifier.fillMaxSize().padding(bottom = 150.dp), contentAlignment = Alignment.BottomCenter) {
+                Box(
+                    Modifier.clip(RoundedCornerShape(22.dp)).background(Color(0xFF1C1F27).copy(alpha = 0.96f))
+                        .padding(horizontal = 18.dp, vertical = 10.dp),
+                ) { Text(msg, color = C.Text, fontSize = F.sub) }
+            }
         }
     }
 }

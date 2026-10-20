@@ -45,13 +45,19 @@ WebSocket 客户端连 pc-service(`ws://<电脑IP>:8765/ws`),曲库走 `GET /lib
 
 **本地曲库** `local/LocalLibrary`:`<外部私有目录>/library/<mid>/{acc.pcm, vocal.pcm, karaoke.json, meta.json}`。PCM 为**明文** s16le 立体声
 44100(pc-service 下发时边读边解 XOR,**密钥不出 PC**);`karaoke.json` 就是 `/song/{mid}/karaoke` 的原文(共用 `model/LyricsJson.parseKaraokeJson`);
-`meta.json` 最后写=完整标记,含 PC 侧 `acc_size/acc_mtime/vocal_*/lyr_mtime` 供增量比对。点歌次数/调式覆盖在 SharedPreferences `local_lib`;
+`meta.json` 最后写=完整标记,含 PC 侧 `acc_size/acc_mtime/vocal_*/lyr_mtime` 供增量比对,另存 `setlist_pos`(PC 歌单勾选次序,-1=未勾选;
+**只读镜像**,`setlistTitles()` 按次序出歌名)。点歌次数/调式覆盖在 SharedPreferences `local_lib`;
 **点歌次数手机端独立从 0 计、不与 PC 同步**(作者定,2026-10-11;`plays_seed` 只是快照不参与计数)。
 **卸载/清数据即清空**(重同步≈10 分钟);`backup_rules`/`data_extraction_rules` 已排除该目录。
 
 **同步** `sync/SyncManager` + `SyncScreen`(设置页「同步曲库 →」):拉 `/library/manifest` → 逐歌比对 → 单连接顺序下载 `/song/{mid}/pcm/{acc|vocal}`
 (`.part` + `.part.json{size,mtime}`,`Range: bytes=N-` 续传,收 200 则重来;长度校验后 rename)+ `karaoke.json` → 写 meta。取消保留 .part;
 PC 已删的歌只列出、按钮删;同步前查空间。140 首 ≈ 17 GB,WiFi 20–40 MB/s ≈ 8–15 分钟。**开播前同步完**,别边直播边同步。
+**导出歌单(2026-10-20)**:「开始同步」下方「导出歌单到剪贴板(N 首)」——把上次同步时 PC 勾选的歌单歌名**一行一个、按电脑勾选次序**
+复制到剪贴板(`RemoteViewModel.exportSetlist` → `LocalLibrary.setlistTitles`),**歌名去掉方括号注释**(`成都[live][-1]`→`成都`,
+半角 `[]`/全角 `【】` 都删,`LocalLibrary.cleanTitle`),完成 Toast「已复制 N 首」,空则 Toast 提示先在电脑勾选再同步。
+Toast 层已挪到 `MainActivity` 根 Box 最后绘制,压在设置/同步/抽屉覆盖层之上(原先被全屏同步页盖住看不见)。清单里仅
+`setlist_pos` 变化也会重写 meta(metaOnly),所以电脑改完勾选再点一次同步即可刷新,不用重下音频。手机端只读、不改 PC 歌单。
 
 **音频引擎** `audio/`(纯 Kotlin,无 NDK):
 - `Wsola.kt` 逐跳等价移植 Python audiotsm WSOLA(`L=1024,S=512,tolerance=512`,周期 Hann,`H=int(512*speed)` 保留截断语义,**逐声道独立 delta 搜索**),

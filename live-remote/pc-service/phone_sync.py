@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """手机直播模式:曲库下发接口(手机 App 把整个曲库同步到本机,离线独立播放)。
 
-- GET /library/manifest            曲库清单 + 四件套尺寸/mtime(手机做增量同步比对)
+- GET /library/manifest            曲库清单 + 四件套尺寸/mtime(手机做增量同步比对)+ 每首 setlist_pos
+                                   (在 PC 歌单里的勾选次序,-1=未勾选;手机只读,用来"导出歌单")
 - GET /song/{mid}/pcm/{acc|vocal}  伴奏/原唱 PCM,**边读边解 XOR** 发明文(密钥不出 PC),支持 HTTP Range 续传
 
 两条路由都是同步 `def`:FastAPI 把它们丢线程池跑,StreamingResponse 的同步生成器也走
@@ -29,6 +30,9 @@ _KS_FULL = _KEY * (CHUNK // 256 + 1)         # 1 MiB + 256 B 密钥流,按相位
 
 _TRACKS = {"acc": "_accompany.pcm", "vocal": "_kongsinger.pcm"}
 
+# 取 PC 歌单(STATE["setlist"] 的 mid 列表)的回调,由 server.register 注入;本模块不 import server(循环)。
+_get_setlist = lambda: []  # noqa: E731
+
 
 def _song_dir(mid):
     return os.path.join(config.KARAOKE_LIBRARY_DIR, mid)
@@ -44,9 +48,14 @@ def _stat(path):
 
 # ---------------------------------------------------- 清单
 def build_manifest():
-    """{"version", "count", "songs":[{mid,title,artist,key,plays,has_notes,acc_size,acc_mtime,
-    vocal_size,vocal_mtime,lyr_mtime}]};缺任一 PCM 的歌不列(导入中/不完整)。"""
+    """{"version", "count", "setlist_count", "songs":[{mid,title,artist,key,plays,has_notes,setlist_pos,
+    acc_size,acc_mtime,vocal_size,vocal_mtime,lyr_mtime}]};缺任一 PCM 的歌不列(导入中/不完整)。
+    setlist_pos = 该曲在 PC 歌单(曲库管理页勾选)里的次序,-1 = 未勾选;手机端只读不改。"""
     songs = []
+    try:
+        setlist_pos = {str(m): i for i, m in enumerate(_get_setlist() or [])}
+    except Exception:
+        setlist_pos = {}
     for mid, v in library.manifest().items():
         d = _song_dir(mid)
         acc = _stat(os.path.join(d, mid + "_accompany.pcm"))
@@ -62,6 +71,7 @@ def build_manifest():
             "key": int(v.get("key", 0)),
             "plays": int(v.get("plays", 0)),
             "has_notes": bool(note and note[0] > 0),
+            "setlist_pos": setlist_pos.get(mid, -1),
             "acc_size": acc[0], "acc_mtime": acc[1],
             "vocal_size": voc[0], "vocal_mtime": voc[1],
             "lyr_mtime": max((qrc or (0, 0))[1], (note or (0, 0))[1]),
@@ -70,7 +80,8 @@ def build_manifest():
         version = int(os.stat(config.LIBRARY_JSON).st_mtime * 1000)
     except OSError:
         version = int(time.time() * 1000)
-    return {"version": version, "count": len(songs), "songs": songs}
+    return {"version": version, "count": len(songs),
+            "setlist_count": sum(1 for x in songs if x["setlist_pos"] >= 0), "songs": songs}
 
 
 # ---------------------------------------------------- 解密流
@@ -119,7 +130,12 @@ def _parse_range(header, size):
 
 
 # ---------------------------------------------------- 路由
-def register(app):
+def register(app, get_setlist=None):
+    """get_setlist: 无参回调 → PC 歌单 mid 列表(server 传 `lambda: STATE["setlist"]`)。"""
+    global _get_setlist
+    if get_setlist is not None:
+        _get_setlist = get_setlist
+
     @app.get("/library/manifest")
     def get_manifest():
         return build_manifest()

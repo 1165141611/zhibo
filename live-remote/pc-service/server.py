@@ -1273,7 +1273,8 @@ async def get_song_karaoke(mid: str):
 
 
 # 手机直播模式:曲库清单 + PCM 流式解密下载(Range 续传),见 phone_sync.py。必须在 StaticFiles 挂载前注册。
-phone_sync.register(app)
+# 清单附带 PC 歌单勾选次序(setlist_pos),手机只读、用于「导出歌单」复制到剪贴板。
+phone_sync.register(app, get_setlist=lambda: STATE.get("setlist", []))
 
 # 测试网页(static/index.html)挂在根路径。ws / library 路由已先注册,不受影响。
 if os.path.isdir(STATIC_DIR):

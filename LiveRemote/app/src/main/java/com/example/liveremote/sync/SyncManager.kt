@@ -42,6 +42,7 @@ data class SyncProgress(
  * 逐歌下载 `/song/{mid}/pcm/{acc|vocal}`(明文 PCM,HTTP Range 断点续传)+ `/song/{mid}/karaoke`。
  * 单连接顺序下载;`.part` 临时文件 + `.part.json{size,mtime}` 记来源,校验长度后 rename;meta.json 最后写。
  * 取消保留 .part 续传。PC 已删的歌只列出,不自动删。
+ * 清单里每首的 `setlist_pos`(PC 歌单勾选次序)原样落 meta.json,仅元数据变化也会重写 meta(metaOnly)。
  */
 class SyncManager(private val lib: LocalLibrary, private val scope: CoroutineScope) {
 
@@ -57,8 +58,9 @@ class SyncManager(private val lib: LocalLibrary, private val scope: CoroutineSco
     private class RemoteSong(
         val mid: String, val title: String, val artist: String, val key: Int, val plays: Int, val hasNotes: Boolean,
         val accSize: Long, val accMtime: Long, val vocalSize: Long, val vocalMtime: Long, val lyrMtime: Long,
+        val setlistPos: Int,   // PC 歌单勾选次序,-1=未勾选(只读镜像,供「导出歌单」)
     ) {
-        fun toEntry() = LocalLibrary.Entry(mid, title, artist, key, plays, hasNotes, accSize, accMtime, vocalSize, vocalMtime, lyrMtime)
+        fun toEntry() = LocalLibrary.Entry(mid, title, artist, key, plays, hasNotes, accSize, accMtime, vocalSize, vocalMtime, lyrMtime, setlistPos)
     }
 
     private class Plan(val song: RemoteSong, val needAcc: Boolean, val needVocal: Boolean, val needLyr: Boolean, val metaOnly: Boolean) {
@@ -102,7 +104,7 @@ class SyncManager(private val lib: LocalLibrary, private val scope: CoroutineSco
             val needVocal = m == null || m.vocalSize != s.vocalSize || m.vocalMtime != s.vocalMtime || !lib.vocalFile(s.mid).isFile
             val needLyr = m == null || m.lyrMtime != s.lyrMtime || !lib.karaokeFile(s.mid).isFile
             val metaOnly = m != null && !needAcc && !needVocal && !needLyr &&
-                (m.title != s.title || m.artist != s.artist || m.key != s.key || m.hasNotes != s.hasNotes)
+                (m.title != s.title || m.artist != s.artist || m.key != s.key || m.hasNotes != s.hasNotes || m.setlistPos != s.setlistPos)
             Plan(s, needAcc, needVocal, needLyr, metaOnly)
         }.filter { it.needAcc || it.needVocal || it.needLyr || it.metaOnly }
         val remoteMids = manifest.map { it.mid }.toSet()
@@ -162,6 +164,7 @@ class SyncManager(private val lib: LocalLibrary, private val scope: CoroutineSco
                     o.getString("mid"), o.optString("title"), o.optString("artist"), o.optInt("key", 0), o.optInt("plays", 0),
                     o.optBoolean("has_notes", true), o.getLong("acc_size"), o.getLong("acc_mtime"),
                     o.getLong("vocal_size"), o.getLong("vocal_mtime"), o.optLong("lyr_mtime", 0),
+                    o.optInt("setlist_pos", -1),
                 )
             }
         }
