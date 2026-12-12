@@ -6,13 +6,16 @@ import sys
 import tkinter as tk
 from ctypes import wintypes
 from dataclasses import dataclass
+from time import monotonic
 
 
 _LOG = logging.getLogger(__name__)
 _PANEL_WIDTH, _PANEL_HEIGHT = 296, 267
 _POLL_MS, _SETTLE_MS = 250, 220
 _HOVER_MS, _LEAVE_MS = 175, 360
+_FADE_IN_MS, _FADE_OUT_MS, _FRAME_MS = 120, 100, 15
 _HANDLE_SIZE, _HANDLE_GAP, _LAYOUT_VERSION = 44, 3, 2
+_BALL_BG = "#102841"
 _EDGES = ("left", "right", "top", "bottom")
 
 
@@ -130,6 +133,11 @@ class _WindowsPlacement:
         self._user.SetWindowPos.argtypes = (wintypes.HWND, wintypes.HWND, ctypes.c_int,
                                             ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT)
         self._user.SetWindowPos.restype = wintypes.BOOL
+        self._user.RedrawWindow.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT),
+                                           wintypes.HANDLE, wintypes.UINT)
+        self._user.RedrawWindow.restype = wintypes.BOOL
+        self._user.SystemParametersInfoW.argtypes = (wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT)
+        self._user.SystemParametersInfoW.restype = wintypes.BOOL
         self._user.MonitorFromRect.argtypes = (ctypes.POINTER(wintypes.RECT), wintypes.DWORD)
         self._user.MonitorFromRect.restype = wintypes.HANDLE
         self._user.MonitorFromPoint.argtypes = (wintypes.POINT, wintypes.DWORD)
@@ -190,6 +198,16 @@ class _WindowsPlacement:
 
     def dragging(self):
         return bool(self._user.GetAsyncKeyState(0x01) & 0x8000)  # VK_LBUTTON
+
+    def animations_enabled(self):
+        enabled = wintypes.BOOL(1)
+        self._user.SystemParametersInfoW(0x1042, 0, ctypes.byref(enabled), 0)  # SPI_GETCLIENTAREAANIMATION
+        return bool(enabled.value)
+
+    def redraw(self):
+        # 透明期间同步准备标题栏和子控件，避免合成器先拿到空白帧。
+        flags = 0x0001 | 0x0080 | 0x0100 | 0x0400  # INVALIDATE | ALLCHILDREN | UPDATENOW | FRAME
+        self._user.RedrawWindow(self._hwnd(), None, None, flags)
 
     def dark_title(self):
         try:
@@ -272,6 +290,9 @@ class DesktopPanelWindow:
         self._reported_visible = False
         self._poll_job = self._restore_job = self._geometry_job = self._focus_job = None
         self._hover_job = self._leave_job = self._ball_job = None
+        self._fade_job = None
+        self._opacity = 1.0
+        self._closing_on_leave = False
         self._hover_armed = self._hover_blocked = False
         self._last_bounds = None
         self._ball = self._ball_native = self._ball_bounds = self._ball_image = None
@@ -297,6 +318,7 @@ class DesktopPanelWindow:
                 _LOG.debug("原生窗口定位不可用", exc_info=True)
         self._view = DesktopPanelView(self._window, url=url, invoke=invoke,
                                       on_toggle_pin=self._toggle_pin, scale=self._scale)
+        self._window.configure(background=self._view.cget("background"))
         self._view.pack(fill="both", expand=True)
         self._update_chrome()
         self._window.protocol("WM_DELETE_WINDOW", self._dismiss)
@@ -330,6 +352,7 @@ class DesktopPanelWindow:
                     self._expand(activate=True)
                 return
             if self._window.state() == "iconic":
+                self._set_opacity(0.0)
                 self._window.deiconify()
             if activate:
                 self._schedule_focus()
@@ -346,24 +369,30 @@ class DesktopPanelWindow:
         if not self._visible or self._expanded:
             return
         self._expanded = True
+        self._closing_on_leave = False
         self._hover_armed = by_hover
         self._cancel("_hover_job")
         self._cancel("_leave_job")
+        self._cancel("_fade_job")
         self._render()
+        mapped = self._window.winfo_viewable()
+        if not mapped:
+            self._set_opacity(0.0)
         bounds, _ = self._restored_target()
         self._request_bounds(bounds)
         self._restore_job = self._window.after_idle(self._restore_placement)
-        self._window.deiconify()
+        if not mapped:
+            self._window.deiconify()
         if activate:
             self._schedule_focus()
 
-    def _collapse(self):
+    def _collapse(self, *, on_leave=False):
         self._expanded = False
+        self._closing_on_leave = on_leave
         self._hover_armed = False
         self._cancel_window_jobs()
         self._show_ball()
-        self._window.withdraw()
-        self._hover_blocked = self._pointer_region() == "ball"
+        self._fade_to(0.0)
 
     def _dismiss(self):
         if not self._visible:
@@ -380,12 +409,52 @@ class DesktopPanelWindow:
             self._settle_placement(collapse=False)
         self._visible = False
         self._expanded = False
+        self._closing_on_leave = False
         self._ball_drag = None
         self._cancel_window_jobs()
         self._hide_ball()
-        self._window.withdraw()
+        self._fade_to(0.0)
         self._persist(visible=False)
         self._report_visibility(False)
+
+    def _set_opacity(self, opacity):
+        if self._opacity != opacity:
+            self._window.attributes("-alpha", opacity)
+            self._opacity = opacity
+
+    def _fade_to(self, target):
+        self._cancel("_fade_job")
+        origin = self._opacity
+
+        def finish():
+            self._set_opacity(target)
+            if target == 0.0:
+                closed_by_leave = self._closing_on_leave
+                self._closing_on_leave = False
+                self._window.withdraw()
+                self._hover_blocked = not closed_by_leave and self._visible and self._pointer_region() == "ball"
+
+        if (origin == target or not self._window.winfo_viewable() or
+                (self._native is not None and not self._native.animations_enabled())):
+            finish()
+            return
+        started = monotonic()
+        duration_ms = _FADE_IN_MS if target > origin else _FADE_OUT_MS
+        duration = max(_FRAME_MS, duration_ms * abs(target - origin)) / 1000
+
+        def step():
+            self._fade_job = None
+            if self._reverse_leave():
+                return
+            progress = (monotonic() - started) / duration
+            if progress >= 1.0:
+                finish()
+            else:
+                eased = progress * progress * (3 - 2 * progress)
+                self._set_opacity(origin + (target - origin) * eased)
+                self._fade_job = self._window.after(_FRAME_MS, step)
+
+        self._fade_job = self._window.after(_FRAME_MS, step)
 
     def toggle(self):
         if self._visible and self._window.state() != "iconic":
@@ -428,11 +497,11 @@ class DesktopPanelWindow:
         self._update_chrome()
 
     def _make_ball(self):
-        self._ball = tk.Toplevel(self._master)
+        self._ball = tk.Toplevel(self._master, background=_BALL_BG)
         self._ball.withdraw()
         self._ball.overrideredirect(True)
         self._ball.attributes("-topmost", True)
-        self._ball_canvas = tk.Canvas(self._ball, bg="#102841", bd=0, highlightthickness=0,
+        self._ball_canvas = tk.Canvas(self._ball, bg=_BALL_BG, bd=0, highlightthickness=0,
                                       takefocus=True, cursor="hand2")
         self._ball_canvas.pack(fill="both", expand=True)
         self._ball_item = self._ball_canvas.create_image(0, 0, anchor="nw")
@@ -456,7 +525,7 @@ class DesktopPanelWindow:
         from PIL import Image, ImageDraw, ImageTk
 
         n = size * 4
-        image = Image.new("RGB", (n, n), "#102841")
+        image = Image.new("RGB", (n, n), _BALL_BG)
         draw = ImageDraw.Draw(image)
         draw.ellipse((0, 0, n - 1, n - 1), fill="#62dded")
         inset = max(1, round(n * .05))
@@ -526,7 +595,7 @@ class DesktopPanelWindow:
 
     def _ball_hover(self):
         self._hover_job = None
-        if self._ball_drag is None and not self._hover_blocked and self._pointer_region() == "ball":
+        if not self._drag_in_progress() and not self._hover_blocked and self._pointer_region() == "ball":
             self._expand(by_hover=True)
 
     def _ball_activate(self, _event):
@@ -615,8 +684,17 @@ class DesktopPanelWindow:
             return "ball"
         return None
 
+    def _drag_in_progress(self):
+        return self._ball_drag is not None or (self._native is not None and self._native.dragging())
+
+    def _reverse_leave(self):
+        if self._closing_on_leave and self._pointer_region() == "panel" and not self._drag_in_progress():
+            self._expand(by_hover=True)
+            return True
+        return False
+
     def _pointer_enter(self, _event):
-        if self._expanded and self._preferences["floating"]:
+        if not self._reverse_leave() and self._expanded and self._opacity > 0 and self._preferences["floating"]:
             self._track_hover()
 
     def _pointer_leave(self, _event):
@@ -647,11 +725,10 @@ class DesktopPanelWindow:
             return
         if self._pointer_region() is not None:
             return
-        if (self._ball_drag is not None or self._window.grab_current() is not None or
-                (self._native is not None and self._native.dragging())):
+        if self._window.grab_current() is not None or self._drag_in_progress():
             self._queue_leave()
         else:
-            self._collapse()
+            self._collapse(on_leave=True)
 
     def _current_bounds(self):
         if self._native is not None:
@@ -740,6 +817,11 @@ class DesktopPanelWindow:
                 self._show_ball()
         else:
             self._persist(bounds=bounds.as_list())
+        if self._opacity < 1.0:
+            if self._native is not None:
+                self._native.redraw()
+            self._fade_to(1.0)
+        self._schedule_poll()
 
     def _on_configure(self, event):
         if event.widget is self._window and self._expanded and self._restore_job is None:
@@ -806,12 +888,13 @@ class DesktopPanelWindow:
             # Tk 映射后才有最终装饰边框的 HWND。
             self._cancel("_restore_job")
             self._restore_job = self._window.after_idle(self._restore_placement)
-            self._schedule_poll()
             self._report_visibility(True)
 
     def _on_unmap(self, event):
         if event.widget is self._window:
             self._cancel("_poll_job")
+            self._cancel("_fade_job")
+            self._closing_on_leave = False
             if self._visible and self._preferences["floating"]:
                 if self._expanded and self._window.state() == "iconic":
                     self._collapse()
@@ -824,7 +907,7 @@ class DesktopPanelWindow:
 
     def _cancel_window_jobs(self):
         for attr in ("_poll_job", "_restore_job", "_geometry_job", "_focus_job",
-                     "_hover_job", "_leave_job", "_ball_job"):
+                     "_hover_job", "_leave_job", "_ball_job", "_fade_job"):
             self._cancel(attr)
 
     def _cancel(self, attr):

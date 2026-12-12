@@ -1,6 +1,7 @@
 import unittest
+from unittest.mock import Mock
 
-from desktop_window import (DesktopPanelWindow, _Bounds, _fit_to_work_area, _flyout_layout,
+from desktop_window import (DesktopPanelWindow, _Bounds, _HOVER_MS, _fit_to_work_area, _flyout_layout,
                             _near_edge, _snap_ball, _stored_bounds)
 
 
@@ -83,3 +84,35 @@ class DesktopPlacementTest(unittest.TestCase):
                         [2**31, 0, 420, 550]):
             with self.subTest(invalid=invalid):
                 self.assertIsNone(_stored_bounds(invalid))
+
+
+class DesktopFadeTest(unittest.TestCase):
+    def setUp(self):
+        self.panel = DesktopPanelWindow.__new__(DesktopPanelWindow)
+        self.panel._visible = True
+        self.panel._expanded = False
+        self.panel._closing_on_leave = True
+        self.panel._ball_drag = None
+        self.panel._hover_blocked = False
+        self.panel._hover_job = None
+        self.panel._window = Mock()
+        self.panel._native = Mock()
+        self.panel._native.dragging.return_value = False
+        self.panel._expand = Mock()
+
+    def test_ball_reentry_queues_hover_without_reversing_fade(self):
+        self.panel._pointer_region = lambda: "ball"
+        self.panel._ball_enter(None)
+        self.assertFalse(self.panel._reverse_leave())
+        self.panel._window.after.assert_called_once_with(_HOVER_MS, self.panel._ball_hover)
+        self.panel._expand.assert_not_called()
+
+    def test_dragging_over_panel_does_not_reverse_fade(self):
+        self.panel._pointer_region = lambda: "panel"
+        self.panel._native.dragging.return_value = True
+        self.assertFalse(self.panel._reverse_leave())
+        self.panel._expand.assert_not_called()
+
+        self.panel._native.dragging.return_value = False
+        self.assertTrue(self.panel._reverse_leave())
+        self.panel._expand.assert_called_once_with(by_hover=True)
