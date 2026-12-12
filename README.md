@@ -20,7 +20,7 @@
 
 | 目录 | 是什么 | 技术栈 | 文档 |
 |---|---|---|---|
-| [`live-remote/`](live-remote/) | PC 后台遥控服务(声卡场景 + BGM 控制) | Python / FastAPI + WebSocket | [README](live-remote/README.md) · [DEV_LOG](live-remote/DEV_LOG.md) |
+| [`live-remote/`](live-remote/) | Windows 控制台、曲库管理、网页遥控和直播后台服务 | Python / Tk / FastAPI + WebSocket | [README](live-remote/README.md) · [DEV_LOG](live-remote/DEV_LOG.md) |
 | [`LiveRemote/`](LiveRemote/) | 安卓 App:电脑直播=全屏遥控/点歌/看词;手机直播=本机播伴奏(曲库从电脑同步,离线可用) | Kotlin / Compose | [README](LiveRemote/README.md) |
 | [`karaoke-player/`](karaoke-player/) | 自制干净歌词/音高/伴奏播放器 | Python / PySide6 + sounddevice | [README](karaoke-player/README.md) |
 
@@ -28,8 +28,8 @@
 
 ## 两套系统的关系
 
-- **直播遥控系统**:让你直播时能离开电脑,用手机切声卡场景、控背景音乐。PC 端已完成;安卓 App 已到原生
-  三页签(演唱/队列/遥控),持续打磨。**2026-10-11 加手机直播模式**:手机声卡直播时 App 本机放伴奏(整库明文 PCM 同步到手机,
+- **直播遥控系统**支持电脑和手机切换声卡场景、控制直播窗口。Windows 控制台可收成贴边悬浮球，托盘负责唤出、隐藏和退出。
+  安卓 App 提供演唱、队列和遥控三个页签。手机直播模式在手机本机播放伴奏(整库明文 PCM 同步到手机,
   pc-service 边读边解密下发),歌词/音准线给主播自己看,QQ音乐 联动走音频焦点;电脑直播模式原样保留。
 - **自制K歌播放器**:解决直播间歌词显示问题(原来投屏抠图效果差)。**已整合进 live-remote 中枢、多曲可用**:
   曲库管理(勾选加歌单/编辑/搜索)、KTV 双行歌词 + 压扁音准线(由白染蓝)、竖屏 3:4 绿幕窗、字体循环、

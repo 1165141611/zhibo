@@ -24,6 +24,7 @@ import re
 import time
 import threading
 from bisect import bisect_left, bisect_right
+from collections import OrderedDict
 from itertools import accumulate, pairwise
 
 import numpy as np
@@ -32,6 +33,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from assets import Song, SAMPLE_RATE, load_pcm
 from audio_engine import AudioEngine
+from green_screen_style import DEFAULT_GREEN_SCREEN_STYLE
 from smtc_publisher import SmtcPublisher
 
 # ------------------------------------------------ 配置
@@ -123,9 +125,11 @@ class KaraokeWindow(QtWidgets.QWidget):
         ("楷体", "KaiTi", True),
     ]
     MARQUEE_SPEED = 45          # 顶端歌单滚动速度(像素/秒)
+    SETLIST_TILE_LIMIT = 32     # 大曲库只驻留当前窗口附近用过的歌名字图
 
     def __init__(self, song: Song, publish_smtc=True, service_mode=False):
         super().__init__()
+        style = DEFAULT_GREEN_SCREEN_STYLE
         self.song = song
         self.service_mode = service_mode            # 由服务器托管时:Esc=隐藏而非退出
         self.accompany = song.accompany()          # 伴奏(key=0)
@@ -138,20 +142,20 @@ class KaraokeWindow(QtWidgets.QWidget):
         self.show_setlist = True                    # 顶端滚动歌单显隐(O 键;同 P 一起缓存)
         self.setlist_titles = []                    # 歌单歌名(pc-service 据曲库勾选推来)
         self.setlist_y = 24                         # 歌单竖直位置(鼠标拖动/Ctrl+↑↓;缓存)
-        self._setlist_pix = None                    # 歌单滚动条 pixmap(内容/字体/样式变时重建)
+        self._setlist_pix = None                    # 滚动歌单尺寸与最近可见歌名的 pixmap
         self._setlist_drag = False                  # 是否正在竖直拖歌单(vs 拖整窗)
         self._setlist_drag_off = 0                  # 拖动时鼠标相对歌单顶的偏移(仅纵向)
         # ── 歌单/歌词样式(绿幕样式控制窗可调:字体大小/描边粗细/描边颜色/左右边距)──
         # 歌单/歌词都是**水平居中**组件,边距 = 离窗口左右两侧的距离(=居中带宽度)。
         # 描边颜色 = 那圈黑 keyline/描边的颜色(默认黑,绿幕最干净;歌词 KTV 蓝白填充不受此控)。
-        self.setlist_pt = 20                        # 歌单字号
-        self.setlist_outline = 4                    # 歌单描边宽
-        self.setlist_color = QtGui.QColor(0, 0, 0)  # 歌单描边色
-        self.setlist_margin = 40                    # 歌单左右边距(居中带)
-        self.lyric_pt = 30                          # 歌词字号(= font_big 大小)
-        self.lyric_outline = self.OW_BLACK          # 歌词黑 keyline/描边宽
-        self.lyric_color = QtGui.QColor(0, 0, 0)    # 歌词描边(keyline)色;KTV 蓝白填充不变
-        self.lyric_margin = 43                      # 歌词左右边距(≈原 w*0.06)
+        self.setlist_pt = style["setlist_pt"]
+        self.setlist_outline = style["setlist_outline"]
+        self.setlist_color = QtGui.QColor(style["setlist_color"])
+        self.setlist_margin = style["setlist_margin"]
+        self.lyric_pt = style["lyric_pt"]
+        self.lyric_outline = style["lyric_outline"]
+        self.lyric_color = QtGui.QColor(style["lyric_color"])
+        self.lyric_margin = style["lyric_margin"]
         # 礼物菜单:绿幕左侧竖排"礼物→权益"引导条(如 🎈点歌 / 🍰插队)。内容由 pc-service
         # 「礼物菜单配置」窗选礼物+填自定义文字后经 IPC `gifts` 推来;G 键/IPC 显隐;鼠标可单独拖动
         # (命中检测:按在礼物条上拖它、否则拖整窗),位置/显隐经 STATE 上报 pc-service 缓存。
@@ -159,10 +163,10 @@ class KaraokeWindow(QtWidgets.QWidget):
         self.gift_items = []                        # 礼物条内容 [{icon,text}](顺序即显示顺序)
         self.gift_x = 24                            # 礼物条左上角 x(鼠标拖动;缓存)
         self.gift_y = 300                           # 左上角 y(默认左侧偏上,避开顶端歌单带)
-        self.gift_scale = 1.0                       # 礼物菜单整体缩放(配置窗滑块调,IPC gift_scale;缓存)
-        self.gift_outline = self.GIFT_OUTLINE_DEF   # 描边宽(配置窗滑块;IPC gift_outline;缓存)
-        self.gift_gap = self.GIFT_GAP_DEF           # 卡片竖直间距(配置窗滑块;IPC gift_gap;缓存)
-        self.gift_color = QtGui.QColor(self.GIFT_COLOR_DEF)  # 描边颜色(配置窗取色器;IPC gift_color;缓存)
+        self.gift_scale = style["gift_scale"]
+        self.gift_outline = style["gift_outline"]
+        self.gift_gap = style["gift_gap"]
+        self.gift_color = QtGui.QColor(style["gift_color"])
         self._gift_pix = None                       # 预合成卡片 pixmap 缓存(内容/字体/DPR/尺寸/描边 变时重建)
         self._gift_drag = False                     # 是否正在拖礼物条(vs 拖整窗)
         self._gift_drag_off = (0, 0)                # 拖动时鼠标相对礼物条左上角的偏移
@@ -214,8 +218,13 @@ class KaraokeWindow(QtWidgets.QWidget):
 
         self._init_ui()
         self.timer = QtCore.QTimer(self)
-        self.timer.timeout.connect(self._tick_paint)
-        self.timer.start(16)                        # ~60fps(仅可见时真正重绘)
+        self.timer.setInterval(16)
+        self.timer.timeout.connect(self.update)
+        self._hide_timer = QtCore.QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.setTimerType(QtCore.Qt.TimerType.PreciseTimer)
+        self._hide_timer.setInterval(80)            # 先留几帧给直播伴侣抓取纯绿画面
+        self._hide_timer.timeout.connect(self._hide_and_release)
         # SMTC 进度/状态每 500ms 同步一次
         self.smtc_timer = QtCore.QTimer(self)
         self.smtc_timer.timeout.connect(self._smtc_tick)
@@ -245,6 +254,47 @@ class KaraokeWindow(QtWidgets.QWidget):
         self._setlist_pix = None        # 歌单用 font_small,字体变了要重建
         self._title_card = None         # 标题卡用同族字体,字体变了要重建
         self._gift_pix = None           # 礼物卡片文字用同族字体,字体变了要重建
+
+    def _apply_style(self, style):
+        """一次应用样式值，只使受影响的位图缓存失效。"""
+        changed = set()
+        for key, value in style.items():
+            if key in self._STYLE_COLOR_ARGS:
+                value = QtGui.QColor(value)
+            if value != getattr(self, key):
+                setattr(self, key, value)
+                changed.add(key)
+
+        if "setlist_pt" in changed:
+            self.font_small.setPointSize(self.setlist_pt)
+        if "lyric_pt" in changed:
+            self.font_big.setPointSize(self.lyric_pt)
+            self._line_h = QtGui.QFontMetrics(self.font_big).height()
+            self._plain_cache.clear()
+            self._title_card = None     # 标题卡描边按歌词字号缩放
+        if changed & {"setlist_pt", "setlist_outline", "setlist_color"}:
+            self._setlist_pix = None
+        if changed & {"lyric_pt", "lyric_outline", "lyric_color"}:
+            self._word_cache.clear()
+        if changed & {"gift_scale", "gift_outline", "gift_color"}:
+            self._gift_pix = None
+        if changed and self.isVisible():
+            self.update()
+
+    def _apply_style_command(self, name, arg):
+        if name in self._STYLE_COLOR_ARGS:
+            color = QtGui.QColor(arg.strip())
+            if color.isValid():
+                self._apply_style({name: color})
+            return
+
+        key, cast, lo, hi = self._STYLE_NUMBER_ARGS[name]
+        try:
+            value = float(arg)
+        except ValueError:
+            return
+        if math.isfinite(value):
+            self._apply_style({key: max(lo, min(hi, cast(value)))})
 
     def _flash_status(self, text, ms=2000):
         """左下角状态栏临时提示(如切字体),ms 后若没被新提示替换则清掉。"""
@@ -310,20 +360,16 @@ class KaraokeWindow(QtWidgets.QWidget):
         return pitch_top, pitch_h, cy_top
 
     def _setlist_entry(self):
-        """歌单滚动条:歌名用空格连接、尾部补空格(循环无缝)→ 一张 pixmap,内容/字体变时重建。"""
+        """缓存滚动带每首歌的起点。只有进入可见区域的歌名才栅格化。"""
         if self._setlist_pix is None:
             if not self.setlist_titles:
                 return None
-            sep = "　"             # 一个全角空格(原两个,间隔缩小一半)
-            text = sep.join(_viewer_title(t) for t in self.setlist_titles) + sep
             fm = QtGui.QFontMetrics(self.font_small)
-            total = fm.horizontalAdvance(text)
-            # 白底 + 可调描边(样式窗:描边宽 setlist_outline、色 setlist_color;默认黑,KTV 字幕款)
-            ow = max(1, int(round(self.setlist_outline)))
-            self._setlist_pix = (total, fm.height(),
-                                 self._make_line_pixmap([(text, total)], self.font_small,
-                                                        self.COL_UNSUNG,
-                                                        strokes=[(self.setlist_color, ow)]))
+            gap = max(1, fm.horizontalAdvance("　"))
+            titles = [_viewer_title(t) for t in self.setlist_titles]
+            entries = [(title, fm.horizontalAdvance(title)) for title in titles]
+            offsets = list(accumulate((width + gap for _, width in entries), initial=0))
+            self._setlist_pix = (offsets[-1], fm.height(), offsets[:-1], entries, OrderedDict())
         return self._setlist_pix
 
     def _setlist_h(self):
@@ -335,20 +381,38 @@ class KaraokeWindow(QtWidgets.QWidget):
         return m, w - 2 * m
 
     def _draw_setlist(self, p, w):
-        """顶端横向循环滚动歌单(只歌名,空格分隔)。**水平居中带**(左右留 setlist_margin)内
-        平铺两份+裁剪,时钟驱动无缝滚。"""
+        """在居中带内循环绘制可见歌名，按歌名复用有界位图缓存。"""
         ent = self._setlist_entry()
         if not ent:
             return
-        period, fh, pix = ent
+        period, fh, starts, entries, tiles = ent
         y = self.setlist_y
         bx, bw = self._setlist_band(w)
+        right = bx + bw
         off = (time.monotonic() * self.MARQUEE_SPEED) % period
         p.save()
         p.setClipRect(QtCore.QRectF(bx, y, bw, fh + 2 * self.PAD))
         x = bx - off
-        while x < bx + bw:
-            p.drawPixmap(QtCore.QPointF(x - self.PAD, y), pix)
+        while x - self.PAD < right:
+            first = max(0, bisect_right(starts, bx - x - self.PAD) - 1)
+            for i in range(first, len(entries)):
+                left = x + starts[i] - self.PAD
+                if left >= right:
+                    break
+                title, width = entries[i]
+                if not title or left + width + 2 * self.PAD <= bx:
+                    continue
+                pix = tiles.get(title)
+                if pix is None:
+                    ow = max(1, int(round(self.setlist_outline)))
+                    pix = self._make_line_pixmap([(title, width)], self.font_small, self.COL_UNSUNG,
+                                                strokes=[(self.setlist_color, ow)])
+                    tiles[title] = pix
+                    if len(tiles) > self.SETLIST_TILE_LIMIT:
+                        tiles.popitem(last=False)
+                else:
+                    tiles.move_to_end(title)
+                p.drawPixmap(QtCore.QPointF(left, y), pix)
             x += period
         p.restore()
 
@@ -488,11 +552,6 @@ class KaraokeWindow(QtWidgets.QWidget):
             return None
         bx, bw = self._setlist_band(self.width())
         return QtCore.QRectF(bx, self.setlist_y, bw, self._setlist_h())
-
-    def _tick_paint(self):
-        """60fps 心跳:仅当窗口可见时才请求重绘。隐藏(服务托管默认态)时不排绘制,省 CPU。"""
-        if self.isVisible():
-            self.update()
 
     def _prepare_pitch(self):
         self._pitch_notes = _PitchNoteIndex(self.song.notes)
@@ -803,20 +862,29 @@ class KaraokeWindow(QtWidgets.QWidget):
     # 剪影(alpha)填成描边色、在 8 个方向偏移各画一遍,再把内容盖上——等价歌词的黑 keyline:
     # 抗锯齿边缘落描边色上、绿幕干净抠。emoji 也走剪影(不受"字形路径不出彩色"限制)。
     # **描边宽/间距/颜色 现为可调实例属性**(配置窗滑块+取色器控;IPC gift_outline/gift_gap/gift_color),
-    # 下面只是默认值与上限。描边色用**不透明**深灰:opaque=绿幕干净不留暗绿边,淡化靠选浅灰而非半透明。
+    # 描边色用不透明深灰，淡化靠选浅灰，避免绿幕边缘漏绿。
     GIFT_ICON = 48          # 图标显示边长(px,base;实际乘 gift_scale)
     GIFT_ICON_GAP = 8       # 图标与文字间距(base)
     GIFT_TEXT_PT = 16       # 自定义文字字号(base)
-    GIFT_GAP_DEF = 4        # 卡片竖直间距默认(px,绝对;配置窗滑块可调)
     GIFT_GAP_MAX = 24
-    GIFT_OUTLINE_DEF = 1.0  # 描边宽默认(px,剪影外扩;0=不描边)
     GIFT_OUTLINE_MAX = 3.0
-    GIFT_COLOR_DEF = "#333333"   # 描边颜色默认(深灰;opaque 绿幕干净,淡化选浅灰)
     GIFT_SCALE_MIN = 0.4    # 尺寸下限(配置窗滑块 40%;可缩得更小)
     GIFT_SCALE_MAX = 2.0    # 尺寸上限(配置窗滑块 200%)
     # 描边的 8 个偏移方向(×描边宽 r):内容剪影填色在各方向画一遍 = 一圈轮廓
     _GIFT_OUTLINE_OFFS = ((-1, -1), (0, -1), (1, -1), (-1, 0),
                           (1, 0), (-1, 1), (0, 1), (1, 1))
+    _STYLE_COLOR_ARGS = {"gift_color", "setlist_color", "lyric_color"}
+    _STYLE_NUMBER_ARGS = {
+        "gift_scale": ("gift_scale", float, GIFT_SCALE_MIN, GIFT_SCALE_MAX),
+        "gift_outline": ("gift_outline", float, 0.0, GIFT_OUTLINE_MAX),
+        "gift_gap": ("gift_gap", int, 0, GIFT_GAP_MAX),
+        "setlist_font": ("setlist_pt", int, 8, 40),
+        "setlist_outline": ("setlist_outline", float, 0.0, 8.0),
+        "setlist_margin": ("setlist_margin", int, 0, 320),
+        "lyric_font": ("lyric_pt", int, 16, 56),
+        "lyric_outline": ("lyric_outline", float, 0.0, 10.0),
+        "lyric_margin": ("lyric_margin", int, 0, 320),
+    }
 
     @staticmethod
     def _outlined(p, path, fill, strokes):
@@ -1075,7 +1143,7 @@ class KaraokeWindow(QtWidgets.QWidget):
         self.smtc.update_position(self.engine.current_ms() / 1000)
         if self.engine.playing:      # 隐藏时也追踪:开唱后再显示窗口不会闪一帧空白
             self._ever_played = True
-        if self.isVisible():         # 可见时持续记录桌面位置(捕获经其它途径的移动;隐藏时保留旧值)
+        if self.isVisible() and not self.isMinimized():
             self._saved_pos = (self.x(), self.y())
         if self.service_mode:
             st = {"pos": round(self.engine.current_ms()),
@@ -1139,20 +1207,38 @@ class KaraokeWindow(QtWidgets.QWidget):
             self._saved_pos = (self.x(), self.y())   # 拖动结束即记住位置(下次 show 恢复)
 
     def show_lyrics(self):
-        """显示歌词:恢复正常渲染并显示窗口,并把窗口恢复到上次关闭时的桌面位置。
-        服务模式隐藏会销毁原生 HWND,再 show 时 Qt 会放到默认位置,故显式 move 回来。"""
+        """取消尚未完成的隐藏，或按上次位置重建窗口。"""
+        self._hide_timer.stop()
+        was_blank = self.blank
         self.blank = False
-        self.show()
-        if self._saved_pos is not None:
+        visible = self.isVisible()
+        if not visible and self._saved_pos is not None:
+            # 在重建 HWND 前确定位置，避免先在默认位置曝光再跨屏移动。
             self.move(*self._saved_pos)
+        if self.isMinimized():
+            self.showNormal()       # 最小化时 Qt 仍认为 QWidget 可见
+        elif not visible:
+            self.show()
+        elif was_blank:
+            self.update()
         self.raise_()
         self.activateWindow()      # 取焦点,快捷键才生效
 
     def hide_lyrics(self):
         """隐藏歌词:先把内容清成全绿(同步画一帧,让捕获冻结帧=纯绿),稍后隐藏并销毁原生窗口。"""
+        if not self.isVisible() or self._hide_timer.isActive():
+            return
+        if not self.isMinimized():
+            self._saved_pos = (self.x(), self.y())
         self.blank = True
         self.repaint()             # 同步立刻画出全绿
-        QtCore.QTimer.singleShot(80, self._hide_and_release)   # 留几帧给直播伴侣抓到绿帧
+        self._hide_timer.start()
+
+    def toggle_lyrics(self):
+        if self.isVisible() and not self.isMinimized() and not self._hide_timer.isActive():
+            self.hide_lyrics()
+        else:
+            self.show_lyrics()
 
     def _hide_and_release(self):
         """隐藏后销毁原生 HWND(Qt 对象和状态保留,下次 show() 自动重建窗口)。
@@ -1175,9 +1261,11 @@ class KaraokeWindow(QtWidgets.QWidget):
 
     def showEvent(self, e):
         super().showEvent(e)
+        self.timer.start()
         self._report_vis(True)
 
     def hideEvent(self, e):
+        self.timer.stop()
         super().hideEvent(e)
         self._report_vis(False)
 
@@ -1238,10 +1326,10 @@ def main():
             # 显隐
             if c == "hide":
                 win.hide_lyrics()
-            elif c == "show" or (c == "toggle" and not win.isVisible()):
+            elif c == "show":
                 win.show_lyrics()
-            elif c == "toggle" and win.isVisible():
-                win.hide_lyrics()
+            elif c == "toggle":
+                win.toggle_lyrics()
             # 载歌
             elif c == "load" and arg:
                 win.load_song(arg)
@@ -1308,78 +1396,11 @@ def main():
                     win.gift_x, win.gift_y = int(xs), int(ys)
                 except Exception:
                     pass
-            elif c == "gift_scale" and arg is not None:
-                try:
-                    v = max(win.GIFT_SCALE_MIN, min(win.GIFT_SCALE_MAX, float(arg)))
-                    if v != win.gift_scale:
-                        win.gift_scale = v
-                        win._gift_pix = None        # 尺寸变了重建卡片
-                except ValueError:
-                    pass
-            elif c == "gift_outline" and arg is not None:
-                try:
-                    v = max(0.0, min(win.GIFT_OUTLINE_MAX, float(arg)))
-                    if v != win.gift_outline:
-                        win.gift_outline = v
-                        win._gift_pix = None        # 描边宽变了重建卡片
-                except ValueError:
-                    pass
-            elif c == "gift_gap" and arg is not None:
-                try:
-                    win.gift_gap = max(0, min(win.GIFT_GAP_MAX, int(float(arg))))
-                except ValueError:
-                    pass                            # 间距只影响竖排,不重建 pixmap
-            elif c == "gift_color" and arg is not None:
-                col = QtGui.QColor(arg.strip())
-                if col.isValid() and col.name() != win.gift_color.name():
-                    win.gift_color = col
-                    win._gift_pix = None            # 描边色变了重建卡片
-            # 歌单样式:字体大小/描边粗细/描边颜色/左右边距(绿幕样式控制窗)
-            elif c == "setlist_font" and arg is not None:
-                try:
-                    win.setlist_pt = max(8, min(40, int(float(arg))))
-                    win._apply_font(win.font_idx)   # 重建 font_small + 清歌单/歌词缓存
-                except ValueError:
-                    pass
-            elif c == "setlist_outline" and arg is not None:
-                try:
-                    win.setlist_outline = max(0, min(8, float(arg)))
-                    win._setlist_pix = None
-                except ValueError:
-                    pass
-            elif c == "setlist_color" and arg is not None:
-                col = QtGui.QColor(arg.strip())
-                if col.isValid():
-                    win.setlist_color = col
-                    win._setlist_pix = None
-            elif c == "setlist_margin" and arg is not None:
-                try:
-                    win.setlist_margin = max(0, min(320, int(float(arg))))
-                except ValueError:
-                    pass
-            # 歌词样式:字体大小/描边粗细/描边颜色/左右边距
-            elif c == "lyric_font" and arg is not None:
-                try:
-                    win.lyric_pt = max(16, min(56, int(float(arg))))
-                    win._apply_font(win.font_idx)   # 重建 font_big/_line_h + 清歌词缓存
-                except ValueError:
-                    pass
-            elif c == "lyric_outline" and arg is not None:
-                try:
-                    win.lyric_outline = max(0, min(10, float(arg)))
-                    win._word_cache.clear()         # 歌词描边变了重建逐字 pixmap
-                except ValueError:
-                    pass
-            elif c == "lyric_color" and arg is not None:
-                col = QtGui.QColor(arg.strip())
-                if col.isValid():
-                    win.lyric_color = col
-                    win._word_cache.clear()
-            elif c == "lyric_margin" and arg is not None:
-                try:
-                    win.lyric_margin = max(0, min(320, int(float(arg))))
-                except ValueError:
-                    pass
+            # 绿幕样式恢复一次完成。单项命令走同一套更新逻辑。
+            elif c == "style_reset":
+                win._apply_style(DEFAULT_GREEN_SCREEN_STYLE)
+            elif arg is not None and (c in win._STYLE_NUMBER_ARGS or c in win._STYLE_COLOR_ARGS):
+                win._apply_style_command(c, arg)
             # 窗口桌面位置(pc-service 据 state_cache.json 在拉起时下发,恢复上次关闭时的位置)
             elif c == "pos" and arg is not None:
                 try:

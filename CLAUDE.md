@@ -6,7 +6,7 @@
 ## 一、项目速览
 
 三个正式子项目,详见 [README.md](README.md)。一句话:
-- `live-remote/` = PC 遥控服务(Python/FastAPI),已完成。
+- `live-remote/` = PC 遥控服务(Python/FastAPI)和可贴边停靠的 Windows 主窗口。托盘负责唤出、收起和退出。
 - `LiveRemote/` = 安卓遥控 App(Kotlin),开发中。**双模式**(2026-10-11):电脑直播(遥控 pc-service)/ 手机直播
   (本机 `audio/LocalEngine` 放伴奏,曲库从 pc-service `phone_sync.py` 同步到手机私有目录,离线可用)。
 - `karaoke-player/` = 自制K歌播放器(Python/PySide6),单曲 Demo 已通。
@@ -54,7 +54,7 @@
   adb 可读、模拟器免 root)。**手机版补 PC 下不到的歌**:歌词 `.qrc`/音高 `.oke` 与 PC 同 3DES+zlib 链;伴奏
   `.tkm` 是 QQ音乐 **QMCv1 静态密钥加密的 M4A**(`mask128[i]=KEY256[(i²+27)&0xff]`,KEY256 与 PC 伴奏 PCM 的
   XOR 密钥 `wesing_pcm_key.PCM_XOR_KEY` 同一张表)。转换器 `karaoke-player/mobile_convert.py` + 编排
-  `live-remote/pc-service/mobile_import.py`(adb 拉取 + mtime 就近配对 song↔tkm),经托盘「扫描导入歌曲」窗口入库。
+  `live-remote/pc-service/mobile_import.py`(adb 拉取 + mtime 就近配对 song↔tkm),经主窗口「管理 → 扫描导入」入库。
 - **QQ音乐**:PC 版做直播 BGM。**音量**按进程名(带父链归属校验)用 pycaw 控;**播放/暂停/切歌**
   走 SMTC 会话有方向控制(winrt 子进程按 AUMID 锁定 QQ音乐 会话,见 `config.QQMUSIC_SMTC_HINT`),
   不再用无方向的全局媒体键(会被抢占系统当前会话的 App 截走)。
@@ -68,7 +68,7 @@
   (歌名行 `[0,dur]歌名 (Live版) - 歌手`,首句起点被它顶到 0ms 害开头标题卡不显;+ **前奏/尾奏成块的"角色:人名"式
   制作署名** `词:/曲:/音乐总监/指挥:/吉他:/混音:…`,否则会被当歌词唱出。`_strip_qq_meta`/`_looks_like_credit` 任意位置删,
   历史入库用 `qqmusic_import.py --clean-lyrics` 修)。编排见 `pc-service/qqmusic_import.py`,
-  接在托盘「扫描导入歌曲」窗口的 **QQ(无音准)页签**(登录+搜索+勾选+下载解码入库)。**歌词也扒到了**:PC 本地
+  接在「扫描导入歌曲」窗口的 **QQ(无音准)页签**(登录+搜索+勾选+下载解码入库)。**歌词也扒到了**:PC 本地
   `QQMusicCache/QQMusicLyricNew/*_qm.qrc` 可离线解(`qmc1_decrypt 整文件XOR PRIVKEY → 跳11字节 → buggy-3DES
   (同 QRC_KEY) → zlib`,算法出自 chenmozhijin/LDDC,与项目 tripledes 同源);当前导入走 API 歌词,本地缓存解法备用。
 
@@ -86,12 +86,12 @@
   正在播的歌不同步"——媒体键会被抢占系统当前会话的 WeSing/浏览器/直播伴侣截走);SMTC 快照每秒
   无条件重发防丢帧漂移;新增 `bgm_vol` 周期回读把 PC 上手动改的音量反向同步到手机。详见
   `live-remote/DEV_LOG.md` 二·补。**K歌整合已全面接入并持续打磨**:自动曲库
-  导入器 + 托管 K歌播放器子进程 + 点歌队列/播放控制 WS API + **托盘曲库管理页(勾选加歌单/编辑歌名/播放切歌/
-  搜索防抖/Live筛选/勾选排序/触底分页渲染)**;
+  导入器 + 托管 K歌播放器子进程 + 点歌队列/播放控制 WS API + **主窗口曲库管理页(勾选加歌单/编辑歌名/播放切歌/
+  搜索防抖/Live筛选/勾选排序/可见行复用)**;
   跨重启缓存(场景/音量/Studio显隐/音准线显隐/字体/歌单)存 `state_cache.json`。
   **点歌逻辑打磨(2026-07-15)**:空队列点第一首也不自动开唱(`k_enqueue` 空闲时只 `load` 载入开头暂停),
   与"唱完切下首暂停"一致,首歌待唱期间 BGM 顶着、主播手动按播放开唱。
-  **曲库导入改版(2026-07-26)**:原后台自动轮询**已移除**,改托盘「扫描导入歌曲」窗口:**双端扫描**
+  **曲库导入**通过主窗口「管理 → 扫描导入」手动发起，从两端读取缓存
   (PC 缓存 `library.scan_pc` + 手机全民K歌 `mobile_import.scan_phone`,adb 拉取 + `mobile_convert.py` 子进程解密)
   → 去重 → **多选可编辑表格**(改歌名/原唱 + 交换伴奏原唱)→ 勾选入库(`library.import_candidate`)。
   loading 动画 + adb 设备下拉(默认第一台)+ 连接状态。手机歌转成与 PC 一致四件套,下游零改动。
@@ -100,12 +100,10 @@
   下载 FLAC 原唱 + 逐字歌词、ffmpeg 转 PCM、**Demucs 分离出伴奏**、写四件套(减 note)。见上『三·QQ音乐 导入』
   与 `qqmusic_import.py`。去重复用 `library.manifest()`;凭据/暂存在 `config.QQ_CRED_PATH/QQ_STAGING_DIR`。
   **礼物菜单(2026-08-05)**:绿幕左侧竖排"礼物→权益"引导条(抖音礼物图标 + 自定义文字,如 🎈点歌/🍰插队)。
-  `gifts.py` 抓抖音 `webcast/gift/list?aid=1128`(匿名可取)→ 缓存目录 + 按需下图标(`config.GIFT_*`);托盘
-  「礼物菜单配置」窗选礼物+填文字+排序,`set_gift_config`→`_push_gifts`(去重)经 IPC `gifts` 推播放器;显隐
-  `gifts_toggle`/G 键、鼠标拖动摆位。**绿幕样式控制窗(2026-08-06)**:托盘「绿幕样式控制」统一调 礼物/歌单/歌词
-  三块样式(字体大小/描边粗细/描边颜色/左右边距=居中带宽度),`set_style(key,v)`→`_GP_CMD/_GP_RANGE`→IPC 推播放器;
-  **歌单竖直位置改播放器内鼠标拖动**(仅纵向、居中带、上不越顶下不压歌词),歌词固定底部;`_STYLE_KEYS` + 礼物样式
-  全部 STATE 回读存 `state_cache.json`。详见 DEV_LOG.md 第二十节。
+  `gifts.py` 抓抖音 `webcast/gift/list?aid=1128`(匿名可取)→ 缓存目录 + 按需下图标(`config.GIFT_*`)。主窗口
+  「管理 → 礼物配置」可选礼物、填文字和排序，经 `gifts` 管道指令同步播放器。使用 `gifts_toggle` 或 `G` 切换显隐，鼠标可拖动礼物条。
+  「管理 → 绿幕样式」可调礼物、歌单和歌词的 12 项样式。服务保存样式，出厂默认值由 `green_screen_style.py` 共享，恢复默认需再次确认。
+  播放器回报歌单和礼物条的显隐与位置，服务存入 `state_cache.json`。歌单可在播放器内竖直拖动，歌词锚定底部。
 - **LiveRemote**:安卓原生 App(Compose,演唱/队列/遥控三页签),遥控页含声卡场景 + 窗口开关
   (Studio One / 悬浮绿幕(原"K歌歌词",2026-08-06 改名)/ 音准线显隐);**QQ音乐 已从遥控页单列控制区移除,改由常驻悬浮球(现含遥控页,
   三页签通吃)统一承载**;点歌抽屉支持搜索 + 触底分页;**演唱页音准块高亮对齐 PC(2026-07-15):

@@ -25,12 +25,16 @@ import warnings
 import gc
 import queue
 import concurrent.futures
+from ipaddress import IPv4Address, IPv4Network
+from math import isfinite
 
 warnings.filterwarnings("ignore")  # 屏蔽 pycaw 对未接入设备的无害 COMError 警告
 
 import comtypes
 from comtypes import CLSCTX_ALL, cast, POINTER
 import psutil
+import win32con
+from win32gui import PostMessage
 from pycaw.pycaw import (AudioUtilities, ISimpleAudioVolume,
                          IAudioSessionManager2, IAudioSessionControl2,
                          IAudioEndpointVolume)
@@ -58,12 +62,13 @@ except Exception as _e:      # comtypes 版本升级找不到该私有类时不�
 
 import winmm_midi
 import studio_win
-import karaoke_win
 import library
 import mobile_import
 import karaoke_data
 import gifts
 import phone_sync
+from desktop_dpi import enable_desktop_dpi_awareness, set_editor_geometry
+from green_screen_style import DEFAULT_GREEN_SCREEN_STYLE  # karaoke_data 已加入播放器目录
 from state_broadcast import StateBroadcaster
 
 from fastapi import FastAPI, WebSocket
@@ -75,12 +80,10 @@ import config
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
-# ── 多线程 tkinter 防崩:Tk 窗口开着期间禁用 GC ──────────────────────────
-# 本服务的 Tk 窗口(曲库管理/扫描导入/改名)各在**自己的后台线程**跑独立 Tk 根。Python 的循环 GC
-# 会在**任意线程**触发,一旦在非 Tk 线程去 finalize 窗口里的 tk 对象(BooleanVar/PhotoImage 等),
-# 就从错误线程调 Tcl → `tcl86t.dll` **Tcl_Panic(0x80000003)硬崩溃闪退**(曲库窗建 100+ BooleanVar
-# 最易触发:单开不崩、多线程服务里必崩)。**修法(业界通用)**:窗口开着就禁 GC,全关了再恢复。
-# 引用计数守卫支持多窗口同时开;`_tk_window_thread(fn)` 把窗口线程体一包即可。
+# ── Tk 对象回收：工具窗打开时暂缓循环 GC ──────────────────────────
+# 生产窗口共用一个 GUI 线程。循环 GC 仍可能由服务里的其他线程触发，导致 Tk 对象在非创建线程
+# 析构，Windows 上可能触发 Tcl_Panic。工具窗销毁时在 GUI 线程收集，再按引用计数恢复自动 GC。
+# 独立自检窗口通过 _tk_window_thread 使用同一套守卫。
 _tk_gc_lock = threading.Lock()
 _tk_gc_depth = 0
 
@@ -111,7 +114,8 @@ def _tk_gc_exit():
 _ui_root = None
 _ui_thread_id = None
 _ui_queue = queue.Queue()
-_ui_ready = threading.Event()
+_ui_thread = None
+_ui_start_lock = threading.Lock()
 
 
 def _lower_thread_priority():
@@ -131,6 +135,7 @@ def _lower_thread_priority():
 
 def _ui_thread_main():
     global _ui_root, _ui_thread_id
+    enable_desktop_dpi_awareness()
     import tkinter as tk
     _lower_thread_priority()   # 开窗尖峰不抢播放器音频(见 DEV_LOG 二十四)
     _ui_root = tk.Tk()
@@ -138,33 +143,43 @@ def _ui_thread_main():
     _ui_thread_id = threading.get_ident()
 
     def _drain():
-        while True:                         # 抽干队列里排到的建/毁窗口任务(都在本 UI 线程跑)
-            try:
-                fn = _ui_queue.get_nowait()
-            except queue.Empty:
-                break
+        # 每次处理一个窗口操作，给前一个窗口的映射和绘制留出事件循环。
+        try:
+            fn = _ui_queue.get_nowait()
+        except queue.Empty:
+            pass
+        else:
             try:
                 fn()
             except Exception as e:
                 print("[UI] 窗口任务异常:", e)
-        _ui_root.after(30, _drain)
-    _ui_root.after(30, _drain)
-    _ui_ready.set()
-    _ui_root.mainloop()
+        _ui_root.after(15, _drain)
+
+    _ui_root.after(0, _drain)
+    try:
+        _ui_root.mainloop()
+    finally:
+        _ui_root = None
+        _ui_thread_id = None
 
 
 def _start_ui_thread():
-    """启动常驻 UI 线程(建隐藏根 + 单 mainloop)。幂等:已起则直接返回。"""
-    if _ui_ready.is_set():
-        return
-    threading.Thread(target=_ui_thread_main, daemon=True, name="tk-ui").start()
-    _ui_ready.wait(5)
+    """只启动一次常驻 UI 线程；请求进队列，无需等待 Tcl 初始化。"""
+    global _ui_thread
+    with _ui_start_lock:
+        if _ui_thread is not None and _ui_thread.is_alive():
+            return
+        _ui_thread = threading.Thread(target=_ui_thread_main, daemon=True, name="tk-ui")
+        _ui_thread.start()
 
 
 def _ui_post(fn):
-    """把一个建/毁 Tk 窗口的可调用投到常驻 UI 线程执行(唯一合法的跨线程入口)。"""
-    _start_ui_thread()
+    """建/毁窗口只在 Tk 线程执行，其他线程投递后立即返回。"""
+    if threading.get_ident() == _ui_thread_id:
+        fn()
+        return
     _ui_queue.put(fn)
+    _start_ui_thread()
 
 
 def _tk_win_close_guard(root, on_closed):
@@ -188,7 +203,7 @@ def _tk_win_close_guard(root, on_closed):
         except Exception:
             pass
         _tk_gc_exit()
-    root.bind("<Destroy>", _on_destroy)
+    root.bind("<Destroy>", _on_destroy, add="+")
 
 
 def _prewarm_qqmusic():
@@ -257,13 +272,7 @@ STATE = {
     "gifts_visible": True,     # 礼物菜单显隐(播放器 G 键 / 手机遥控,跨重启缓存)
     "gift_x": 24,              # 礼物条左上角 x(播放器鼠标拖动,跨重启缓存)
     "gift_y": 300,             # 礼物条左上角 y(同上)
-    "gift_scale": 1.0,         # 礼物菜单整体缩放 0.4~2.0(配置窗滑块,跨重启缓存)
-    "gift_outline": 1.0,       # 礼物描边宽 0~3px(配置窗滑块,跨重启缓存)
-    "gift_gap": 4,             # 礼物卡片竖直间距 0~24px(配置窗滑块,跨重启缓存)
-    "gift_color": "#333333",   # 礼物描边颜色(配置窗取色器,跨重启缓存)
-    # ── 歌单/歌词样式(绿幕样式控制窗;字体大小/描边粗细/描边颜色/左右边距)──
-    "setlist_pt": 20, "setlist_outline": 4, "setlist_color": "#000000", "setlist_margin": 40,
-    "lyric_pt": 30, "lyric_outline": 6, "lyric_color": "#000000", "lyric_margin": 43,
+    **DEFAULT_GREEN_SCREEN_STYLE,
     "player_x": None, "player_y": None,   # K歌播放器窗口桌面位置(拖动记忆,跨重启缓存)
     "performer": "八门官上",   # 演唱者(主播名):开头标题卡"演唱:<名>";托盘可改,跨重启缓存
     "k_mid": "", "k_title": "", "k_artist": "",
@@ -306,6 +315,7 @@ _persist_lock = threading.Lock()
 # 在默认空 STATE 上调到 _save_persist(如测试调 _toggle_studio_visible / set_setlist_member)→
 # 用默认空值覆盖掉用户真实 state_cache.json(曾把 setlist 清空)"。生产 main() 必先 _restore_persist。
 _persist_ready = False
+_desktop_preferences = {}
 
 
 def _save_persist():
@@ -328,14 +338,11 @@ def _save_persist():
                 "gifts_visible": bool(STATE.get("gifts_visible", True)),
                 "gift_x": int(STATE.get("gift_x", 24)),
                 "gift_y": int(STATE.get("gift_y", 300)),
-                "gift_scale": float(STATE.get("gift_scale", 1.0)),
-                "gift_outline": float(STATE.get("gift_outline", 1.0)),
-                "gift_gap": int(STATE.get("gift_gap", 4)),
-                "gift_color": str(STATE.get("gift_color", "#333333")),
-                **{k: STATE.get(k) for k in _STYLE_KEYS},   # 歌单/歌词样式
+                **{key: STATE[key] for key in DEFAULT_GREEN_SCREEN_STYLE},
                 "player_x": STATE.get("player_x"),
                 "player_y": STATE.get("player_y"),
                 "performer": STATE.get("performer", "八门官上"),
+                "desktop_panel": _desktop_preferences,
             }
             tmp = PERSIST_PATH + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
@@ -347,13 +354,16 @@ def _save_persist():
 
 def _restore_persist():
     """启动时恢复上次的场景/静音记录/演唱音量(文件缺失或损坏则保持默认)。"""
-    global _persist_ready
+    global _persist_ready, _desktop_preferences
     _persist_ready = True            # 走过恢复流程(哪怕文件缺失=首次运行),之后才允许写盘
     try:
         with open(PERSIST_PATH, encoding="utf-8") as f:
             data = json.load(f)
     except Exception:
         return
+    panel_preferences = data.get("desktop_panel")
+    if isinstance(panel_preferences, dict):
+        _desktop_preferences = panel_preferences
     ms = data.get("mute_state") or {}
     for note in list(_mute_state.keys()):
         if str(note) in ms:
@@ -403,26 +413,10 @@ def _restore_persist():
                 STATE[_k] = int(data[_k])
             except Exception:
                 pass
-    if data.get("gift_scale") is not None:
-        try:
-            STATE["gift_scale"] = max(0.4, min(2.0, float(data["gift_scale"])))
-        except Exception:
-            pass
-    if data.get("gift_outline") is not None:
-        try:
-            STATE["gift_outline"] = max(0.0, min(3.0, float(data["gift_outline"])))
-        except Exception:
-            pass
-    if data.get("gift_gap") is not None:
-        try:
-            STATE["gift_gap"] = max(0, min(24, int(data["gift_gap"])))
-        except Exception:
-            pass
-    if isinstance(data.get("gift_color"), str) and data["gift_color"].strip():
-        STATE["gift_color"] = data["gift_color"].strip()
-    for _k in _STYLE_KEYS:                            # 歌单/歌词样式(拉起播放器后统一下发)
-        if data.get(_k) is not None:
-            STATE[_k] = data[_k]
+    for key in DEFAULT_GREEN_SCREEN_STYLE:
+        value = _style_value(key, data.get(key))
+        if value is not None:
+            STATE[key] = value
     for _k in ("player_x", "player_y"):          # 播放器窗口位置(拉起播放器后统一下发,见 start_player)
         if data.get(_k) is not None:
             try:
@@ -890,18 +884,28 @@ _state_broadcaster = StateBroadcaster()
 _loop = None            # uvicorn 的事件循环(供子进程读取线程跨线程广播)
 _smtc_proc = None       # winrt 子进程
 _player_proc = None     # K歌播放器子进程
-_player_lock = threading.Lock()   # 串行化对播放器 stdin 的写(读取线程自动下一首 vs 事件循环手动切歌)
 # 专用单线程 IO 执行器:所有发往播放器 stdin 的写都丢到这里 FIFO 有序执行,
 # 让事件循环**永不**因阻塞的管道写而卡住(手机连点时尤其关键)。
 _player_io_exec = concurrent.futures.ThreadPoolExecutor(
     max_workers=1, thread_name_prefix="player-io")
+_studio_window_exec = concurrent.futures.ThreadPoolExecutor(
+    max_workers=1, thread_name_prefix="studio-window")
 _tray_icon = None       # pystray 托盘图标(供刷新)
-_tray_thread_id = None  # 托盘消息泵所在线程 id;update_menu 只能在该线程调(跨线程改 Win32 菜单会崩)
 _tray_hwnd = None       # 托盘消息窗 HWND(PostMessage 跨线程唤醒托盘线程刷新用)
-_lib_root = None        # 曲库管理窗 Tk 根(None=未开):托盘勾选反映开关态 + 单实例 + 再点即关
+_tray_refresh_lock = threading.Lock()
+_tray_refresh_pending = False
+_desktop_panel = None
+_desktop_panel_visible = False
+_desktop_remote = {
+    "remote_url": f"http://127.0.0.1:{config.PORT}",
+    "remote_url_refreshing": False,
+    "remote_url_error": False,
+}
+_lib_root = None        # 曲库管理窗 Tk 根(None=未开)，用于复用已打开的窗口
 _scan_root = None       # 扫描导入窗 Tk 根(同上)
 _gift_root = None       # 礼物菜单配置窗 Tk 根(同上)
 _style_root = None      # 绿幕样式控制窗 Tk 根(同上)
+_performer_root = None
 _last_import_mid = None  # 最近一首入库的 mid(=当前气泡通知对应的歌;点气泡→改它)
 # 自定义窗口消息:WM_USER(0x400) pystray 自用 +10(STOP)/+11(NOTIFY);我们用 +20 触发刷新
 WM_TRAY_REFRESH = 0x400 + 20
@@ -1163,7 +1167,7 @@ def _handle_cmd(data):
     elif cmd == "reset_scene":
         reset_mute_state()   # 归位:记录重置为全不静音(需你先把 4 条 M 都关掉)
     elif cmd == "studio_toggle":
-        _toggle_studio_visible()     # 托盘/App 共用:show/hide + 存盘 + 刷托盘勾选 + 推 App 同步
+        _request_studio_toggle()
     elif cmd == "player_toggle":
         toggle_player()
     elif cmd == "pitch_toggle":
@@ -1276,41 +1280,44 @@ if os.path.isdir(STATIC_DIR):
 # ══════════════════════════════════════════════════════════
 #  启动 + 托盘
 # ══════════════════════════════════════════════════════════
+_LAN_NETWORKS = tuple(map(IPv4Network, ("192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12")))
+
+
 def get_lan_ip():
-    """优先返回家用内网地址(192.168 > 10 > 172.16-31),避免被 VPN/虚拟网卡抢占。"""
-    def score(ip):
-        if ip.startswith("192.168."):
-            return 0
-        if ip.startswith("10."):
-            return 1
-        if ip.startswith("172."):
-            try:
-                if 16 <= int(ip.split(".")[1]) <= 31:
-                    return 2
-            except Exception:
-                pass
-        return 9
-
+    """每次读取活动网卡的当前 IPv4，优先沿用家庭局域网地址。"""
+    try:
+        stats = psutil.net_if_stats()
+        interfaces = psutil.net_if_addrs()
+    except (OSError, psutil.Error):
+        return None
     candidates = []
-    try:
-        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-            ip = info[4][0]
-            if ip and not ip.startswith("127."):
+    for name, addresses in interfaces.items():
+        if name not in stats or not stats[name].isup:
+            continue
+        for entry in addresses:
+            if entry.family != socket.AF_INET:
+                continue
+            ip = IPv4Address(entry.address)
+            if not (ip.is_loopback or ip.is_link_local or ip.is_unspecified):
                 candidates.append(ip)
-    except Exception:
-        pass
-    private = sorted([c for c in candidates if score(c) < 9], key=score)
-    if private:
-        return private[0]
+    if not candidates:
+        return None
 
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    # 同类地址优先选择系统路由使用的网卡。UDP connect 只选择源地址，不发送数据。
+    route = None
     try:
-        s.connect(("8.8.8.8", 80))
-        return s.getsockname()[0]
-    except Exception:
-        return "127.0.0.1"
-    finally:
-        s.close()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(("8.8.8.8", 80))
+            route = IPv4Address(probe.getsockname()[0])
+    except OSError:
+        pass
+
+    def priority(ip):
+        subnet_rank = next((index for index, network in enumerate(_LAN_NETWORKS) if ip in network),
+                           len(_LAN_NETWORKS))
+        return subnet_rank, ip != route
+
+    return str(min(candidates, key=priority))
 
 
 def run_server():
@@ -1318,9 +1325,6 @@ def run_server():
     uvicorn.run(app, host=config.HOST, port=config.PORT, log_level="warning")
 
 
-# 歌单/歌词样式 STATE 键(回读/推送/存盘统一遍历;字体 pt 的 IPC 命令名是 *_font,见 _GP_CMD)
-_STYLE_KEYS = ("setlist_pt", "setlist_outline", "setlist_color", "setlist_margin",
-               "lyric_pt", "lyric_outline", "lyric_color", "lyric_margin")
 # 绿幕样式控制:STATE 键 → 播放器 IPC 命令名(字体大小命令名是 *_font,其余同名)
 _GP_CMD = {
     "gift_scale": "gift_scale", "gift_outline": "gift_outline", "gift_gap": "gift_gap",
@@ -1341,46 +1345,63 @@ _GP_RANGE = {
 }
 
 
-def set_style(key, v, save=True):
-    """绿幕样式统一设定:夹取 → 更新 STATE → 推播放器(命令名查 _GP_CMD)→ 可选存盘+广播。
-    滑块拖动 save=False 只 live 推(预览),松手/选色 save=True 存盘。"""
-    cmd, spec = _GP_CMD.get(key), _GP_RANGE.get(key)
-    if cmd is None or spec is None:
-        return
-    kind, lo, hi = spec
+def _style_value(key, value):
+    kind, lo, hi = _GP_RANGE[key]
     if kind == "c":
-        s = (str(v) or "").strip()
-        if not s:
-            return
-        STATE[key] = s
-        _player_send(cmd + " " + s)
-    else:
-        try:
-            n = float(v)
-        except Exception:
-            return
-        n = max(lo, min(hi, n))
-        if kind == "i":
-            n = int(round(n))
-        STATE[key] = n
-        _player_send(cmd + ((" %.3f" % n) if kind == "f" else (" " + str(n))))
+        color = value.strip().lower() if isinstance(value, str) else ""
+        if len(color) not in (4, 7) or not color.startswith("#"):
+            return None
+        if any(digit not in "0123456789abcdef" for digit in color[1:]):
+            return None
+        return "#" + "".join(digit * 2 for digit in color[1:]) if len(color) == 4 else color
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not isfinite(number):
+        return None
+    number = max(lo, min(hi, number))
+    return int(round(number)) if kind == "i" else number
+
+
+def _style_command(key, value):
+    arg = f"{value:.3f}" if _GP_RANGE[key][0] == "f" else str(value)
+    return f"{_GP_CMD[key]} {arg}"
+
+
+def set_style(key, value, save=True):
+    """拖动时预览样式，松手或选色后保存。"""
+    if key not in _GP_RANGE:
+        return
+    value = _style_value(key, value)
+    if value is None:
+        return
+    STATE[key] = value
+    _player_send(_style_command(key, value))
     if save:
         _save_persist()
         _threadsafe_broadcast()
 
 
+def restore_default_style():
+    STATE.update(DEFAULT_GREEN_SCREEN_STYLE)
+    _player_send("style_reset")
+    _save_persist()
+    _threadsafe_broadcast()
+
+
 # ── K歌播放器子进程 + 托盘刷新 ────────────────────────
 def _player_reader(proc):
     """读播放器 stdout:VIS:0/1(可见性)、STATE {json}(进度/播放/调/原唱)。
-    更新 STATE + 刷托盘 + 推手机;并做"唱完自动下一首"。"""
+    更新服务状态并推给客户端，同时处理唱完自动切歌。"""
     prev_playing = False
     try:
         for line in proc.stdout:
+            if proc is not _player_proc:
+                break
             line = line.strip()
             if line.startswith("VIS:"):
-                STATE["player_visible"] = (line[4:] == "1")
-                refresh_tray()
-                _threadsafe_broadcast()
+                _set_player_visible(line[4:] == "1")
             elif line.startswith("STATE "):
                 try:
                     st = json.loads(line[6:])
@@ -1394,13 +1415,9 @@ def _player_reader(proc):
                 gv_before = STATE.get("gifts_visible")
                 gx_before = STATE.get("gift_x")
                 gy_before = STATE.get("gift_y")
-                gs_before = STATE.get("gift_scale")
-                go_before = STATE.get("gift_outline")
-                gg_before = STATE.get("gift_gap")
-                gc_before = STATE.get("gift_color")
-                style_before = {k: STATE.get(k) for k in _STYLE_KEYS}
                 px_before = STATE.get("player_x")
                 py_before = STATE.get("player_y")
+                # 这 12 项样式只能由服务端修改，忽略 IPC 处理前送出的旧样式回报。
                 STATE.update({
                     "k_pos": st["pos"], "k_dur": st["dur"], "k_playing": st["playing"],
                     "k_key": st["key"], "k_vocal": st["vocal"], "k_mid": st["mid"],
@@ -1414,19 +1431,6 @@ def _player_reader(proc):
                     "gifts_visible": st.get("gifts_show", STATE.get("gifts_visible", True)),
                     "gift_x": st.get("gift_x", STATE.get("gift_x", 24)),
                     "gift_y": st.get("gift_y", STATE.get("gift_y", 300)),
-                    "gift_scale": max(0.4, min(2.0, float(st.get("gift_scale", STATE.get("gift_scale", 1.0))))),
-                    "gift_outline": max(0.0, min(3.0, float(st.get("gift_outline", STATE.get("gift_outline", 1.0))))),
-                    "gift_gap": max(0, min(24, int(st.get("gift_gap", STATE.get("gift_gap", 4))))),
-                    "gift_color": str(st.get("gift_color", STATE.get("gift_color", "#333333"))),
-                    # 歌单/歌词样式回读(播放器鼠标拖动/样式窗改动都同步缓存)
-                    "setlist_pt": int(st.get("setlist_pt", STATE.get("setlist_pt", 20))),
-                    "setlist_outline": float(st.get("setlist_outline", STATE.get("setlist_outline", 4))),
-                    "setlist_color": str(st.get("setlist_color", STATE.get("setlist_color", "#000000"))),
-                    "setlist_margin": int(st.get("setlist_margin", STATE.get("setlist_margin", 40))),
-                    "lyric_pt": int(st.get("lyric_pt", STATE.get("lyric_pt", 30))),
-                    "lyric_outline": float(st.get("lyric_outline", STATE.get("lyric_outline", 6))),
-                    "lyric_color": str(st.get("lyric_color", STATE.get("lyric_color", "#000000"))),
-                    "lyric_margin": int(st.get("lyric_margin", STATE.get("lyric_margin", 43))),
                     # 播放器窗口桌面位置(拖动记忆,跨重启缓存;仅缓存,不推手机——纯 PC 侧信息)
                     "player_x": st.get("win_x", STATE.get("player_x")),
                     "player_y": st.get("win_y", STATE.get("player_y")),
@@ -1440,11 +1444,6 @@ def _player_reader(proc):
                         or STATE.get("gifts_visible") != gv_before
                         or STATE.get("gift_x") != gx_before
                         or STATE.get("gift_y") != gy_before
-                        or STATE.get("gift_scale") != gs_before
-                        or STATE.get("gift_outline") != go_before
-                        or STATE.get("gift_gap") != gg_before
-                        or STATE.get("gift_color") != gc_before
-                        or {k: STATE.get(k) for k in _STYLE_KEYS} != style_before
                         or STATE.get("player_x") != px_before
                         or STATE.get("player_y") != py_before):
                     _save_persist()
@@ -1458,6 +1457,9 @@ def _player_reader(proc):
                 _threadsafe_broadcast()
     except Exception:
         pass
+    finally:
+        if proc is _player_proc:
+            _set_player_visible(False)
 
 
 def _resolve_player_device():
@@ -1484,10 +1486,10 @@ def _resolve_player_device():
     return config.PLAYER_DEVICE
 
 
-def start_player():
-    """拉起 K歌播放器子进程:隐藏、暂停、关 SMTC、指定声卡。stdin 收指令 / stdout 报可见性。
-    不自动重启(面向用户,可能主动关)。"""
+def start_player(*, show_on_start=False):
+    """拉起暂停的播放器。显隐指令触发重启时，先恢复样式再打开窗口。"""
     global _player_proc
+    send = _player_write if show_on_start else _player_send
     try:
         # PYTHONIOENCODING=utf-8:强制子进程 std 流用 UTF-8(否则 Windows 默认 GBK,STATE/VIS 中文歌名
         # 会让下面 encoding="utf-8" 的读取在第一行就 UnicodeDecodeError 崩掉读取线程 → 管道写满 → 播放器
@@ -1499,81 +1501,65 @@ def start_player():
              "--device", str(dev_idx),
              "--hidden", "--paused", "--no-smtc"],
             # CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS:播放器整进程高于 pc-service,
-            # 开托盘窗(前台加成 + 建控件 CPU 尖峰)不再挤到它的 Python 音频回调/GIL 持有线程
+            # 开工具窗(前台加成 + 建控件 CPU 尖峰)不再挤到它的 Python 音频回调/GIL 持有线程
             # (优先级反转是"开窗瞬间伴奏咯噔"的根因,见 DEV_LOG 二十四)
             creationflags=0x08000000 | 0x00008000,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, encoding="utf-8", errors="replace", bufsize=1, env=_env,
         )
-        STATE["player_visible"] = False
+        _set_player_visible(False)
         threading.Thread(target=_player_reader, args=(_player_proc,), daemon=True).start()
         # 把持久缓存里的演唱音量、音准线显隐、歌词字体、顶端歌单下发过去(重启继承播放器默认值)
-        _player_send("vol " + str(int(STATE.get("k_vol", 100))))
-        _player_send("pitch " + ("1" if STATE.get("pitch_visible", True) else "0"))
-        _player_send("font " + str(int(STATE.get("k_font", 0))))
-        _player_send("setlist_show " + ("1" if STATE.get("setlist_visible", True) else "0"))
-        _player_send("setlist_y " + str(int(STATE.get("setlist_y", 24))))
+        send("vol " + str(int(STATE.get("k_vol", 100))))
+        send("pitch " + ("1" if STATE.get("pitch_visible", True) else "0"))
+        send("font " + str(int(STATE.get("k_font", 0))))
+        send("setlist_show " + ("1" if STATE.get("setlist_visible", True) else "0"))
+        send("setlist_y " + str(int(STATE.get("setlist_y", 24))))
         # 礼物菜单:显隐 + 位置 + 内容(拉起必推,绕过去重缓存)
-        _player_send("gifts_show " + ("1" if STATE.get("gifts_visible", True) else "0"))
-        _player_send("gift_pos %d %d" % (int(STATE.get("gift_x", 24)), int(STATE.get("gift_y", 300))))
-        _player_send("gift_scale %.3f" % float(STATE.get("gift_scale", 1.0)))
-        _player_send("gift_outline %.2f" % float(STATE.get("gift_outline", 1.0)))
-        _player_send("gift_gap " + str(int(STATE.get("gift_gap", 4))))
-        _player_send("gift_color " + str(STATE.get("gift_color", "#333333")))
-        # 歌单/歌词样式(字体 pt 的 IPC 命令名是 *_font)
-        for _k in _STYLE_KEYS:
-            _player_send(_GP_CMD[_k] + " " + str(STATE.get(_k)))
-        _push_gifts(force=True)
+        send("gifts_show " + ("1" if STATE.get("gifts_visible", True) else "0"))
+        send("gift_pos %d %d" % (int(STATE.get("gift_x", 24)), int(STATE.get("gift_y", 300))))
+        for key, default in DEFAULT_GREEN_SCREEN_STYLE.items():
+            value = STATE[key]
+            if value != default:
+                send(_style_command(key, value))
         if STATE.get("player_x") is not None and STATE.get("player_y") is not None:
-            _player_send("pos %d %d" % (int(STATE["player_x"]), int(STATE["player_y"])))  # 恢复上次窗口位置
-        _player_send("performer " + str(STATE.get("performer", "八门官上")))   # 演唱者(开头标题卡)
-        _push_setlist(force=True)   # 歌单内容(据缓存的 mid 列表 → 歌名);拉起必推,绕过去重缓存
-        print("[PLAYER] 已拉起 K歌播放器(隐藏)")
+            send("pos %d %d" % (int(STATE["player_x"]), int(STATE["player_y"])))
+        send("performer " + str(STATE.get("performer", "八门官上")))
+        _push_setlist(force=True, send=send)
+        if show_on_start:
+            send("show")
+        # 礼物图标缺缓存会下载，让它独立补齐，以免拖慢服务就绪或冷启打开歌词。
+        _gift_delivery_exec.submit(_push_gifts, STATE["gifts"])
+        print("[PLAYER] 已拉起 K歌播放器" + ("(显示歌词)" if show_on_start else "(隐藏)"))
     except Exception as e:
         print(f"[PLAYER] 启动失败: {e}")
 
 
-def toggle_player():
-    """显隐 K歌播放器窗口。发显式 show/hide 给播放器(它用 Qt 自己显隐才会正确重绘),
-    并**立即在当前(托盘主)线程**更新 STATE + 刷托盘,不等异步 VIS 往返(避免勾选卡住)。
-    VIS 上报仍保留,用于 ESC/关窗等外部隐藏的兜底同步。进程死则懒重建。"""
-    global _player_proc
-    if _player_proc is None or _player_proc.poll() is not None:
-        start_player()               # 进程死了/没拉起 → 重新拉起(隐藏启动)
-        STATE["player_visible"] = False
-        refresh_tray()
-        return
-    want = not STATE.get("player_visible")
-    try:
-        _player_proc.stdin.write(("show" if want else "hide") + "\n")
-        _player_proc.stdin.flush()
-        STATE["player_visible"] = want
-        refresh_tray()
+def _set_player_visible(visible):
+    if STATE["player_visible"] != visible:
+        STATE["player_visible"] = visible
         _threadsafe_broadcast()
-    except Exception as e:
-        print(f"[PLAYER] 发送指令失败: {e}")
+
+
+def toggle_player():
+    """显隐也走同一管道队列，勾选和客户端状态以播放器实际 VIS 为准。"""
+    _player_send("toggle")
 
 
 def refresh_tray():
-    """STATE 变化后刷新托盘菜单(曲库数/监听/勾选)。
-    **update_menu 只能在托盘线程调**——跨线程改 Win32 菜单会段错误(切歌时播放器上报 VIS
-    从读取线程刷托盘导致主程序闪退,即此坑)。且实测 pystray-win32 右键弹菜单用的是**缓存的
-    菜单句柄、不会在打开时重新求值动态 lambda**——所以不主动 update_menu 的话,曲库数/勾选
-    变化后**永远不刷新**(旧代码"下次打开自动刷新"的假设是错的)。故:托盘线程直接调;其它
-    线程 PostMessage 唤醒托盘线程去调(WM_TRAY_REFRESH 由 _dispatcher 在托盘线程分发)。"""
-    if _tray_icon is None:
+    """合并等待中的刷新，始终由托盘消息线程重建 Win32 菜单。"""
+    global _tray_refresh_pending
+    hwnd = _tray_hwnd
+    if hwnd is None:
         return
-    if _tray_thread_id is None or threading.get_ident() == _tray_thread_id:
+    with _tray_refresh_lock:
+        if _tray_refresh_pending:
+            return
         try:
-            _tray_icon.update_menu()
+            PostMessage(hwnd, WM_TRAY_REFRESH, 0, 0)
         except Exception:
-            pass
-        return
-    if _tray_hwnd:                    # 非托盘线程:marshal 回托盘线程
-        try:
-            ctypes.windll.user32.PostMessageW(_tray_hwnd, WM_TRAY_REFRESH, 0, 0)
-        except Exception:
-            pass
+            return
+        _tray_refresh_pending = True
 
 
 def _threadsafe_broadcast():
@@ -1588,18 +1574,22 @@ def _threadsafe_broadcast():
 
 
 def _toggle_studio_visible():
-    """切 Studio One 窗口显隐——**托盘菜单 与 App 的 `studio_toggle` 共用同一套**:show/hide + 更新
-    STATE + 存盘 + 刷托盘勾选 + 推手机(让 App 端显隐开关同步)。返回新的可见态。"""
-    if STATE.get("studio_visible", True):
-        if studio_win.hide():
-            STATE["studio_visible"] = False
-    else:
-        if studio_win.show():
-            STATE["studio_visible"] = True
-    _save_persist()
-    refresh_tray()               # 托盘勾选(App 触发时也刷,双向同步)
-    _threadsafe_broadcast()      # 推 App(托盘触发时让 App UI 同步;从事件循环触发=多推一次,无害)
+    """串行执行跨进程显隐，成功后才更新托盘和 App，再保存状态。"""
+    want = not STATE.get("studio_visible", True)
+    try:
+        changed = (studio_win.show if want else studio_win.hide)()
+    except Exception as exc:
+        print(f"[STUDIO] 切换窗口失败：{exc}")
+        return STATE["studio_visible"]
+    if changed:
+        STATE["studio_visible"] = want
+        _threadsafe_broadcast()
+        _save_persist()
     return STATE["studio_visible"]
+
+
+def _request_studio_toggle():
+    _studio_window_exec.submit(_toggle_studio_visible)
 
 
 def _safe_destroy(w):
@@ -1610,46 +1600,112 @@ def _safe_destroy(w):
         pass
 
 
-def _toggle_library_window(icon=None, item=None):
-    """托盘「曲库」:未开→开;已开→关窗(单实例,绝不重复开)。勾选态随 _lib_root 反映(见 _win)。
-    开/关都投到常驻 UI 线程执行(不再从托盘线程跨线程碰 Tcl)。"""
-    r = _lib_root
-    if r is not None:
-        _ui_post(lambda w=r: _safe_destroy(w))   # 关窗:<Destroy> 善后会清 _lib_root + 刷托盘
-    else:
-        _open_library_browser()
+_DESKTOP_LIVE_COMMANDS = {
+    "lyrics": {"cmd": "player_toggle"},
+    "studio": {"cmd": "studio_toggle"},
+    "gifts": {"cmd": "gifts_toggle"},
+    **{f"scene:{sid}": {"cmd": "scene", "id": sid} for sid in config.SCENES},
+}
 
 
-def _toggle_scan_window(icon=None, item=None):
-    """托盘「扫描导入歌曲」:未开→开;已开→关窗(单实例)。勾选态随 _scan_root 反映。"""
-    r = _scan_root
-    if r is not None:
-        _ui_post(lambda w=r: _safe_destroy(w))
-    else:
-        _open_scan_window()
+def _update_desktop_remote_url(ip):
+    if ip:
+        _desktop_remote["remote_url"] = f"http://{ip}:{config.PORT}"
+    _desktop_remote.update(remote_url_refreshing=False, remote_url_error=ip is None)
 
 
-def _toggle_gift_window(icon=None, item=None):
-    """托盘「礼物菜单配置」:未开→开;已开→关窗(单实例)。勾选态随 _gift_root 反映。"""
-    r = _gift_root
-    if r is not None:
-        _ui_post(lambda w=r: _safe_destroy(w))
-    else:
-        _open_gift_window()
+def _refresh_desktop_remote_url():
+    if _desktop_remote["remote_url_refreshing"]:
+        return
+    _desktop_remote.update(remote_url_refreshing=True, remote_url_error=False)
+
+    def refresh():
+        try:
+            ip = get_lan_ip()
+        except Exception as exc:
+            print(f"[UI] 刷新局域网遥控地址失败：{exc}")
+            ip = None
+        _ui_post(lambda: _update_desktop_remote_url(ip))
+
+    threading.Thread(target=refresh, daemon=True, name="desktop-lan-refresh").start()
 
 
-def _toggle_style_window(icon=None, item=None):
-    """托盘「绿幕样式控制」:未开→开;已开→关窗(单实例)。勾选态随 _style_root 反映。"""
-    r = _style_root
-    if r is not None:
-        _ui_post(lambda w=r: _safe_destroy(w))
-    else:
-        _open_style_window()
+def _invoke_desktop_action(action):
+    """从 Tk 线程调用。直播操作复用 WebSocket 指令，编辑窗留在 Tk 线程。"""
+    command = _DESKTOP_LIVE_COMMANDS.get(action)
+    if command is not None:
+        loop = _loop
+        if loop is not None and loop.is_running():
+            loop.call_soon_threadsafe(_handle_cmd, command)
+        return
+    if action == "web":
+        import webbrowser
+        threading.Thread(target=webbrowser.open, args=(_desktop_remote["remote_url"],), daemon=True).start()
+        return
+    if action == "refresh_ip":
+        _refresh_desktop_remote_url()
+        return
+    tools = {
+        "library": (_lib_root, _open_library_browser),
+        "scan": (_scan_root, _open_scan_window),
+        "gift_config": (_gift_root, _open_gift_window),
+        "style": (_style_root, _open_style_window),
+        "performer": (_performer_root, _open_performer_dialog),
+    }
+    if action in tools:
+        window, open_window = tools[action]
+        if window is None:
+            open_window()
+        else:
+            window.deiconify()
+            window.lift()
+            window.focus_force()
+
+
+def _desktop_snapshot():
+    loop = _loop
+    keys = ("scene", "studio_connected", "player_visible", "studio_visible", "gifts_visible", "lib_count")
+    snapshot = {key: STATE[key] for key in keys}
+    snapshot["service_ready"] = loop is not None and loop.is_running()
+    snapshot.update(_desktop_remote)
+    return snapshot
+
+
+def _save_desktop_preferences(preferences):
+    global _desktop_preferences
+    if preferences != _desktop_preferences:
+        _desktop_preferences = dict(preferences)
+        _save_persist()
+
+
+def _set_desktop_visibility(visible):
+    global _desktop_panel_visible
+    if visible != _desktop_panel_visible:
+        _desktop_panel_visible = visible
+        refresh_tray()
+
+
+def _request_desktop_panel(icon, *, toggle=False, activate=True):
+    def open_panel():
+        global _desktop_panel
+        if _desktop_panel is None:
+            from desktop_window import DesktopPanelWindow
+            _desktop_panel = DesktopPanelWindow(
+                _ui_root, url=_desktop_remote["remote_url"], icon=icon,
+                invoke=_invoke_desktop_action,
+                read_state=_desktop_snapshot, preferences=_desktop_preferences,
+                save_preferences=_save_desktop_preferences, on_visibility=_set_desktop_visibility,
+            )
+        if toggle:
+            _desktop_panel.toggle()
+        else:
+            _desktop_panel.show(activate=activate)
+
+    _ui_post(open_panel)
 
 
 def _on_lib_change():
-    """曲库变化:刷托盘 + 推手机 + 重推歌单(歌名可能被迁移修正,或新歌入库)。"""
-    refresh_tray()
+    """曲库变化:推手机和滚动歌单(歌名可能被迁移修正,或新歌入库)。"""
     _threadsafe_broadcast()
     _push_setlist()
 
@@ -1703,13 +1759,19 @@ def _build_edit_form(container, mid, on_saved):
     tk.Button(container, text="保存", width=10, command=_ok).grid(
         row=2, column=1, padx=10, pady=(6, 12), sticky="e")
     container.bind("<Return>", _ok)
-    container.after(100, lambda: (e_t.focus_set(),))
+    focus_job = container.after(100, e_t.focus_set)
+
+    def _cancel_focus(event):
+        if event.widget is container:
+            container.after_cancel(focus_job)
+
+    container.bind("<Destroy>", _cancel_focus, add="+")
 
 
 _last_setlist_pushed = None   # 上次已推给播放器的歌单(去重用)
 
 
-def _push_setlist(force=False):
+def _push_setlist(force=False, *, send=None):
     """把歌单(mid→歌名)推给播放器顶端滚动字幕。曲库勾选变化 / 播放器拉起时调。
     ★ 内容没变则跳过(force=True 强推,仅播放器拉起时用):否则每次"点歌入队"触发曲库回调
     (bump_play→_on_lib_change)都会重推同样内容,播放器白白重建滚动 pixmap(GUI 线程字体渲染)、
@@ -1723,26 +1785,26 @@ def _push_setlist(force=False):
     if not force and titles == _last_setlist_pushed:
         return
     _last_setlist_pushed = titles
-    _player_send("setlist " + json.dumps(titles, ensure_ascii=False))
+    (send or _player_send)("setlist " + json.dumps(titles, ensure_ascii=False))
 
 
-_last_gifts_pushed = None   # 上次已推给播放器的礼物条(去重用)
+_gift_delivery_exec = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="player-gifts")
+_gift_delivery_lock = threading.Lock()
 
 
-def _push_gifts(force=False):
-    """把礼物菜单(STATE["gifts"]=[{id,text}])解析成 [{icon:图标绝对路径, text}] 推给播放器。
-    配置窗保存 / 播放器拉起时调。★ 内容没变则跳过(force 仅拉起时用):同 _push_setlist,
-    避免白重推让播放器重建卡片 pixmap(drawText+图标缩放,GUI 线程重活)抢音频回调 GIL。"""
-    global _last_gifts_pushed
+def _push_gifts(items):
+    """在后台解析图标，下载完成后只发布仍是当前的礼物配置。"""
+    if items is not STATE["gifts"]:
+        return
     try:
-        resolved = gifts.resolve(STATE.get("gifts", []))
+        resolved = gifts.resolve(items)
     except Exception as e:
         print(f"[GIFTS] 解析失败: {e}")
         return
-    if not force and resolved == _last_gifts_pushed:
-        return
-    _last_gifts_pushed = resolved
-    _player_send("gifts " + json.dumps(resolved, ensure_ascii=False))
+    payload = "gifts " + json.dumps(resolved, ensure_ascii=False)
+    with _gift_delivery_lock:
+        if items is STATE["gifts"]:
+            _player_send(payload)
 
 
 def set_gift_config(items):
@@ -1753,9 +1815,10 @@ def set_gift_config(items):
             clean.append({"id": int(g["id"]), "text": str(g.get("text", "")).strip()})
         except Exception:
             continue
-    STATE["gifts"] = clean
+    with _gift_delivery_lock:
+        STATE["gifts"] = clean
     _save_persist()
-    _push_gifts(force=True)          # 内容确实变了,强推
+    _gift_delivery_exec.submit(_push_gifts, clean)
     _threadsafe_broadcast()
 
 
@@ -1799,13 +1862,7 @@ def set_gift_gap(v, save=True):
 
 def set_gift_color(hexcol, save=True):
     """礼物描边颜色(#rrggbb,不透明)。取色器选定即调。"""
-    hexcol = (hexcol or "").strip()
-    if not hexcol:
-        return
-    STATE["gift_color"] = hexcol
-    _player_send("gift_color " + hexcol)
-    if save:
-        _save_persist(); _threadsafe_broadcast()
+    set_style("gift_color", hexcol, save=save)
 
 
 def set_setlist_member(mid, on):
@@ -1821,9 +1878,21 @@ def set_setlist_member(mid, on):
     _threadsafe_broadcast()
 
 
+def _schedule_dialog_focus(window, entry=None):
+    jobs = [window.after(120, window.focus_force)]
+    if entry is not None:
+        jobs.append(window.after(150, entry.focus_set))
+
+    def _cancel_focus(event):
+        if event.widget is window:
+            for job in jobs:
+                window.after_cancel(job)
+
+    window.bind("<Destroy>", _cancel_focus, add="+")
+
+
 def _open_rename_dialog(mid):
-    """点通知气泡 → 独立窗口改一首歌名。tkinter 在**独立线程**跑自己的 mainloop——绝不阻塞托盘
-    消息泵(同 do_quit 教训:在托盘回调里开模态框会占死消息泵)。"""
+    """点系统通知后，在 Tk 线程打开歌名编辑窗口。"""
     if not mid:
         return
 
@@ -1836,7 +1905,7 @@ def _open_rename_dialog(mid):
             root.resizable(False, False)
             _build_edit_form(root, mid, on_saved=None)
             _tk_win_close_guard(root, on_closed=lambda: None)
-            root.after(120, root.focus_force)
+            _schedule_dialog_focus(root)
         except Exception as ex:
             print(f"[LIB] 改名对话框失败: {ex}")
 
@@ -1844,12 +1913,22 @@ def _open_rename_dialog(mid):
 
 
 def _open_performer_dialog():
-    """托盘"演唱者"菜单 → 独立窗口改主播名。保存后更新 STATE + 存盘 + 下发播放器(开头标题卡)+ 刷托盘。
-    独立线程跑 mainloop,绝不阻塞托盘消息泵(同 _open_rename_dialog)。"""
+    """主窗口的演唱者入口。与其他编辑窗一样，在常驻 Tk 线程复用单实例。"""
     def _dlg():
+        global _performer_root
+        if _performer_root is not None:
+            return
+        root = None
         try:
             import tkinter as tk
             root = tk.Toplevel(_ui_root)
+            _performer_root = root
+
+            def _on_closed():
+                global _performer_root
+                _performer_root = None
+
+            _tk_win_close_guard(root, _on_closed)
             root.title("演唱者 · 直播")
             root.attributes("-topmost", True)
             root.resizable(False, False)
@@ -1864,7 +1943,6 @@ def _open_performer_dialog():
                     STATE["performer"] = name
                     _save_persist()
                     _player_send("performer " + name)   # 开头标题卡即时用新名
-                    refresh_tray()
                     _threadsafe_broadcast()
                 root.destroy()
 
@@ -1873,18 +1951,13 @@ def _open_performer_dialog():
             tk.Button(root, text="保存", width=10, command=_ok).grid(
                 row=1, column=1, padx=10, pady=(0, 12), sticky="e")
             root.bind("<Return>", _ok)
-            _tk_win_close_guard(root, on_closed=lambda: None)
-            root.after(120, root.focus_force)
-            root.after(150, e.focus_set)
+            _schedule_dialog_focus(root, e)
         except Exception as ex:
             print(f"[PERF] 演唱者对话框失败: {ex}")
+            if root is not None:
+                _safe_destroy(root)
 
     _ui_post(_dlg)
-
-
-def _fmt_key(k):
-    """默认调式标签:0=原调,正负半音带符号。"""
-    return "原调" if int(k) == 0 else ("%+d" % int(k))
 
 
 def _open_pair_dialog(parent, on_connected):
@@ -1903,8 +1976,10 @@ def _open_pair_dialog(parent, on_connected):
     dlg = tk.Toplevel(parent)
     dlg.title("无线 ADB 配对")
     dlg.attributes("-topmost", True); dlg.resizable(False, False); dlg.grab_set()
-    st = {"stop": False, "serial": None, "done": False,
+    stop = threading.Event()
+    st = {"serial": None, "done": False,
           "msg": "手机:设置 → 开发者选项 → 无线调试 → 用二维码配对设备,扫下方二维码"}
+    poll_job = None
 
     img = qrcode.make(data)
     pil = (img.get_image() if hasattr(img, "get_image") else img).resize((240, 240))
@@ -1915,26 +1990,29 @@ def _open_pair_dialog(parent, on_connected):
     status = tk.Label(dlg, text=st["msg"], wraplength=300, justify="center")
     status.pack(padx=16, pady=10)
 
-    def _close():
-        st["stop"] = True
-        try:
-            dlg.destroy()
-        except Exception:
-            pass
-    tk.Button(dlg, text="取消", width=8, command=_close).pack(pady=(0, 14))
-    dlg.protocol("WM_DELETE_WINDOW", _close)
+    def _on_destroy(event):
+        if event.widget is dlg:
+            stop.set()
+            if poll_job is not None:
+                dlg.after_cancel(poll_job)
+
+    dlg.bind("<Destroy>", _on_destroy, add="+")
+    tk.Button(dlg, text="取消", width=8, command=dlg.destroy).pack(pady=(0, 14))
+    dlg.protocol("WM_DELETE_WINDOW", dlg.destroy)
 
     def _work():
         try:
             st["serial"] = mobile_import.wait_and_pair(
-                name, code, progress_cb=lambda m: st.update(msg=m), stop=lambda: st["stop"])
+                name, code, progress_cb=lambda m: st.update(msg=m), stop=stop.is_set)
         except Exception as e:
             st["msg"] = "出错:%s" % e
         st["done"] = True
     threading.Thread(target=_work, daemon=True).start()
 
     def _poll():
-        if st["stop"]:
+        nonlocal poll_job
+        poll_job = None
+        if stop.is_set():
             return
         status.config(text=st["msg"])
         if st["done"]:
@@ -1944,13 +2022,15 @@ def _open_pair_dialog(parent, on_connected):
                     on_connected(st["serial"])
                 except Exception:
                     pass
-                dlg.after(900, _close)
+                if not stop.is_set():
+                    poll_job = dlg.after(900, dlg.destroy)
             else:
                 status.config(text=st["msg"] + "(可取消重试)", fg="#c0392b")
             return
-        dlg.after(300, _poll)
+        poll_job = dlg.after(300, _poll)
     _poll()
-    dlg.after(120, dlg.focus_force)
+    if not stop.is_set():
+        _schedule_dialog_focus(dlg)
 
 
 _preview_proc = None
@@ -1976,6 +2056,20 @@ def _preview(cand):
         print("[SCAN] 试听启动失败:", e)
 
 
+def _window_background(work):
+    """后台只处理普通数据；Tk 回调检查结果就绪后再更新控件。"""
+    pending = concurrent.futures.Future()
+
+    def _run():
+        try:
+            pending.set_result(work())
+        except Exception as exc:
+            pending.set_exception(exc)
+
+    threading.Thread(target=_run, daemon=True).start()
+    return pending
+
+
 def _open_scan_window():
     """扫描导入窗:PC 缓存 + 手机全民K歌**双端扫描** → 去重 → 多选可编辑表格 → 勾选入库。
     自带线程 + 自建 Tk 根(仿 _open_library_browser)。慢扫描(adb 拉取 + ffmpeg 转换,可能 ~30s)
@@ -1989,16 +2083,14 @@ def _open_scan_window():
 
         root = tk.Toplevel(_ui_root)   # 常驻根的 Toplevel(免每次新建 tk.Tk() 冷启动)
         root.title("扫描导入歌曲")
-        root.geometry("720x560")
+        set_editor_geometry(root, 720, 560, minimum=(640, 380))
         root.attributes("-topmost", True)
         _scan_root = root
 
         def _on_closed():
             global _scan_root
-            _scan_root = None          # 关窗 → 去托盘勾选
-            refresh_tray()
+            _scan_root = None
         _tk_win_close_guard(root, _on_closed)
-        refresh_tray()                 # 反映"已打开"的托盘勾选
 
         # 双页签:K歌(带音准)=本地缓存扫描;QQ(无音准)=登录态在线搜索
         nb = ttk.Notebook(root); nb.pack(fill="both", expand=True)
@@ -2008,6 +2100,9 @@ def _open_scan_window():
         st = {"phase": "idle", "msg": "", "results": None, "error": None,
               "gen": 0, "serial": None, "import_done": None, "op_msg": None}
         dev_map = {}   # 下拉显示名 -> serial
+        device_job = None
+        poll_job = None
+        followup_jobs = {}
 
         # ============ K歌页签:扫描来源(电脑/手机 二选一)+ 设备 + 重新扫描 ============
         # 一次只扫一端,避免两端数据互相干扰。
@@ -2035,13 +2130,25 @@ def _open_scan_window():
 
         def _on_mode():
             """切来源:手机模式才启用设备行;并刷新状态提示(不自动扫描,由用户点『重新扫描』)。"""
+            nonlocal device_job
             phone = scan_mode.get() == "phone"
-            dev_cb.config(state="readonly" if phone else "disabled")
+            if phone and not dev_map and device_job is None:
+                _reload_devices()
+            elif not phone and device_job is not None:
+                device_job = (device_job[0], None)  # 离开手机来源后，过期配对结果不自动扫描
+            dev_cb.config(state="readonly" if phone and device_job is None else "disabled")
             pair_btn.config(state="normal" if phone else "disabled")
             dev_lbl.config(fg="#111111" if phone else "#999999")
+            _update_rescan()
             status_lbl.config(
-                text=("选好手机设备后点『重新扫描』(只扫手机全民K歌)。" if phone
-                      else "点『重新扫描』(只扫电脑 WeSing 缓存)。"), fg="#666666")
+                text=("正在检测手机设备…" if phone and device_job is not None else
+                      "选好手机设备后点『重新扫描』(只扫手机全民K歌)。" if phone else
+                      "点『重新扫描』(只扫电脑 WeSing 缓存)。"), fg="#666666")
+
+        def _update_rescan():
+            blocked = (st["phase"] != "idle" or
+                       (scan_mode.get() == "phone" and device_job is not None))
+            rescan_btn.config(state="disabled" if blocked else "normal")
 
         status_lbl = tk.Label(kge, text="", anchor="w", fg="#666666")
         status_lbl.pack(fill="x", padx=12)
@@ -2053,6 +2160,7 @@ def _open_scan_window():
         vsb = ttk.Scrollbar(body, orient="vertical", command=canvas.yview)
         vsb.pack(side="right", fill="y"); canvas.pack(side="left", fill="both", expand=True)
         inner = tk.Frame(canvas, bg="#ffffff")
+        inner.columnconfigure(0, weight=1)
         win_id = canvas.create_window((0, 0), window=inner, anchor="nw")
         inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
         canvas.bind("<Configure>", lambda e: canvas.itemconfig(win_id, width=e.width))
@@ -2067,8 +2175,8 @@ def _open_scan_window():
         canvas.bind("<Leave>", lambda e: canvas.unbind_all("<MouseWheel>"))
         rows = []   # [{cand, chk, e_title, e_artist}]
 
-        # 底部按钮
-        bar = tk.Frame(kge); bar.pack(fill="x", padx=10, pady=(2, 10))
+        # 先为底部按钮留空间，窗口缩小时只压缩可滚动列表。
+        bar = tk.Frame(kge); bar.pack(side="bottom", fill="x", padx=10, pady=(2, 10), before=body)
 
         def _set_all(v):
             for r in rows:
@@ -2114,7 +2222,8 @@ def _open_scan_window():
         def _add_row(cand, idx):
             base = C_EVEN if idx % 2 == 0 else C_ODD
             in_lib = cand.get("in_library")
-            rf = tk.Frame(inner, bg=base); rf.pack(fill="x")
+            rf = tk.Frame(inner, bg=base)
+            rf.grid(row=idx, column=0, sticky="ew")
             rf.columnconfigure(1, weight=1, minsize=150)
             chk = tk.BooleanVar(master=root, value=False)   # 默认全不选;master=root 防多窗口串解释器
             cb = tk.Checkbutton(rf, variable=chk, bg=base, activebackground=base)
@@ -2139,43 +2248,54 @@ def _open_scan_window():
             if in_lib:                             # 已入库:置灰、禁编辑、标"已入库"、无试听
                 e_t.config(state="disabled", disabledforeground="#9aa0a6")
                 e_a.config(state="disabled", disabledforeground="#9aa0a6")
-                tk.Label(rf, text="已入库", bg=base, fg="#9aa0a6", width=6).grid(row=0, column=3, padx=(2, 8))
+                mark = tk.Label(rf, text="已入库", bg=base, fg="#9aa0a6", width=6)
             else:
-                tk.Label(rf, text=cand["source"], bg=base, fg="#888888", width=4).grid(row=0, column=3, padx=(2, 8))
+                mark = tk.Label(rf, text=cand["source"], bg=base, fg="#888888", width=4)
                 tk.Button(rf, text="▶ 试听", command=lambda c=cand: _preview_kge(c)).grid(row=0, column=4, padx=(2, 6))
+            mark.grid(row=0, column=3, padx=(2, 8))
             # 伴奏/原唱结构固定、自动判别即准,不提供交换按钮(确认一次即可)。
             rows.append({"cand": cand, "chk": chk, "e_title": e_t, "e_artist": e_a,
-                         "in_library": in_lib, "rf": rf})
+                         "in_library": in_lib, "rf": rf, "cb": cb, "mark": mark, "base": base,
+                         "grid_row": idx})
 
         def _match(r, kw):
             return (not kw) or (kw in (r["e_title"].get() or "").lower()
                                 or kw in (r["e_artist"].get() or "").lower())
 
         def _apply_filter(*_):
-            """检索:隐藏不匹配的行、按行序重排可见行(保留勾选/改名,不重建行)。"""
+            """检索只改受影响的行布局，在时间排序时原地移动行。"""
             kw = search_var.get().strip().lower()
-            for r in rows:
-                r["rf"].pack_forget()
-            for r in rows:                          # rows 已是排序后的顺序,依序 pack 保持有序
+            for i, r in enumerate(rows):
                 if _match(r, kw):
-                    r["rf"].pack(fill="x")
+                    if r["grid_row"] != i:
+                        r["rf"].grid(row=i, column=0, sticky="ew")
+                        r["grid_row"] = i
+                elif r["grid_row"] is not None:
+                    r["rf"].grid_remove()
+                    r["grid_row"] = None
 
-        def _resort_render():
-            """扫描完成后:按缓存时间**倒序**(mtime desc)重排全部结果重渲,再套用当前检索。"""
-            _clear_rows()
-            items = sorted(st["results"] or [], key=lambda c: c.get("mtime", 0), reverse=True)
-            for i, c in enumerate(items):
-                _add_row(c, i)
+        def _resort_rows():
+            """扫描完成后复用现有行按缓存时间倒序排列，保留扫描期间的勾选和编辑。"""
+            rows.sort(key=lambda row: row["cand"].get("mtime", 0), reverse=True)
+            for i, row in enumerate(rows):
+                base = C_EVEN if i % 2 == 0 else C_ODD
+                if row["base"] != base:
+                    row["base"] = base
+                    row["rf"].config(bg=base)
+                    row["cb"].config(bg=base, activebackground=base)
+                    row["mark"].config(bg=base)
             _apply_filter()
 
         def _render_new():
-            """扫描进行中的增量渲染(扫出一首显示一首,暂按扫描顺序;完成时 _resort_render 再按时间倒序)。"""
+            """每个回调至多建 12 行，批与批之间让 Tk 处理输入和重绘。"""
             results = st["results"] or []
             kw = search_var.get().strip().lower()
-            for i in range(len(rows), len(results)):
+            start = len(rows)
+            for i in range(start, min(start + 12, len(results))):
                 _add_row(results[i], i)
                 if kw and not _match(rows[-1], kw):   # 有检索词时新行不匹配即隐藏
-                    rows[-1]["rf"].pack_forget()
+                    rows[-1]["rf"].grid_remove()
+                    rows[-1]["grid_row"] = None
 
         _filt_deb = {"id": None}
 
@@ -2189,7 +2309,7 @@ def _open_scan_window():
         search_var.trace_add("write", _on_search)
 
         # ---- 扫描 worker(**只扫选中的那一端**;手机侧慢:adb 拉取 + ffmpeg 转换,边转边显示)----
-        def _do_scan(gen, serial, mode):
+        def _do_scan(gen, serial, mode, results):
             _lower_thread_priority()   # 3DES 解 QRC/adb 拉取烧核,别挤播放器音频
             def pcb(msg):
                 if st["gen"] == gen:
@@ -2197,7 +2317,7 @@ def _open_scan_window():
 
             def add(c):
                 if st["gen"] == gen:
-                    st["results"].append(c)         # 追加到 _start_scan 建好的同一 list
+                    results.append(c)
 
             try:
                 if mode == "phone":
@@ -2217,23 +2337,28 @@ def _open_scan_window():
 
         def _start_scan():
             mode = scan_mode.get()
+            if st["phase"] == "importing" or (mode == "phone" and device_job is not None):
+                return
             st["gen"] += 1
-            st.update(phase="scanning", msg="准备…", results=[], error=None)
+            results = []
+            st.update(phase="scanning", msg="准备…", results=results, error=None)
             st["serial"] = dev_map.get(dev_var.get())
             _clear_rows(); canvas.yview_moveto(0)
             prog.pack(fill="x", padx=12, pady=4, before=body); prog.start(12)
             confirm_btn.config(state="disabled"); rescan_btn.config(state="disabled")
-            threading.Thread(target=_do_scan, args=(st["gen"], st["serial"], mode), daemon=True).start()
+            threading.Thread(target=_do_scan, args=(st["gen"], st["serial"], mode, results), daemon=True).start()
 
         def _poll():
+            nonlocal poll_job
+            _update_devices()
             _render_new()                            # 扫出一首渲一首
             n = len(st["results"] or [])
             if st["phase"] == "scanning":
                 status_lbl.config(text="扫描中… %s(已发现 %d 首)" % (st.get("msg", ""), n), fg="#666666")
-            elif st["phase"] == "done":
+            elif st["phase"] == "done" and len(rows) >= n:
                 prog.stop(); prog.pack_forget()
-                confirm_btn.config(state="normal"); rescan_btn.config(state="normal")
-                _resort_render()                     # 扫完按缓存时间倒序重排 + 套用检索
+                confirm_btn.config(state="normal")
+                _resort_rows()
                 if st["error"]:
                     status_lbl.config(text="⚠ 扫描失败:%s%s" % (
                         st["error"], "(已列出已转换的)" if n else ""), fg="#c0392b")
@@ -2245,24 +2370,29 @@ def _open_scan_window():
                 else:
                     status_lbl.config(text="没扫到歌。", fg="#666666")
                 st["phase"] = "idle"
+                _update_rescan()
+            elif st["phase"] == "done":
+                status_lbl.config(text="正在显示扫描结果… %d/%d" % (len(rows), n), fg="#666666")
             elif st.get("op_msg"):                   # 入库/试听的转换进度(手机音频延迟转码)
                 status_lbl.config(text=st["op_msg"], fg="#666666")
-            root.after(150, _poll)
+            poll_job = root.after(8 if len(rows) < n else 150, _poll)
 
         # ---- 确认入库(后台线程做拷贝,完成后关窗)----
         def _confirm():
-            picked = [r for r in rows if r["chk"].get() and not r.get("in_library")]
+            if st["phase"] != "idle":
+                return
+            picked = [(r["cand"], _row_title(r), r["e_artist"].get())
+                      for r in rows if r["chk"].get() and not r.get("in_library")]
             if not picked:
                 root.destroy(); return
             confirm_btn.config(state="disabled"); rescan_btn.config(state="disabled")
             status_lbl.config(text="正在入库 %d 首…" % len(picked), fg="#666666")
-            st["import_done"] = None
+            st.update(phase="importing", import_done=None)
 
             def _work():
                 n = 0
-                for i, r in enumerate(picked):
-                    cand = r["cand"]
-                    head = "入库 %d/%d:%s " % (i + 1, len(picked), _row_title(r) or cand["mid"])
+                for i, (cand, title, artist) in enumerate(picked):
+                    head = "入库 %d/%d:%s " % (i + 1, len(picked), title or cand["mid"])
                     try:
                         if cand.get("needs_convert"):   # 手机新歌:入库时才解密转码(重活)
                             st["op_msg"] = head + "解密转码中…"
@@ -2270,7 +2400,7 @@ def _open_scan_window():
                                 cand, progress_cb=lambda m, h=head: st.update(op_msg=h + m.strip()))
                         else:
                             st["op_msg"] = head
-                        library.import_candidate(cand, _row_title(r), r["e_artist"].get())
+                        library.import_candidate(cand, title, artist)
                         n += 1
                     except Exception as e:
                         print("[SCAN] 入库失败 %s: %s" % (cand["mid"], e))
@@ -2284,35 +2414,59 @@ def _open_scan_window():
 
             def _wait():
                 if st["import_done"] is None:
-                    root.after(150, _wait); return
+                    followup_jobs["import"] = root.after(150, _wait)
+                    return
                 root.destroy()
-            root.after(150, _wait)
+            followup_jobs["import"] = root.after(150, _wait)
 
         confirm_btn.config(command=_confirm)
         rescan_btn.config(command=_start_scan)
 
         # 设备下拉(默认选第一台;扫码连上后选中新设备);换设备即重扫
         def _reload_devices(select_serial=None):
-            devs = mobile_import.list_devices()
+            nonlocal device_job
+            if device_job is not None and select_serial is None:
+                return
+            device_job = (_window_background(lambda: {
+                mobile_import.device_label(serial): serial for serial in mobile_import.list_devices()
+            }), select_serial)
+            dev_var.set("正在检测手机…")
+
+        def _update_devices():
+            nonlocal device_job
+            if device_job is None or not device_job[0].done():
+                return
+            pending, select_serial = device_job
+            device_job = None
             dev_map.clear()
-            if devs:
-                for d in devs:
-                    dev_map[mobile_import.device_label(d)] = d
+            try:
+                dev_map.update(pending.result())
+            except Exception as ex:
+                print(f"[SCAN] 检测手机失败：{ex}")
+            if dev_map:
                 labels = list(dev_map.keys())
                 dev_cb["values"] = labels
                 dev_var.set(next((l for l, s in dev_map.items() if s == select_serial), labels[0]))
             else:
                 dev_cb["values"] = [NO_DEV]; dev_var.set(NO_DEV)
+            if scan_mode.get() == "phone":
+                dev_cb.config(state="readonly")
+                _update_rescan()
+                if select_serial and select_serial in dev_map.values():
+                    _start_scan()
+                elif st["phase"] == "idle":
+                    status_lbl.config(text="选好手机设备后点『重新扫描』(只扫手机全民K歌)。" if dev_map else
+                                      "未检测到手机。可以扫码连接。", fg="#666666")
 
         def _on_paired(serial):           # 扫码配对成功:切手机模式、刷新设备、选中新机、重扫
-            scan_mode.set("phone"); _on_mode()
+            scan_mode.set("phone")
             _reload_devices(select_serial=serial)
-            _start_scan()
+            _on_mode()
 
-        _reload_devices()
         # 换设备只在手机模式下自动重扫(电脑模式与设备无关)
         dev_cb.bind("<<ComboboxSelected>>", lambda e: scan_mode.get() == "phone" and _start_scan())
 
+        confirm_btn.config(state="disabled")
         _poll()
         _on_mode()                        # 初始:电脑模式(禁用设备行)+ 相应提示,不自动扫描
 
@@ -2371,7 +2525,7 @@ def _open_scan_window():
             qcanvas.bind("<Enter>", lambda e: qcanvas.bind_all("<MouseWheel>", _qwheel))
             qcanvas.bind("<Leave>", lambda e: qcanvas.unbind_all("<MouseWheel>"))
 
-            qbar = tk.Frame(qqf); qbar.pack(fill="x", padx=10, pady=(2, 10))
+            qbar = tk.Frame(qqf); qbar.pack(side="bottom", fill="x", padx=10, pady=(2, 10), before=qbody)
             tk.Button(qbar, text="全选", width=6,
                       command=lambda: [r["chk"].set(True) for r in qrows if not r.get("in_library")]).pack(side="left")
             tk.Button(qbar, text="全不选", width=7,
@@ -2426,8 +2580,7 @@ def _open_scan_window():
                     qlogin_lbl.config(text="○ 未登录", fg="#c0392b"); qlogin_btn.config(text="登录")
                     qlogout_btn.config(state="disabled")
 
-            def _do_login():
-                lt = {"QQ": "QQ", "微信": "WX", "QQ音乐App": "MOBILE"}.get(qtype.get(), "QQ")
+            def _do_login(lt):
                 try:
                     ok = qqmusic_import.login_qr(
                         lt, on_qr=lambda p: qst.update(qr_png=p),
@@ -2439,10 +2592,11 @@ def _open_scan_window():
             def _start_login():
                 if qqmusic_import is None:
                     return
+                lt = {"QQ": "QQ", "微信": "WX", "QQ音乐App": "MOBILE"}.get(qtype.get(), "QQ")
                 qst.update(qr_png=None, login_msg="生成二维码…", login_done=None)
                 qprog.pack(fill="x", padx=12, pady=4, before=qbody); qprog.start(12)
                 qlogin_btn.config(state="disabled")
-                threading.Thread(target=_do_login, daemon=True).start()
+                threading.Thread(target=_do_login, args=(lt,), daemon=True).start()
 
             def _do_search(gen, kw):
                 try:
@@ -2454,7 +2608,7 @@ def _open_scan_window():
                         qst["error"] = str(e); qst["phase"] = "done"
 
             def _start_search():
-                if qqmusic_import is None:
+                if qqmusic_import is None or qst["phase"] != "idle":
                     return
                 if not qqmusic_import.logged_in():
                     qstatus.config(text="请先登录 QQ音乐（点上方“登录”扫码）", fg="#c0392b"); return
@@ -2468,25 +2622,27 @@ def _open_scan_window():
                 threading.Thread(target=_do_search, args=(qst["gen"], kw), daemon=True).start()
 
             def _qconfirm():
-                picked = [r for r in qrows if r["chk"].get() and not r.get("in_library")]
+                if qst["phase"] != "idle":
+                    return
+                picked = [(r["cand"], r["e_title"].get().strip(), r["e_artist"].get().strip())
+                          for r in qrows if r["chk"].get() and not r.get("in_library")]
                 if not picked:
                     return
                 qconfirm_btn.config(state="disabled"); qsearch_btn.config(state="disabled")
-                qst["import_done"] = None
+                qst.update(phase="importing", import_done=None)
                 qprog.pack(fill="x", padx=12, pady=4, before=qbody); qprog.start(12)
 
                 def _work():
                     n = 0
-                    for i, r in enumerate(picked):
-                        c = r["cand"]
+                    for i, (c, title, artist) in enumerate(picked):
                         head = "入库 %d/%d " % (i + 1, len(picked))
                         try:
-                            qst.update(msg=head + r["e_title"].get(), dl_pct=None)
+                            qst.update(msg=head + title, dl_pct=None)
                             qqmusic_import.prepare(
                                 c,
                                 progress_cb=lambda m, h=head: qst.update(msg=h + m, dl_pct=None),
                                 pct_cb=lambda label, pct, h=head: qst.update(msg="%s%s %d%%" % (h, label, pct), dl_pct=pct))
-                            library.import_candidate(c, r["e_title"].get().strip(), r["e_artist"].get().strip())
+                            library.import_candidate(c, title, artist)
                             n += 1
                         except Exception as e:
                             print("[QQ] 入库失败 %s: %s" % (c.get("mid"), e))
@@ -2570,10 +2726,11 @@ def _open_scan_window():
                     qstatus.config(text=qst["msg"], fg="#666666"); qst["msg"] = None
                 if qst.get("import_done") is not None:
                     nn = qst["import_done"]; qst["import_done"] = None
+                    qst["phase"] = "idle"
                     qprog.stop(); qprog.pack_forget(); qprog.config(mode="indeterminate"); qst["dl_pct"] = None
                     qconfirm_btn.config(state="normal"); qsearch_btn.config(state="normal")
                     qstatus.config(text="已入库 %d 首(切到 K歌曲库管理可见)。" % nn, fg="#27ae60")
-                root.after(150, _qpoll)
+                followup_jobs["qq"] = root.after(150, _qpoll)
 
             qlogin_btn.config(command=_start_login)
             qlogout_btn.config(command=lambda: (qqmusic_import and qqmusic_import.logout(), _refresh_login_ui()))
@@ -2590,41 +2747,40 @@ def _open_scan_window():
         nb.bind("<<NotebookTabChanged>>",
                 lambda e: (nb.index(nb.select()) == 1) and _build_qq_tab())
 
-        root.after(120, root.focus_force)
-        # 关窗善后(清 _scan_root + 刷托盘)已由 _tk_win_close_guard 接管;无独立 mainloop(用常驻根)
+        followup_jobs["focus"] = root.after(120, root.focus_force)
+
+        def _cancel_jobs(event):
+            if event.widget is root:
+                st["gen"] += 1
+                for job in (poll_job, _filt_deb["id"], *followup_jobs.values()):
+                    if job is not None:
+                        root.after_cancel(job)
+
+        root.bind("<Destroy>", _cancel_jobs, add="+")
 
     _ui_post(_win)
 
 
 def _open_library_browser(selftest=False):
-    """点托盘"曲库: N 首" → 曲库管理窗(高性能版):
-    - 搜索框 **200ms 防抖**(老版每敲一键全量重建所有行,正是卡顿主因之一);
-    - **Live 筛选**:全部 / 只看Live / 排除Live(约定:歌名含 "live" 即视为 Live 版);
-    - **排序**:最新入库(默认) / 未勾选在前 / 已勾选在前(勾选=在歌单里;组内仍按入库时间倒序);
-    - **触底分页渲染**:每批 60 行,滚动到底自动续批。不再一次性把几百行 tk 控件全建出来;
-      内容不足一屏时 yscrollcommand 同样会触发(last=1.0),自动续批直到填满或渲完;
-    - 每行:勾选=加歌单、编辑/播放按钮、斑马纹+悬停+选中态,交互与旧版一致。
-    独立线程单 Tk 根;编辑用子 Toplevel(同根同线程,稳)。
-    selftest=True 供 headless 自检:自动滚底驱动分页并打印进度,渲完自毁,不影响正常使用。"""
+    """曲库管理工具。Canvas 仅绘制视口附近的歌曲，滚动全表也不积累原生子控件。"""
 
     def _win():
         global _lib_root
         try:
             import tkinter as tk
             from tkinter import ttk
-            # 正常路径:常驻根的 Toplevel(免 tk.Tk() 冷启动)+ close_guard 善后。
-            # selftest:仍用独立 tk.Tk()+自带 mainloop(headless 自检,不依赖常驻 UI 线程)。
+
+            from library_canvas import LibraryCanvas
+
             root = tk.Tk() if selftest else tk.Toplevel(_ui_root)
             root.title("K歌曲库管理")
-            root.geometry("720x500")
+            set_editor_geometry(root, 720, 500, minimum=(650, 320))
             _lib_root = root
             if not selftest:
                 def _on_closed():
                     global _lib_root
                     _lib_root = None
-                    refresh_tray()
                 _tk_win_close_guard(root, _on_closed)
-                refresh_tray()         # 反映"已打开"的托盘勾选(selftest 不碰托盘)
             root.attributes("-topmost", True)
 
             top = tk.Frame(root)
@@ -2635,7 +2791,6 @@ def _open_library_browser(selftest=False):
             count_var = tk.StringVar(master=root)
             tk.Label(top, textvariable=count_var).pack(side="left")
 
-            # 筛选 + 排序(选择即刷新)
             bar2 = tk.Frame(root)
             bar2.pack(fill="x", padx=10, pady=(2, 0))
             tk.Label(bar2, text="筛选:").pack(side="left")
@@ -2649,59 +2804,21 @@ def _open_library_browser(selftest=False):
                                 values=("最新入库", "未勾选在前", "已勾选在前"))
             cb_s.pack(side="left", padx=4)
 
-            tk.Label(root, text="☑ 勾选 = 加入歌单(播放器顶端滚动显示)", anchor="w",
-                     fg="#888888").pack(fill="x", padx=12)
-
-            # 列表区:Canvas + 内嵌 Frame + 右侧滚动条(为了每行放真按钮,不用 Treeview)
-            body = tk.Frame(root)
-            body.pack(fill="both", expand=True, padx=(10, 0), pady=4)
-            canvas = tk.Canvas(body, highlightthickness=0)
-            vsb = ttk.Scrollbar(body, orient="vertical", command=canvas.yview)
-            vsb.pack(side="right", fill="y")
-            canvas.pack(side="left", fill="both", expand=True)
-            inner = tk.Frame(canvas, bg="#ffffff")
-            win_id = canvas.create_window((0, 0), window=inner, anchor="nw")
-            inner.bind("<Configure>",
-                       lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
-            canvas.bind("<Configure>",
-                        lambda e: canvas.itemconfig(win_id, width=e.width))
-            def _on_wheel(e):                       # 滚轮
-                # 内容比视口短就锁顶不滚,防上滚把短内容推下、顶部露白;超出才滚。
-                if inner.winfo_height() <= canvas.winfo_height():
-                    canvas.yview_moveto(0)
-                    return
-                canvas.yview_scroll(int(-e.delta / 120), "units")
-            # 常驻单根下全进程共用一个解释器,`bind_all` 是应用级的——多窗同开会互相顶掉滚轮绑定。
-            # 故与扫描窗一致:鼠标进本 canvas 才 bind_all、离开即 unbind_all,滚轮归属当前悬停窗口。
-            canvas.bind("<Enter>", lambda e: canvas.bind_all("<MouseWheel>", _on_wheel))
-            canvas.bind("<Leave>", lambda e: canvas.unbind_all("<MouseWheel>"))
-
-            # 行配色:斑马纹交替底色 + 悬停高亮 + 点击选中态(纯 tk 无 Treeview 选中样式,手动画)
-            C_EVEN, C_ODD, C_HOVER, C_SEL = "#ffffff", "#f4f5f7", "#eaf1fb", "#c8e0f8"
-            PAGE = 60                     # 触底分页:每批渲染行数
-            view = {"items": [], "pos": 0, "queued": False}  # items=[(mid,meta)];pos=已渲染数
-            rows = []                # 已渲染行 [{paint, mid}](重画选中/悬停态用)
-            sel = {"mid": None}      # 当前选中的 mid(跨搜索/续批保留)
+            tk.Label(root, text="☑ 加入歌单  ·  ↑↓ 选歌  ·  Tab 切换行内操作", anchor="w",
+                     fg="#596677").pack(fill="x", padx=12)
 
             def _edit(mid):
                 dlg = tk.Toplevel(root)
                 dlg.title("修改歌名")
                 dlg.attributes("-topmost", True)
                 dlg.resizable(False, False)
-                dlg.grab_set()                      # 模态(同根,安全)
+                dlg.grab_set()
                 _build_edit_form(dlg, mid, on_saved=refresh)
 
-            def _play(mid):
-                sel["mid"] = mid                    # 播放即选中,反馈更明确
-                for r in rows:
-                    r["paint"]()
-                k_play_mid(mid)                     # 立即 load+play,有歌在播则切歌
-
             def _delete(mid):
-                """删除一首:**二次确认弹窗** → 出歌单/队列 + 删库文件 + 刷新列表。不可恢复。"""
                 from tkinter import messagebox
-                m = library.manifest().get(mid, {})
-                name = (m.get("title") or "").strip() or mid
+                meta = library.manifest().get(mid, {})
+                name = (meta.get("title") or "").strip() or mid
                 if not messagebox.askyesno(
                         "删除确认",
                         "确定从曲库删除《%s》?\n将删除该歌的全部文件(伴奏/原唱/歌词等),不可恢复。" % name,
@@ -2709,197 +2826,110 @@ def _open_library_browser(selftest=False):
                     return
                 try:
                     _lib_delete(mid)
-                except Exception as e:
-                    messagebox.showerror("删除失败", str(e), parent=root)
+                except Exception as exc:
+                    messagebox.showerror("删除失败", str(exc), parent=root)
                     return
-                if sel["mid"] == mid:
-                    sel["mid"] = None
-                refresh()                           # 重算结果集重渲(该行消失)
+                if canvas.selected == mid:
+                    canvas.set_selected(None)
+                refresh()
 
-            def _select(mid):
-                sel["mid"] = mid
-                for r in rows:
-                    r["paint"]()
+            def _bump_key(mid, delta):
+                current = library.get_key(mid)
+                value = max(-12, min(12, current + delta))
+                if value != current:
+                    library.set_key(mid, value)
+                    if mid == _now_mid:
+                        _player_send("key " + str(value))
+                return value
 
-            def _bump_key(mid, delta, label, holder):
-                """曲库管理页 −/+ 调默认调式:夹到 [-12,12],持久化(library.set_key),就地更新标签;
-                若这首正在唱(_now_mid)则**实时下发**边调边听。改的是"下次点到这首用的默认调"。"""
-                nv = max(-12, min(12, holder["k"] + delta))
-                if nv == holder["k"]:
-                    return
-                holder["k"] = nv
-                library.set_key(mid, nv)
-                try:
-                    label.config(text=_fmt_key(nv))
-                except Exception:
-                    pass
-                if mid == _now_mid:
-                    _player_send("key " + str(nv))
+            body = tk.Frame(root)
+            body.pack(fill="both", expand=True, padx=(10, 0), pady=4)
+            vsb = ttk.Scrollbar(body, orient="vertical")
+            vsb.pack(side="right", fill="y")
+            canvas = LibraryCanvas(body, report_scroll=vsb.set, on_setlist=set_setlist_member,
+                                   on_key=_bump_key, on_edit=_edit, on_play=k_play_mid, on_delete=_delete)
+            canvas.pack(side="left", fill="both", expand=True)
+            vsb.configure(command=canvas.yview)
+            vsb.bind("<MouseWheel>", canvas._wheel)
 
-            def _add_row(mid, m, idx):
-                """渲染一行(idx 定斑马纹底色)。行结构/交互与旧版完全一致。"""
-                title = (m.get("title") or "").strip()
-                artist = (m.get("artist") or "").strip()
-                ts = m.get("added", 0)
-                tstr = time.strftime("%m-%d %H:%M", time.localtime(ts)) if ts else ""
-                base = C_EVEN if idx % 2 == 0 else C_ODD
-                rf = tk.Frame(inner, bg=base)
-                rf.pack(fill="x")
-                rf.columnconfigure(1, weight=1, minsize=160)   # 歌名列伸缩(col1)
-                # col0:勾选框 = 加入歌单(默认按 STATE["setlist"];顶端滚动字幕)
-                var = tk.BooleanVar(master=root, value=(mid in STATE.get("setlist", [])))
-                chk = tk.Checkbutton(
-                    rf, variable=var, bg=base, activebackground=base,
-                    command=lambda mid=mid, var=var: set_setlist_member(mid, var.get()))
-                chk.grid(row=0, column=0, padx=(6, 0))
-                name_fg = "#c0392b" if m.get("needs_name") else "#111111"
-                l_name = tk.Label(rf, text=title or "(待命名)", anchor="w",
-                                  bg=base, fg=name_fg, padx=8, pady=7)
-                l_name.grid(row=0, column=1, sticky="w")
-                l_art = tk.Label(rf, text=artist, anchor="w", width=11,
-                                 bg=base, fg="#333333")
-                l_art.grid(row=0, column=2, sticky="w", padx=4)
-                l_time = tk.Label(rf, text=tstr, anchor="w", width=11,
-                                  bg=base, fg="#999999")
-                l_time.grid(row=0, column=3, sticky="w", padx=4)
-                # 默认调式:−  <调>  +(左减右加,中间显示当前默认;点即存,正在唱的实时应用)
-                kf = tk.Frame(rf, bg=base)
-                kf.grid(row=0, column=4, padx=(6, 2))
-                kh = {"k": int(m.get("key", 0))}
-                tk.Button(kf, text="−", width=2, takefocus=0,
-                          command=lambda mid=mid: _bump_key(mid, -1, kl, kh)).pack(side="left")
-                kl = tk.Label(kf, text=_fmt_key(kh["k"]), width=4, bg=base,
-                              fg="#111111", font=("", 9, "bold"))
-                kl.pack(side="left")
-                tk.Button(kf, text="+", width=2, takefocus=0,
-                          command=lambda mid=mid: _bump_key(mid, +1, kl, kh)).pack(side="left")
-                tk.Button(rf, text="编辑", width=5,
-                          command=lambda mid=mid: _edit(mid)).grid(
-                    row=0, column=5, padx=(6, 2), pady=3)
-                tk.Button(rf, text="播放", width=5,
-                          command=lambda mid=mid: _play(mid)).grid(
-                    row=0, column=6, padx=(2, 2), pady=3)
-                tk.Button(rf, text="删除", width=5, fg="#c0392b", activeforeground="#c0392b",
-                          command=lambda mid=mid: _delete(mid)).grid(
-                    row=0, column=7, padx=(2, 8), pady=3)
-                cells = (l_name, l_art, l_time, kf, kl)
+            def _route_wheel(event):
+                # Windows 可把滚轮送到焦点控件；仅当鼠标在本列表内才转发。
+                target = root.winfo_containing(event.x_root, event.y_root)
+                if target in (canvas, vsb):
+                    return canvas._wheel(event)
 
-                def _mk_paint(rf=rf, cells=cells, chk=chk, base=base, mid=mid):
-                    def paint(hover=False):
-                        c = (C_SEL if sel["mid"] == mid
-                             else (C_HOVER if hover else base))
-                        rf.configure(bg=c)
-                        for lb in cells:
-                            lb.configure(bg=c)
-                        chk.configure(bg=c, activebackground=c)
-                    return paint
+            root.bind("<MouseWheel>", _route_wheel, add="+")
 
-                paint = _mk_paint()
-                for w in (rf, l_name, l_art, l_time):   # 整行(含各格)都响应悬停/点击
-                    w.bind("<Enter>", lambda e, p=paint: p(True))
-                    w.bind("<Leave>", lambda e, p=paint: p(False))
-                    w.bind("<Button-1>", lambda e, mid=mid: _select(mid))
-                chk.bind("<Enter>", lambda e, p=paint: p(True))   # 勾选框上也保持悬停色
-                chk.bind("<Leave>", lambda e, p=paint: p(False))
-                rows.append({"paint": paint, "mid": mid})
-
-            def _render_more():
-                """追加渲染下一批 PAGE 行,更新"已显示/总数"计数。"""
-                view["queued"] = False
-                items, start = view["items"], view["pos"]
-                end = min(start + PAGE, len(items))
-                for i in range(start, end):
-                    _add_row(items[i][0], items[i][1], i)
-                view["pos"] = end
-                count_var.set(f"已显示 {end} / 共 {len(items)} 首")
-
-            def _on_scroll(first, last):
-                """yscrollcommand:既喂滚动条,也做触底检测(视野越过 94% 即续批)。
-                内容不满一屏时 last=1.0 同样触发 → 自动续批填满首屏。
-                after_idle 出回调再渲染,queued 防重复排队。"""
-                vsb.set(first, last)
-                if (float(last) > 0.94 and not view["queued"]
-                        and view["pos"] < len(view["items"])):
-                    view["queued"] = True
-                    root.after_idle(_render_more)
-
-            canvas.configure(yscrollcommand=_on_scroll)
+            debounce = focus_job = None
 
             def refresh():
-                """重算 筛选+排序 结果集,清掉已渲染行,渲首批(其余滚动触底续批)。"""
-                for w in inner.winfo_children():
-                    w.destroy()
-                rows.clear()
+                nonlocal debounce
+                if debounce is not None:
+                    root.after_cancel(debounce)
+                    debounce = None
                 kw = q.get().strip().lower()
                 flt, srt = f_var.get(), s_var.get()
                 setlist = set(STATE.get("setlist", []))
                 items = []
-                for mid, m in library.manifest().items():
-                    title = (m.get("title") or "").strip().lower()
-                    artist = (m.get("artist") or "").strip().lower()
+                for mid, meta in library.manifest().items():
+                    title = (meta.get("title") or "").strip().lower()
+                    artist = (meta.get("artist") or "").strip().lower()
                     if kw and kw not in title and kw not in artist:
                         continue
-                    if flt != "全部":
-                        is_live = "live" in title       # 歌名含 live 即视为 Live 版
-                        if (flt == "只看Live") != is_live:
-                            continue
-                    items.append((mid, m))
-                if srt == "未勾选在前":        # 按勾选态分组,组内仍按入库时间倒序
-                    items.sort(key=lambda kv: (kv[0] in setlist,
-                                               -(kv[1].get("added") or 0)))
+                    if flt != "全部" and (flt == "只看Live") != ("live" in title):
+                        continue
+                    items.append((mid, meta))
+                if srt == "未勾选在前":
+                    items.sort(key=lambda entry: (entry[0] in setlist, -(entry[1].get("added") or 0)))
                 elif srt == "已勾选在前":
-                    items.sort(key=lambda kv: (kv[0] not in setlist,
-                                               -(kv[1].get("added") or 0)))
-                else:                          # 最新入库(默认,同旧版)
-                    items.sort(key=lambda kv: kv[1].get("added") or 0, reverse=True)
-                view["items"], view["pos"] = items, 0
-                canvas.yview_moveto(0)
-                _render_more()    # 首批;不满一屏时 _on_scroll 会自动续批
+                    items.sort(key=lambda entry: (entry[0] not in setlist, -(entry[1].get("added") or 0)))
+                else:
+                    items.sort(key=lambda entry: entry[1].get("added") or 0, reverse=True)
+                count_var.set(f"共 {len(items)} 首")
+                canvas.set_songs(items, setlist)
 
-            # 搜索防抖:停敲 200ms 才刷新
-            _deb = {"id": None}
+            def _on_query(*_args):
+                nonlocal debounce
+                if debounce is not None:
+                    root.after_cancel(debounce)
+                debounce = root.after(200, refresh)
 
-            def _on_query(*_a):
-                if _deb["id"] is not None:
-                    try:
-                        root.after_cancel(_deb["id"])
-                    except Exception:
-                        pass
-                _deb["id"] = root.after(200, refresh)
+            def _cancel_jobs(event):
+                if event.widget is root:
+                    for job in (debounce, focus_job):
+                        if job is not None:
+                            root.after_cancel(job)
 
+            root.bind("<Destroy>", _cancel_jobs, add="+")
             q.trace_add("write", _on_query)
-            cb_f.bind("<<ComboboxSelected>>", lambda e: refresh())
-            cb_s.bind("<<ComboboxSelected>>", lambda e: refresh())
+            cb_f.bind("<<ComboboxSelected>>", lambda _event: refresh())
+            cb_s.bind("<<ComboboxSelected>>", lambda _event: refresh())
 
             bar = tk.Frame(root)
             bar.pack(fill="x", padx=10, pady=(0, 10))
             tk.Button(bar, text="关闭", width=8, command=root.destroy).pack(side="right")
+            debounce = root.after_idle(refresh)
+            focus_job = root.after(120, root.focus_force)
 
-            # 先让窗壳 + 工具栏立即出图,首批 60 行放到 idle 再渲(避免开窗前同步建 360+ 控件卡首帧)
-            root.after_idle(refresh)
-            root.after(120, root.focus_force)
-            if selftest:   # headless 自检:反复滚到底驱动分页,打印进度,渲完自毁
-                def _auto(i=0):
-                    try:
-                        canvas.yview_moveto(1.0)
-                        print(f"[LIBWIN-TEST] shown={view['pos']}/{len(view['items'])}",
-                              flush=True)
-                        if view["pos"] >= len(view["items"]) or i >= 80:
-                            root.after(300, root.destroy)
-                        else:
-                            root.after(150, lambda: _auto(i + 1))
-                    except Exception:
-                        pass
+            if selftest:
+                def _auto():
+                    canvas.yview_moveto(1)
+                    root.after(80, _report)
+
+                def _report():
+                    print(f"[LIBWIN-TEST] songs={len(canvas._rows)} slots={len(canvas._pool)} "
+                          f"bottom={canvas.yview()[1]:.3f}", flush=True)
+                    root.after(300, root.destroy)
+
                 root.after(600, _auto)
-                root.mainloop()    # selftest 独立根:自带 mainloop 驱动;正常路径用常驻根,不 mainloop
-        except Exception as ex:
-            print(f"[LIB] 曲库管理窗失败: {ex}")
+                root.mainloop()
+        except Exception as exc:
+            print(f"[LIB] 曲库管理窗失败: {exc}")
             if not selftest:
                 try:
-                    root.destroy()     # 触发 close_guard 善后(gc 恢复 + 清 _lib_root + 刷托盘)
+                    root.destroy()
                 except Exception:
                     _lib_root = None
-                    refresh_tray()
 
     if selftest:
         threading.Thread(target=_tk_window_thread(_win), daemon=True).start()
@@ -2909,15 +2939,18 @@ def _open_library_browser(selftest=False):
 
 # ── K歌:发指令给播放器 + 点歌队列 ──────────────────────
 def _player_write(cmd):
-    """真正的阻塞写(在 _player_io_exec 单线程上执行,加锁串行防写坏管道)。"""
-    if _player_proc is None or _player_proc.poll() is not None:
+    """只有管道工作线程写 stdin，播放器退出时一次点按即可拉起并显示。"""
+    proc = _player_proc
+    if proc is None or proc.poll() is not None:
+        if cmd == "toggle":
+            start_player(show_on_start=True)
         return
     try:
-        with _player_lock:
-            _player_proc.stdin.write(cmd + "\n")
-            _player_proc.stdin.flush()
-    except Exception:
-        pass
+        proc.stdin.write(cmd + "\n")
+        proc.stdin.flush()
+    except (OSError, ValueError) as e:
+        if cmd == "toggle":
+            print(f"[PLAYER] 发送显隐指令失败: {e}")
 
 
 def _player_send(cmd):
@@ -2965,7 +2998,7 @@ def k_advance_paused():
 
 def k_play_next():
     """播放队列下一首(队空则空闲暂停)。静默切歌:不发 show,
-    窗口显隐维持原状,由用户经托盘/遥控手动控制。"""
+    窗口显隐维持原状，由用户经主窗口或遥控手动控制。"""
     global _now_mid
     if _queue:
         _now_mid = _queue.pop(0)
@@ -3034,7 +3067,7 @@ def _lib_delete(mid):
 
 
 def _open_gift_window(selftest=False):
-    """托盘「礼物菜单配置」:选礼物 + 填自定义文字 + 排序,推给播放器绿幕左侧竖排显示。
+    """「礼物菜单配置」选礼物、填自定义文字并排序，推给播放器绿幕。
     - 左:礼物目录(搜索过滤;每行 名 + 抖币价 +「＋加入」)。目录 1373 项,只渲染过滤后前 120 条,
       靠搜索缩小(不做全量分页——礼物按名找即可)。「刷新目录」后台重抓 gifts.fetch_catalog。
     - 右:已选(=显示顺序);每行 缩略图 + 名 + 自定义文字输入框 + ↑ ↓ 排序 + ✕ 删除。
@@ -3046,31 +3079,33 @@ def _open_gift_window(selftest=False):
         global _gift_root
         try:
             import tkinter as tk
-            from tkinter import ttk, colorchooser
+            from tkinter import ttk
             from PIL import Image, ImageTk
 
             root = tk.Tk() if selftest else tk.Toplevel(_ui_root)
             root.title("礼物菜单配置")
-            root.geometry("720x560")
+            set_editor_geometry(root, 720, 560, minimum=(670, 360))
             _gift_root = root
             if not selftest:
                 def _on_closed():
                     global _gift_root
                     _gift_root = None
-                    refresh_tray()
                 _tk_win_close_guard(root, _on_closed)
-                refresh_tray()
             root.attributes("-topmost", True)
 
-            catalog = gifts.fetch_catalog()                 # [{id,name,diamond,icon_url}]
-            cat_by_id = {int(it["id"]): it for it in catalog if it.get("id") is not None}
+            catalog = []                                    # [{id,name,diamond,icon_url}]
+            cat_by_id = {}
             # 工作副本:已选礼物 [{id,name,text}](名取自目录,缺失回退保存值)
             sel = []
             for g in STATE.get("gifts", []):
                 gid = int(g["id"])
-                nm = (cat_by_id.get(gid) or {}).get("name", "")
-                sel.append({"id": gid, "name": nm, "text": str(g.get("text", ""))})
+                sel.append({"id": gid, "name": "", "text": str(g.get("text", ""))})
             thumbs = {}           # id → ImageTk.PhotoImage(防 GC)
+            thumb_labels = {}     # id → 当前行的缩略图控件
+            name_labels = {}      # id → 当前行的名称控件
+            icon_queue = {}       # id → 图标 URL，顺序下载以免多个请求争用缓存
+            catalog_job = icon_job = None
+            jobs = {}
             text_vars = {}        # id → StringVar(自定义文字输入)
 
             # ── 顶部:搜索 + 刷新 + 计数 ──
@@ -3081,15 +3116,15 @@ def _open_gift_window(selftest=False):
             cnt = tk.StringVar(master=root)
             tk.Label(top, textvariable=cnt, fg="#888888").pack(side="left", padx=6)
 
-            def _refresh_catalog():
-                def _work():
-                    gifts.fetch_catalog(refresh=True)
-                    try:
-                        root.after(0, lambda: (_reload_cat(), None))
-                    except Exception:
-                        pass
-                threading.Thread(target=_work, daemon=True).start()
-            tk.Button(top, text="刷新目录", command=_refresh_catalog).pack(side="right")
+            def _refresh_catalog(refresh=True):
+                nonlocal catalog_job
+                if catalog_job is None:
+                    cnt.set("正在载入礼物目录…")
+                    refresh_btn.config(state="disabled")
+                    catalog_job = _window_background(lambda: gifts.fetch_catalog(refresh=refresh))
+                    _queue_poll()
+            refresh_btn = tk.Button(top, text="刷新目录", command=_refresh_catalog)
+            refresh_btn.pack(side="right")
 
             body = tk.Frame(root); body.pack(fill="both", expand=True, padx=10, pady=4)
             # 左:目录列表(Canvas 滚动)
@@ -3120,24 +3155,23 @@ def _open_gift_window(selftest=False):
                 "<MouseWheel>", lambda ev: rc.yview_scroll(int(-ev.delta / 120), "units")))
             rc.bind("<Leave>", lambda e: rc.unbind_all("<MouseWheel>"))
 
-            def _thumb(gid):
-                """已选项缩略图(40px);下载/解码失败返回 None(只显文字)。缓存防 GC。"""
-                if gid in thumbs:
-                    return thumbs[gid]
-                url = (cat_by_id.get(gid) or {}).get("icon_url", "")
+            def _load_thumb(gid, url):
+                """下载并缩图只在后台执行；PhotoImage 在 Tk 线程创建。"""
                 p = gifts.icon_path(gid, url)
                 if not p:
                     return None
-                try:
-                    im = Image.open(p).convert("RGBA")
-                    im.thumbnail((40, 40))
-                    bg = Image.new("RGBA", (40, 40), (255, 255, 255, 0))
-                    bg.paste(im, ((40 - im.width) // 2, (40 - im.height) // 2), im)
-                    ph = ImageTk.PhotoImage(bg)
-                    thumbs[gid] = ph
-                    return ph
-                except Exception:
-                    return None
+                with Image.open(p) as source:
+                    im = source.convert("RGBA")
+                im.thumbnail((40, 40))
+                bg = Image.new("RGBA", (40, 40), (255, 255, 255, 0))
+                bg.paste(im, ((40 - im.width) // 2, (40 - im.height) // 2), im)
+                return bg
+
+            def _queue_thumb(gid):
+                if (catalog_job is None and gid not in thumbs and
+                        (icon_job is None or icon_job[0] != gid)):
+                    icon_queue[gid] = (cat_by_id.get(gid) or {}).get("icon_url", "")
+                    _queue_poll()
 
             def _sync_text_vars():
                 for it in sel:
@@ -3167,19 +3201,24 @@ def _open_gift_window(selftest=False):
                 for w in r_inner.winfo_children():
                     w.destroy()
                 text_vars.clear()
+                thumb_labels.clear()
+                name_labels.clear()
                 for i, it in enumerate(sel):
                     gid = it["id"]
                     rf = tk.Frame(r_inner, bg="#ffffff", bd=1, relief="solid")
                     rf.pack(fill="x", padx=4, pady=3)
-                    ph = _thumb(gid)
+                    ph = thumbs.get(gid)
                     if ph is not None:
                         tk.Label(rf, image=ph, bg="#ffffff").grid(row=0, column=0, rowspan=2, padx=4, pady=4)
                     else:
-                        tk.Label(rf, text="?", width=4, bg="#eeeeee").grid(
-                            row=0, column=0, rowspan=2, padx=4, pady=4)
-                    tk.Label(rf, text=it["name"] or "(礼物%d)" % gid, anchor="w",
-                             bg="#ffffff", fg="#111111", font=("", 9, "bold")).grid(
-                        row=0, column=1, sticky="w")
+                        label = tk.Label(rf, text="?", width=4, bg="#eeeeee")
+                        label.grid(row=0, column=0, rowspan=2, padx=4, pady=4)
+                        thumb_labels[gid] = label
+                        _queue_thumb(gid)
+                    name = tk.Label(rf, text=it["name"] or "(礼物%d)" % gid, anchor="w",
+                                    bg="#ffffff", fg="#111111", font=("", 9, "bold"))
+                    name.grid(row=0, column=1, sticky="w")
+                    name_labels[gid] = name
                     tv = tk.StringVar(master=root, value=it["text"])
                     text_vars[gid] = tv
                     ef = tk.Frame(rf, bg="#ffffff"); ef.grid(row=1, column=1, sticky="w")
@@ -3195,45 +3234,92 @@ def _open_gift_window(selftest=False):
                 rc.yview_moveto(0)
 
             def _render_cat():
+                if jobs.get("catalog") is not None:
+                    root.after_cancel(jobs.pop("catalog"))
                 for w in l_inner.winfo_children():
                     w.destroy()
+                if catalog_job is not None and not catalog:
+                    return
                 kw = q.get().strip().lower()
                 items = [it for it in catalog
                          if not kw or kw in (it.get("name", "").lower())]
                 shown = items[:120]
                 cnt.set("共 %d,显示 %d" % (len(items), len(shown)))
-                for it in shown:
-                    gid = int(it["id"])
-                    rf = tk.Frame(l_inner, bg="#ffffff")
-                    rf.pack(fill="x")
-                    tk.Button(rf, text="＋加入", width=6, takefocus=0,
-                              command=lambda gid=gid: _add(gid)).pack(side="left", padx=4, pady=2)
-                    tk.Label(rf, text=it.get("name", "") or ("礼物%d" % gid), anchor="w",
-                             bg="#ffffff", fg="#111111").pack(side="left")
-                    tk.Label(rf, text="  %d 抖币" % int(it.get("diamond", 0)), anchor="e",
-                             bg="#ffffff", fg="#999999").pack(side="right", padx=6)
+                def _render_chunk(start=0):
+                    jobs.pop("catalog", None)
+                    for it in shown[start:start + 12]:
+                        gid = int(it["id"])
+                        rf = tk.Frame(l_inner, bg="#ffffff")
+                        rf.pack(fill="x")
+                        tk.Button(rf, text="＋加入", width=6, takefocus=0,
+                                  command=lambda gid=gid: _add(gid)).pack(side="left", padx=4, pady=2)
+                        tk.Label(rf, text=it.get("name", "") or ("礼物%d" % gid), anchor="w",
+                                 bg="#ffffff", fg="#111111").pack(side="left")
+                        tk.Label(rf, text="  %d 抖币" % int(it.get("diamond", 0)), anchor="e",
+                                 bg="#ffffff", fg="#999999").pack(side="right", padx=6)
+                    if start + 12 < len(shown):
+                        jobs["catalog"] = root.after(8, _render_chunk, start + 12)
 
-            def _reload_cat():
+                jobs["catalog"] = root.after(1, _render_chunk)
+
+            def _reload_cat(items):
                 nonlocal catalog, cat_by_id
-                catalog = gifts.fetch_catalog()
+                catalog = items
                 cat_by_id = {int(it["id"]): it for it in catalog if it.get("id") is not None}
-                for it in sel:                       # 名字可能刷新
-                    it["name"] = (cat_by_id.get(it["id"]) or {}).get("name", it["name"])
-                _render_cat(); _render_sel()
+                for it in sel:
+                    gid = it["id"]
+                    it["name"] = (cat_by_id.get(gid) or {}).get("name", it["name"])
+                    name_labels[gid].config(text=it["name"] or "(礼物%d)" % gid)
+                    if gid in thumbs and thumbs[gid] is None:
+                        del thumbs[gid]     # 刷新目录后可再试此前未找到的缩略图
+                    _queue_thumb(gid)
+                _render_cat()
 
-            _deb = {"id": None}
+            def _poll_loads():
+                nonlocal catalog_job, icon_job
+                jobs.pop("poll", None)
+                if catalog_job is not None and catalog_job.done():
+                    pending, catalog_job = catalog_job, None
+                    refresh_btn.config(state="normal")
+                    try:
+                        _reload_cat(pending.result())
+                    except Exception as ex:
+                        cnt.set("礼物目录载入失败，请重试")
+                        print(f"[GIFT] 载入目录失败：{ex}")
+                if icon_job is not None and icon_job[1].done():
+                    gid, pending = icon_job
+                    icon_job = None
+                    try:
+                        image = pending.result()
+                        photo = ImageTk.PhotoImage(image, master=root) if image is not None else None
+                    except Exception:
+                        photo = None
+                    thumbs[gid] = photo
+                    if photo is not None and gid in thumb_labels:
+                        thumb_labels[gid].config(text="", image=photo, width=40, bg="#ffffff")
+                if icon_job is None and icon_queue:
+                    gid = next(iter(icon_queue))
+                    url = icon_queue.pop(gid)
+                    if gid in thumb_labels and gid not in thumbs:
+                        icon_job = (gid, _window_background(lambda: _load_thumb(gid, url)))
+                if catalog_job or icon_job or icon_queue:
+                    _queue_poll()
+
+            def _queue_poll():
+                if "poll" not in jobs:
+                    jobs["poll"] = root.after(40, _poll_loads)
 
             def _on_query(*_a):
-                if _deb["id"] is not None:
+                if jobs.get("search") is not None:
                     try:
-                        root.after_cancel(_deb["id"])
+                        root.after_cancel(jobs["search"])
                     except Exception:
                         pass
-                _deb["id"] = root.after(200, _render_cat)
+                jobs["search"] = root.after(200, _render_cat)
             q.trace_add("write", _on_query)
 
-            # ── 底部:提示 + 保存/关闭(样式调节已移到托盘「绿幕样式控制」窗)──
-            bar = tk.Frame(root); bar.pack(fill="x", padx=10, pady=(2, 10))
+            # ── 底部:提示 + 保存/关闭(样式在独立工具中调节)──
+            bar = tk.Frame(root); bar.pack(side="bottom", fill="x", padx=10, pady=(2, 10), before=body)
             tk.Label(bar, text="保存后即推送到播放器绿幕(左侧竖排);位置/样式在「绿幕样式控制」窗与播放器内调。",
                      fg="#888888", wraplength=360, justify="left").pack(side="left")
 
@@ -3245,8 +3331,16 @@ def _open_gift_window(selftest=False):
             tk.Button(bar, text="关闭", width=8, command=root.destroy).pack(side="right")
             tk.Button(bar, text="保存", width=10, command=_save).pack(side="right", padx=6)
 
-            root.after_idle(lambda: (_render_cat(), _render_sel()))
-            root.after(120, root.focus_force)
+            _refresh_catalog(refresh=False)
+            _render_sel()
+            jobs["focus"] = root.after(120, root.focus_force)
+
+            def _cancel_jobs(event):
+                if event.widget is root:
+                    for job in jobs.values():
+                        root.after_cancel(job)
+
+            root.bind("<Destroy>", _cancel_jobs, add="+")
             if selftest:
                 def _auto():
                     print("[GIFTWIN-TEST] catalog=%d sel=%d" % (len(catalog), len(sel)), flush=True)
@@ -3263,7 +3357,6 @@ def _open_gift_window(selftest=False):
                     root.destroy()
                 except Exception:
                     _gift_root = None
-                    refresh_tray()
 
     if selftest:
         threading.Thread(target=_tk_window_thread(_win), daemon=True).start()
@@ -3272,46 +3365,57 @@ def _open_gift_window(selftest=False):
 
 
 def _open_style_window(selftest=False):
-    """托盘「绿幕样式控制」:统一调 礼物菜单 / 歌单 / 歌词 三块的样式——字体大小 / 描边粗细 /
+    """「绿幕样式控制」统一调 礼物菜单 / 歌单 / 歌词 三块的样式——字体大小 / 描边粗细 /
     描边颜色 / 左右边距(歌单歌词=居中带宽度)/ 礼物尺寸间距。滑块拖动 live 预览、松手/选色即存
-    (`set_style`),经 IPC 推播放器 + 缓存。歌单竖直位置在**播放器里鼠标拖动**(本窗不含);歌词固定底部。"""
+    (`set_style`),经 IPC 推播放器 + 缓存。歌单竖直位置在播放器里拖动，恢复默认只改本窗样式。"""
 
     def _win():
         global _style_root
         try:
             import tkinter as tk
-            from tkinter import colorchooser
+            from tkinter import colorchooser, messagebox
             root = tk.Tk() if selftest else tk.Toplevel(_ui_root)
             root.title("绿幕样式控制")
-            root.geometry("470x560")
+            set_editor_geometry(root, 470, 560, minimum=(460, 530))
             _style_root = root
             if not selftest:
                 def _on_closed():
                     global _style_root
                     _style_root = None
-                    refresh_tray()
                 _tk_win_close_guard(root, _on_closed)
-                refresh_tray()
             root.attributes("-topmost", True)
+            sync_controls = {}
 
             def slider_row(parent, label, key, lo, hi, res, is_pct=False):
                 fr = tk.Frame(parent); fr.pack(fill="x", padx=8, pady=2)
                 tk.Label(fr, text=label, width=8, anchor="w").pack(side="left")
-                cur = STATE.get(key)
-                vlbl = tk.Label(fr, width=5, text=("%d%%" % round(cur * 100)) if is_pct
-                                else (("%.1f" % cur) if res < 1 else str(int(cur))))
+
+                def knob_value(value):
+                    return round(value * 100) if is_pct else value
+
+                def value_text(value):
+                    if is_pct:
+                        return f"{int(value)}%"
+                    return f"{value:.1f}" if res < 1 else str(int(value))
+
+                current = knob_value(STATE[key])
+                knob = tk.DoubleVar(master=root, value=current)
+                vlbl = tk.Label(fr, width=5, text=value_text(current))
                 vlbl.pack(side="right")
 
-                def _on(v, key=key, is_pct=is_pct, res=res, vlbl=vlbl):
-                    x = float(v)
-                    if is_pct:
-                        vlbl.config(text="%d%%" % int(x)); set_style(key, x / 100.0, save=False)
-                    else:
-                        vlbl.config(text=("%.1f" % x) if res < 1 else str(int(x)))
-                        set_style(key, x, save=False)
+                def _on(value):
+                    value = float(value)
+                    vlbl.config(text=value_text(value))
+                    set_style(key, value / 100 if is_pct else value, save=False)
+
+                def _sync(value):
+                    value = knob_value(value)
+                    knob.set(value)  # 更新变量只同步滑块，不触发 command 逐项发送。
+                    vlbl.config(text=value_text(value))
+
+                sync_controls[key] = _sync
                 s = tk.Scale(fr, from_=lo, to=hi, orient="horizontal", resolution=res,
-                             showvalue=False, command=_on)
-                s.set(round(cur * 100) if is_pct else cur)
+                             showvalue=False, variable=knob, command=_on)
                 s.pack(side="left", fill="x", expand=True, padx=6)
                 s.bind("<ButtonRelease-1>", lambda e, s=s, key=key, is_pct=is_pct:
                        set_style(key, (s.get() / 100.0 if is_pct else s.get()), save=True))
@@ -3319,14 +3423,21 @@ def _open_style_window(selftest=False):
             def color_row(parent, label, key):
                 fr = tk.Frame(parent); fr.pack(fill="x", padx=8, pady=(2, 4))
                 tk.Label(fr, text=label, width=8, anchor="w").pack(side="left")
-                hold = {"v": str(STATE.get(key, "#000000"))}
+                hold = {"v": STATE[key]}
                 sw = tk.Label(fr, width=4, bg=hold["v"], relief="solid", bd=1)
                 sw.pack(side="left", padx=4)
 
-                def _pick(key=key, hold=hold, sw=sw, label=label):
+                def _sync(value):
+                    hold["v"] = value
+                    sw.config(bg=value)
+
+                def _pick():
                     res = colorchooser.askcolor(color=hold["v"], parent=root, title=label)
                     if res and res[1]:
-                        hold["v"] = res[1]; sw.config(bg=res[1]); set_style(key, res[1], save=True)
+                        _sync(res[1])
+                        set_style(key, res[1])
+
+                sync_controls[key] = _sync
                 tk.Button(fr, text="选色", command=_pick).pack(side="left")
 
             g = tk.LabelFrame(root, text="礼物菜单(播放器内鼠标拖动摆位)")
@@ -3352,10 +3463,25 @@ def _open_style_window(selftest=False):
 
             bar = tk.Frame(root); bar.pack(fill="x", padx=10, pady=8)
             tk.Label(bar, text="拖动即实时预览、松手/选色即存盘。左右边距=离窗口两侧距离(居中带宽度)。",
-                     fg="#888888", wraplength=330, justify="left").pack(side="left")
-            tk.Button(bar, text="关闭", width=8, command=root.destroy).pack(side="right")
+                     fg="#888888", wraplength=420, justify="left").pack(anchor="w")
 
-            root.after(120, root.focus_force)
+            def _confirm_reset():
+                confirmed = messagebox.askyesno(
+                    "恢复默认样式",
+                    "确定将礼物菜单、歌单和歌词的样式恢复为软件默认值吗？\n"
+                    "当前样式会被覆盖。",
+                    parent=root, icon=messagebox.WARNING, default=messagebox.NO,
+                )
+                if confirmed and root.winfo_exists():
+                    restore_default_style()
+                    for key, value in DEFAULT_GREEN_SCREEN_STYLE.items():
+                        sync_controls[key](value)
+
+            actions = tk.Frame(bar); actions.pack(fill="x", pady=(6, 0))
+            tk.Button(actions, text="关闭", width=8, command=root.destroy).pack(side="right")
+            tk.Button(actions, text="恢复默认", width=10, command=_confirm_reset).pack(side="right", padx=(0, 6))
+
+            _schedule_dialog_focus(root)
             if selftest:
                 def _auto():
                     set_style("lyric_pt", 40); set_style("setlist_margin", 100)
@@ -3369,7 +3495,7 @@ def _open_style_window(selftest=False):
                 try:
                     root.destroy()
                 except Exception:
-                    _style_root = None; refresh_tray()
+                    _style_root = None
 
     if selftest:
         threading.Thread(target=_tk_window_thread(_win), daemon=True).start()
@@ -3378,19 +3504,22 @@ def _open_style_window(selftest=False):
 
 
 def run_tray(url):
-    global _tray_icon, _tray_thread_id
-    _tray_thread_id = threading.get_ident()   # 记录托盘线程,refresh_tray 只在此线程改菜单
+    global _tray_icon
+    _desktop_remote["remote_url"] = url
     import pystray
     from PIL import Image, ImageDraw
 
     ico = os.path.join(BASE_DIR, "ico.ico")
     if os.path.exists(ico):
-        image = Image.open(ico)
+        with Image.open(ico) as source:
+            image = source.convert("RGBA")
     else:
-        image = Image.new("RGB", (16, 16), "black")
+        image = Image.new("RGBA", (64, 64))
         d = ImageDraw.Draw(image)
-        d.rectangle((2, 2, 14, 14), fill="red")
-        d.rectangle((4, 4, 12, 12), fill="white")
+        d.rounded_rectangle((2, 2, 61, 61), radius=15, fill="#15232f", outline="#42617a", width=2)
+        for x, height in ((16, 16), (24, 26), (32, 36), (40, 25), (48, 14)):
+            d.rounded_rectangle((x - 2, 32 - height // 2, x + 2, 32 + height // 2),
+                                radius=2, fill="#66d9ef")
 
     def _really_quit(icon):
         icon.stop()
@@ -3402,98 +3531,94 @@ def run_tray(url):
                 pass
         os._exit(0)
 
+    quit_confirm_lock = threading.Lock()
+
     def do_quit(icon, item):
         # 退出前弹窗确认,防误点(托盘一停,服务、子进程全收尾,不可逆)。
         # 关键:弹窗必须在独立线程弹——直接在托盘菜单回调里 MessageBox 会占住
         # pystray 的 Win32 消息泵,导致弹窗按钮点了没反应、整个托盘卡死。
+        if not quit_confirm_lock.acquire(blocking=False):
+            return
+
         def _confirm():
             try:
-                import ctypes
-                MB_YESNO, MB_ICONQUESTION, MB_TOPMOST, IDYES = 0x4, 0x20, 0x40000, 6
                 answer = ctypes.windll.user32.MessageBoxW(
                     0,
                     "确定要退出直播遥控后台服务吗?\n退出后遥控、曲库监听、K歌播放器都会停止。",
                     "直播遥控 · 退出确认",
-                    MB_YESNO | MB_ICONQUESTION | MB_TOPMOST,
+                    win32con.MB_YESNO | win32con.MB_ICONQUESTION |
+                    win32con.MB_DEFBUTTON2 | win32con.MB_TOPMOST,
                 )
-                if answer != IDYES:
-                    return
-            except Exception:
-                pass   # 弹窗失败(非 Windows/无 GUI)时按老行为直接退出
-            _really_quit(icon)
+                if answer == win32con.IDYES:
+                    _really_quit(icon)
+            except Exception as e:
+                print(f"[TRAY] 退出确认失败：{e}")
+            finally:
+                quit_confirm_lock.release()
 
         threading.Thread(target=_confirm, daemon=True).start()
 
-    def on_toggle_karaoke(icon, item):
-        toggle_player()
+    def on_toggle_panel(icon, item):
+        _request_desktop_panel(image, toggle=True)
 
-    def on_toggle_studio(icon, item):
-        _toggle_studio_visible()       # Studio One 显隐(与 App 同步,见 _toggle_studio_visible)
-
-    def on_toggle_gifts(icon, item):
-        v = not STATE.get("gifts_visible", True)
-        STATE["gifts_visible"] = v
-        _player_send("gifts_show " + ("1" if v else "0"))
-        _save_persist()
-        refresh_tray()
-        _threadsafe_broadcast()
-
-    def on_edit_performer(icon, item):
-        _open_performer_dialog()       # 编辑演唱者(主播名,开头标题卡用)
-
-    # 菜单项文本用可调用;但 pystray-win32 右键弹的是缓存菜单、**不会**在打开时重新求值,
-    # 需靠 refresh_tray()→update_menu() 主动刷(见 refresh_tray 注释)。
     menu = pystray.Menu(
-        pystray.MenuItem(f"遥控地址: {url}", None, enabled=False),
         pystray.MenuItem(
-            lambda i: f"Studio One MIDI: {'已连接' if STATE['studio_connected'] else '未连接'}",
-            None, enabled=False),
-        # 曲库:勾选式开关——打开=打钩、关闭=去钩,开着再点即关窗(单实例,不重复开)
-        pystray.MenuItem(lambda i: f"曲库: {STATE['lib_count']} 首 — 点击管理", _toggle_library_window,
-                         checked=lambda i: _lib_root is not None),
-        # 扫描导入:同款勾选式开关
-        pystray.MenuItem("扫描导入歌曲", _toggle_scan_window,
-                         checked=lambda i: _scan_root is not None),
-        # 礼物菜单配置:同款勾选式开关(选礼物+自定义文字,推播放器绿幕竖排)
-        pystray.MenuItem("礼物菜单配置", _toggle_gift_window,
-                         checked=lambda i: _gift_root is not None),
-        # 绿幕样式控制:礼物/歌单/歌词的字体大小/描边/颜色/边距统一调
-        pystray.MenuItem("绿幕样式控制", _toggle_style_window,
-                         checked=lambda i: _style_root is not None),
-        # 演唱者(主播名):点击编辑,开头标题卡"演唱:<名>"用
-        pystray.MenuItem(lambda i: f"演唱者：{STATE.get('performer', '八门官上')}", on_edit_performer),
-        pystray.Menu.SEPARATOR,
-        # Studio One 显隐:勾选=当前显示;与 App 的显隐开关双向同步(见 _toggle_studio_visible)
-        pystray.MenuItem("Studio One 显示", on_toggle_studio,
-                         checked=lambda i: STATE.get("studio_visible", True)),
-        pystray.MenuItem(
-            "K歌歌词", on_toggle_karaoke,
-            checked=lambda i: STATE["player_visible"]),   # 用权威状态(player 经VIS上报),不重读win32免竞态
-        pystray.MenuItem("礼物菜单显示", on_toggle_gifts,
-                         checked=lambda i: STATE.get("gifts_visible", True)),
+            lambda _item: "隐藏控制台" if _desktop_panel_visible else "显示控制台",
+            on_toggle_panel, default=True,
+        ),
         pystray.MenuItem("退出", do_quit),
     )
     _tray_icon = pystray.Icon("live_remote", image, "直播遥控 · 后台服务", menu)
 
     # 注册自定义窗口消息处理(经 _dispatcher 在托盘线程分发,update_menu 在此线程调安全):
-    # ① WM_TRAY_REFRESH:非托盘线程 PostMessage 来唤醒托盘线程 update_menu(曲库数/勾选刷新);
+    # ① WM_TRAY_REFRESH:主窗口显隐变化后由托盘线程更新菜单文案;
     # ② 包裹托盘回调 WM_NOTIFY(=WM_USER+11):点气泡通知(NIN_BALLOONUSERCLICK)→ 弹改名框,
     #    其它 lParam(左键/右键点图标)照旧交回原处理。
     _orig_on_notify = _tray_icon._on_notify
+    menu_open = False
+    deferred_refresh = False
+
+    def _on_tray_refresh(wparam, lparam):
+        global _tray_refresh_pending
+        nonlocal deferred_refresh
+        if menu_open:
+            deferred_refresh = True
+            return 0
+        with _tray_refresh_lock:
+            _tray_refresh_pending = False
+        _tray_icon.update_menu()
+        return 0
 
     def _on_tray_notify(wparam, lparam):
+        nonlocal menu_open, deferred_refresh
         if lparam == NIN_BALLOONUSERCLICK:
             _open_rename_dialog(_last_import_mid)   # 点气泡→编辑该通知对应的歌
             return 0
+        if lparam == win32con.WM_LBUTTONUP:
+            _request_desktop_panel(image)
+            return 0
+        if lparam == win32con.WM_RBUTTONUP:
+            if menu_open:
+                return 0
+            menu_open = True
+            try:
+                return _orig_on_notify(wparam, lparam)
+            finally:
+                menu_open = False
+                if deferred_refresh:
+                    deferred_refresh = False
+                    _on_tray_refresh(0, 0)
         return _orig_on_notify(wparam, lparam)
 
-    _tray_icon._message_handlers[WM_TRAY_REFRESH] = lambda w, l: _tray_icon.update_menu()
+    _tray_icon._message_handlers[WM_TRAY_REFRESH] = _on_tray_refresh
     _tray_icon._message_handlers[0x400 + 11] = _on_tray_notify   # WM_NOTIFY(pystray 托盘回调)
 
     def _tray_setup(icon):
         global _tray_hwnd
-        icon.visible = True                       # 自定义 setup 须自己置可见
         _tray_hwnd = getattr(icon, "_hwnd", None)  # loop 已起,_hwnd 已建
+        icon.visible = True                       # 自定义 setup 须自己置可见
+        if _desktop_preferences.get("visible", True) is not False:
+            _request_desktop_panel(image, activate=False)
 
     _tray_icon.run(setup=_tray_setup)
 
@@ -3532,21 +3657,19 @@ def main():
     library.start(STATE, _on_lib_change, _on_lib_import)  # 曲库监听(WeSing缓存→永久曲库,入库弹通知)
     start_player()        # 拉起 K歌播放器子进程(隐藏+暂停)
     _start_bgm_vol_poller()   # 周期回读 QQ音乐 音量 → 反向同步到手机(PC 上手动改音量也能同步)
-    _start_ui_thread()    # 常驻隐藏 Tk 根 + 单 mainloop:曲库/扫描/改名等窗口都做它的 Toplevel(开窗更快)
     threading.Thread(target=_prewarm_qqmusic, daemon=True).start()  # 预热 QQ 导入(消除首开扫描窗几秒卡顿)
     try:
         _pycaw_exec.submit(_resolve_qq_sessions)   # 后台预热会话缓存:让首次播放/暂停渐变不必现场枚举
     except Exception:
         pass
 
-    ip = get_lan_ip()
+    ip = get_lan_ip() or "127.0.0.1"
     url = f"http://{ip}:{config.PORT}"
     print("=" * 50)
     print("  直播遥控 · 电脑后台服务已启动")
     print(f"  手机 App / 网页填:   {ip}:{config.PORT}")
     print(f"  Studio One MIDI:     {'已连接' if STATE['studio_connected'] else '未连接(检查 loopMIDI)'}")
-    print("  已在右下角托盘常驻。看完地址可直接关掉本窗口,")
-    print("  服务不受影响;要停服务请右键托盘图标→退出。")
+    print("  单击右下角托盘图标打开主窗口，右键可隐藏主窗口或退出。")
     print("=" * 50)
 
     # --headless:无托盘,uvicorn 跑主线程阻塞。供无界面/自动化测试(pystray 需交互桌面,

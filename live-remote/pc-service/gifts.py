@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """抖音礼物目录:抓取 webcast/gift/list → 缓存目录 JSON + 下载图标 PNG(离线优先)。
 
-用途:托盘「礼物菜单配置」窗据此列出全部礼物(缩略图 + 名 + 抖币价)供勾选;选中的
+用途:「礼物菜单配置」窗据此列出全部礼物(缩略图 + 名 + 抖币价)供勾选;选中的
 {id, 自定义文字} 存 STATE["gifts"],由 server._push_gifts 解析成 {图标绝对路径, 文字} 推给
 播放器,在绿幕左侧竖排显示"礼物→权益"引导条(如 🎈点歌 / 🍰插队)。
 
@@ -10,6 +10,7 @@
 """
 import json
 import os
+import threading
 import urllib.request
 
 import config
@@ -17,6 +18,7 @@ import config
 # 带个常规浏览器 UA;裸请求偶尔被挡,加上更稳(该接口匿名可取,无需 cookie/签名)。
 _UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
        "(KHTML, like Gecko) Chrome/122.0 Safari/537.36")
+_cache_lock = threading.Lock()
 
 
 def _http_get(url, timeout=10):
@@ -28,7 +30,7 @@ def _http_get(url, timeout=10):
 def _load_cached():
     """读盘上的礼物目录(缺失/损坏返回 [])。"""
     try:
-        with open(config.GIFT_CATALOG_JSON, encoding="utf-8") as f:
+        with _cache_lock, open(config.GIFT_CATALOG_JSON, encoding="utf-8") as f:
             data = json.load(f)
         return data if isinstance(data, list) else []
     except Exception:
@@ -37,11 +39,12 @@ def _load_cached():
 
 def _save_cached(items):
     try:
-        os.makedirs(os.path.dirname(config.GIFT_CATALOG_JSON), exist_ok=True)
-        tmp = config.GIFT_CATALOG_JSON + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(items, f, ensure_ascii=False)
-        os.replace(tmp, config.GIFT_CATALOG_JSON)
+        with _cache_lock:
+            os.makedirs(os.path.dirname(config.GIFT_CATALOG_JSON), exist_ok=True)
+            tmp = config.GIFT_CATALOG_JSON + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(items, f, ensure_ascii=False)
+            os.replace(tmp, config.GIFT_CATALOG_JSON)
     except Exception as e:
         print("[GIFTS] 目录缓存写入失败:", e)
 
@@ -106,10 +109,14 @@ def icon_path(gid, icon_url=""):
         data = _http_get(url, timeout=15)
         if not data:
             return None
-        tmp = p + ".tmp"
-        with open(tmp, "wb") as f:
-            f.write(data)
-        os.replace(tmp, p)
+        with _cache_lock:
+            # 后台缩略图和播放器可能同时下载同一张图，只发布第一份完整文件。
+            if os.path.exists(p) and os.path.getsize(p) > 0:
+                return p
+            tmp = p + ".tmp"
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, p)
         return p
     except Exception as e:
         print("[GIFTS] 图标下载失败", gid, e)
