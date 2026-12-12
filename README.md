@@ -23,7 +23,6 @@
 | [`live-remote/`](live-remote/) | PC 后台遥控服务(声卡场景 + BGM 控制) | Python / FastAPI + WebSocket | [README](live-remote/README.md) · [DEV_LOG](live-remote/DEV_LOG.md) |
 | [`LiveRemote/`](LiveRemote/) | 安卓 App:电脑直播=全屏遥控/点歌/看词;手机直播=本机播伴奏(曲库从电脑同步,离线可用) | Kotlin / Compose | [README](LiveRemote/README.md) |
 | [`karaoke-player/`](karaoke-player/) | 自制干净歌词/音高/伴奏播放器 | Python / PySide6 + sounddevice | [README](karaoke-player/README.md) |
-| [`experiments/karaoke-led-prototype/`](experiments/karaoke-led-prototype/) | 两版《成都》的伴奏/音准/歌词灯效对比实验(不接正式服务) | Python / FastAPI + WebSocket + BLE | [README](experiments/karaoke-led-prototype/README.md) |
 
 > 命名坑:`live-remote`(小写,PC 服务)和 `LiveRemote`(驼峰,安卓 App)是两个不同项目,别搞混。
 

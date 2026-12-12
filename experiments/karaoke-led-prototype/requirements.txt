@@ -1,9 +1,0 @@
-fastapi
-uvicorn[standard]
-numpy
-# 0.5.6 在本机 ROUTIST R2 WASAPI 打开流时报 WdmSyncIoctl -9999；正式播放器使用的 0.5.5 可用。
-sounddevice==0.5.5
-audiotsm
-pycryptodome
-bleak
-pytest

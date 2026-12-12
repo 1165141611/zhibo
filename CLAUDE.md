@@ -5,12 +5,11 @@
 
 ## 一、项目速览
 
-三个正式子项目 + 一个隔离实验,详见 [README.md](README.md)。一句话:
+三个正式子项目,详见 [README.md](README.md)。一句话:
 - `live-remote/` = PC 遥控服务(Python/FastAPI),已完成。
 - `LiveRemote/` = 安卓遥控 App(Kotlin),开发中。**双模式**(2026-10-11):电脑直播(遥控 pc-service)/ 手机直播
   (本机 `audio/LocalEngine` 放伴奏,曲库从 pc-service `phone_sync.py` 同步到手机私有目录,离线可用)。
 - `karaoke-player/` = 自制K歌播放器(Python/PySide6),单曲 Demo 已通。
-- `experiments/karaoke-led-prototype/` = 两版《成都》的灯管联动对比实验,独立端口 8770,不接正式 pc-service。
 
 > 注:早先的 `auto-director/`(多机位自动切镜/运镜,拟接 OBS)已于 2026-07-23 移除——回归直播伴侣直接推流、
 > 不再用 OBS/多机位。开播后叠加评论/礼物悬浮窗 + QQ音乐时,无线主摄卡成 PPT、音画不同步,遂弃用整条 OBS 链路。
@@ -153,9 +152,5 @@
   样式经 IPC(`gifts`/`gifts_show`/`gift_pos`/`gift_scale`/`gift_outline`/`gift_gap`/`gift_color`)+ STATE 回读缓存。
   配置窗(选礼物 + 「样式」面板)在 pc-service 侧。
   **做 K歌 大功能前先读根 [KARAOKE_SYSTEM.md](KARAOKE_SYSTEM.md)。**
-- **灯效实验(2026-09-17)**:`experiments/karaoke-led-prototype/` 用独立 FastAPI 网页对比《成都》(有音准)
- 与《成都[live][-1]》(无音准)的六套 RGBCW 灯效;复用播放器解密/听感时钟,伴奏严格输出 WASAPI
- `PLAYBACK 1/2`,T20 灯管走 SS LED `FFE0/FFE1` BLE 协议(ACK、预热、限频、恢复原色)。这是验证方案的
- 隔离原型,默认端口 8770,确认效果前不要并入正式 pc-service。
 
 > 更细的历史与踩坑记录在各子项目 README 及 `live-remote/DEV_LOG.md`。
