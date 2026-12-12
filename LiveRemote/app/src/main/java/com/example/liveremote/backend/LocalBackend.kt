@@ -88,13 +88,14 @@ class LocalBackend(
     }
 
     // ───────────────────────── 队列 ─────────────────────────
-    override fun enqueue(song: Song) {
+    override fun enqueue(song: Song): Boolean {
         lib.bumpPlays(song.mid)
         _library.value = _library.value.map { if (it.mid == song.mid) it.copy(plays = it.plays + 1) else it }
         pending += song
         publish { copy(queue = pending.toList()) }
         toast("已加入队列")
         if (nowMid == null) loadSong(pending.removeAt(0), autoplay = false)
+        return true
     }
 
     override fun removeAt(idx: Int) {
@@ -104,8 +105,13 @@ class LocalBackend(
     }
 
     override fun playNext() {
-        toast("切下一首")
-        if (pending.isNotEmpty()) loadSong(pending.removeAt(0), autoplay = true) else clearNow()
+        if (pending.isNotEmpty()) {
+            toast("切下一首")
+            loadSong(pending.removeAt(0), autoplay = true)
+        } else {
+            clearNow()
+            toast("已结束本首")
+        }
     }
 
     override fun clearQueue() {

@@ -1,11 +1,12 @@
 package com.example.liveremote.ui.components
 
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -21,16 +22,19 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.liveremote.model.SongLyrics
@@ -47,7 +51,7 @@ private const val HEAD_RATIO = 0.30f      // 播放头在音准区宽度的 30%(
 private const val NOTE_H_DP = 10f         // 音符块高(dp)
 
 /**
- * 演唱舞台:音准线区(172dp)+ 逐字歌词区。
+ * 演唱舞台:音准线最多 172dp，紧凑屏优先留出逐字歌词的高度。
  *
  * [playhead] 为帧驱动的本地插值播放头(见 [rememberPlayhead]):音准线在 Canvas 绘制作用域内读取,
  * 每帧只重绘;歌词经 `derivedStateOf` 仅在"当前行/已唱字数/圆点数"变化时重组。全程不引发整树重组。
@@ -62,79 +66,82 @@ fun KaraokeStage(
     lyrics: SongLyrics?,
     modifier: Modifier = Modifier,
 ) {
-    Column(modifier) {
-        PitchArea(playhead, title, artist, lyrics)
-        Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-            if (lyrics == null) LyricPlaceholder(title)
-            else LyricArea(playhead, lyrics)
+    BoxWithConstraints(modifier) {
+        val pitchHeight = minOf(172.dp, maxHeight * 0.45f)
+        val lineSpacing = if (maxHeight < 280.dp) 8.dp else 16.dp
+        Column(Modifier.fillMaxSize()) {
+            if (pitchHeight >= 44.dp) PitchArea(playhead, title, artist, lyrics, pitchHeight)
+            Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                if (lyrics == null) LyricPlaceholder(title)
+                else LyricArea(playhead, lyrics, lineSpacing)
+            }
         }
     }
 }
 
 @Composable
-private fun PitchArea(playhead: State<Int>, title: String, artist: String, lyrics: SongLyrics?) {
-    val notes = lyrics?.notes ?: emptyList()
+private fun PitchArea(playhead: State<Int>, title: String, artist: String, lyrics: SongLyrics?, height: Dp) {
+    val timeline = remember(lyrics) { PitchTimeline(lyrics?.notes.orEmpty()) }
     Box(
         Modifier
             .fillMaxWidth()
-            .height(172.dp)
+            .height(height)
             .background(Brush.verticalGradient(listOf(C.StageTop, C.StageBottom)))
     ) {
-        Canvas(Modifier.fillMaxSize()) {
-            val posMs = playhead.value            // 绘制作用域内读取 → 每帧只重绘本 Canvas
+        Spacer(Modifier.fillMaxSize().drawWithCache {
             val w = size.width
             val h = size.height
             val headX = w * HEAD_RATIO
             val pxPerMs = DP_PER_SEC.dp.toPx() / 1000f
+            val minWidth = 3.dp.toPx()
+            // 保守扩一毫秒，边界由与原来相同的像素判断裁掉。
+            val historyMs = ceil(headX / pxPerMs).toInt() + 1
+            val futureMs = ceil((w - headX) / pxPerMs).toInt() + 1
+            val minWidthMs = ceil(minWidth / pxPerMs).toInt()
             val noteH = NOTE_H_DP.dp.toPx()
             val padV = 16.dp.toPx()
             val usableH = (h - noteH - padV * 2).coerceAtLeast(1f)
             val r = CornerRadius(noteH / 2f, noteH / 2f)
-            // 两条参考线
-            drawLine(Color.White.copy(alpha = 0.04f), Offset(0f, h * 0.33f), Offset(w, h * 0.33f))
-            drawLine(Color.White.copy(alpha = 0.04f), Offset(0f, h * 0.66f), Offset(w, h * 0.66f))
-            // 音符块(横轴=时间随 dp/秒 滚动,纵轴=归一化音高;高=顶部)。
-            // 高亮规则**对齐电脑端播放器**:整块未唱=白,已唱(播放头左侧)=青,
-            // 正在唱的块青色填到播放头处、其余留白——即"唱过染色、没唱是白"。
-            for (n in notes) {
-                val x = headX + (n.startMs - posMs) * pxPerMs
-                val bw = (n.durMs * pxPerMs).coerceAtLeast(3.dp.toPx())
-                if (x + bw < 0f || x > w) continue
-                // 归一化音高压进 [0.12,0.88],给上下留白(仿 PC 的 ±2 半音余量),不贴边、趋势更柔和
-                val pv = 0.12f + n.pitch * 0.76f
-                val top = padV + (1f - pv) * usableH
-                // 底色全白(未唱)
-                drawRoundRect(
-                    color = C.LyricWhite,
-                    topLeft = Offset(x, top), size = Size(bw, noteH), cornerRadius = r,
-                )
-                // 已唱部分:块中落在播放头左侧的宽度,裁剪后铺青色(与 PC 的 setClipRect 同法)
-                if (x < headX) {
-                    val sungW = (headX - x).coerceIn(0f, bw)
-                    clipRect(left = x, top = 0f, right = x + sungW, bottom = h) {
-                        drawRoundRect(
-                            color = C.Accent,
-                            topLeft = Offset(x, top), size = Size(bw, noteH), cornerRadius = r,
-                        )
+            val guideColor = Color.White.copy(alpha = 0.04f)
+            val headWidth = 2.dp.toPx()
+            val headRadius = 4.dp.toPx()
+            val headCenter = Offset(headX, 10.dp.toPx())
+            onDrawBehind {
+                val posMs = playhead.value  // 播放头只在绘制时读取，不使几何缓存失效。
+                drawLine(guideColor, Offset(0f, h * 0.33f), Offset(w, h * 0.33f))
+                drawLine(guideColor, Offset(0f, h * 0.66f), Offset(w, h * 0.66f))
+                val first = timeline.firstVisibleIndex(posMs.toLong() - historyMs, minWidthMs)
+                val end = timeline.indexAfterStart(posMs.toLong() + futureMs)
+                for (index in first until end) {
+                    val note = timeline.notes[index]
+                    val x = headX + (note.startMs.toLong() - posMs) * pxPerMs
+                    val width = (note.durMs * pxPerMs).coerceAtLeast(minWidth)
+                    if (x + width < 0f || x > w) continue
+                    // 音高上下留白；白色未唱，播放头左侧叠加青色。
+                    val top = padV + (1f - (0.12f + note.pitch * 0.76f)) * usableH
+                    val topLeft = Offset(x, top)
+                    val noteSize = Size(width, noteH)
+                    drawRoundRect(C.LyricWhite, topLeft, noteSize, r)
+                    if (x < headX) {
+                        val sungW = (headX - x).coerceIn(0f, width)
+                        clipRect(left = x, top = 0f, right = x + sungW, bottom = h) {
+                            drawRoundRect(C.Accent, topLeft, noteSize, r)
+                        }
                     }
                 }
+                drawLine(C.Accent, Offset(headX, 0f), Offset(headX, h), strokeWidth = headWidth)
+                drawCircle(C.Accent, radius = headRadius, center = headCenter)
             }
-            // 播放头竖线 + 圆点
-            drawLine(C.Accent, Offset(headX, 0f), Offset(headX, h), strokeWidth = 2.dp.toPx())
-            drawCircle(C.Accent, radius = 4.dp.toPx(), center = Offset(headX, 10.dp.toPx()))
+        })
+        // 前奏或无音符时显示歌名；只有可见性变化才重组。
+        val nearNote by remember(playhead, timeline) {
+            derivedStateOf { timeline.isNearNote(playhead.value) }
         }
-        // 前奏/无音符:居中歌名。nearNote 经 derivedStateOf 计算,仅切换时重组一次(非每帧)。
-        val nearNote by remember(lyrics) {
-            derivedStateOf {
-                val posMs = playhead.value
-                notes.any { posMs >= it.startMs - 200 && posMs < it.startMs + it.durMs }
-            }
-        }
-        if (!nearNote && title.isNotBlank()) {
+        if (title.isNotBlank() && !nearNote) {
             Text(
                 "♪ $title - $artist",
-                color = C.TextFaint, fontSize = F.sub,
-                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp),
+                color = C.TextFaint, fontSize = F.sub, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.align(Alignment.BottomCenter).padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
             )
         }
     }
@@ -147,7 +154,7 @@ private fun LyricPlaceholder(title: String) {
             if (title.isBlank()) "🎤 卡拉OK字幕" else "🎤 $title",
             color = C.Text, fontSize = 22.sp, fontWeight = FontWeight.Bold,
         )
-        Text("逐字歌词 / 音准线待电脑端推送", color = C.TextDim, fontSize = F.sub)
+        Text("暂无歌词和音准线", color = C.TextDim, fontSize = F.sub)
     }
 }
 
@@ -160,15 +167,15 @@ private data class LyricSnap(
 )
 
 @Composable
-private fun LyricArea(playhead: State<Int>, lyrics: SongLyrics) {
+private fun LyricArea(playhead: State<Int>, lyrics: SongLyrics, lineSpacing: Dp) {
     val lines = lyrics.lines
     if (lines.isEmpty()) { LyricPlaceholder(""); return }
 
-    val snap by remember(lyrics) {
+    val timeline = remember(lines) { LyricTimeline(lines) }
+    val snap by remember(playhead, timeline) {
         derivedStateOf {
             val posMs = playhead.value
-            var curIdx = lines.indexOfFirst { posMs < it.endMs }
-            if (curIdx < 0) curIdx = lines.lastIndex
+            val curIdx = timeline.lineIndexAt(posMs)
             val cur = lines[curIdx]
             val prevEnd = if (curIdx == 0) 0 else lines[curIdx - 1].endMs
             val gap = cur.startMs - prevEnd
@@ -187,10 +194,24 @@ private fun LyricArea(playhead: State<Int>, lyrics: SongLyrics) {
 
     val cur = lines[snap.curIdx]
     val next = lines.getOrNull(snap.curIdx + 1)
+    val currentText = remember(cur) { cur.text }
+    val nextText = remember(next) { next?.text.orEmpty() }
+    val charEnds = remember(cur) {
+        IntArray(cur.chars.size + 1).apply {
+            cur.chars.forEachIndexed { index, char -> this[index + 1] = this[index] + char.text.length }
+        }
+    }
+    val highlighted = remember(currentText, charEnds, snap.sungChars) {
+        buildAnnotatedString {
+            append(currentText)
+            val sungEnd = charEnds[snap.sungChars]
+            if (sungEnd > 0) addStyle(SpanStyle(color = C.Accent), start = 0, end = sungEnd)
+        }
+    }
 
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        verticalArrangement = Arrangement.spacedBy(lineSpacing),
         modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
     ) {
         if (snap.showDots) {
@@ -202,19 +223,13 @@ private fun LyricArea(playhead: State<Int>, lyrics: SongLyrics) {
         }
         // 当前行逐字(整字高亮,已唱=青色)
         Text(
-            buildAnnotatedString {
-                cur.chars.forEachIndexed { idx, ch ->
-                    withStyle(androidx.compose.ui.text.SpanStyle(color = if (idx < snap.sungChars) C.Accent else C.LyricWhite)) {
-                        append(ch.text)
-                    }
-                }
-                if (cur.chars.isEmpty()) append(cur.text)
-            },
+            highlighted,
+            color = C.LyricWhite,
             style = TextStyle(fontSize = F.lyricBig, fontWeight = FontWeight.Bold),
             textAlign = androidx.compose.ui.text.style.TextAlign.Center,
         )
         // 下一行
-        Text(next?.text ?: "", color = C.TextDim, fontSize = F.lyricNext,
+        Text(nextText, color = C.TextDim, fontSize = F.lyricNext,
             textAlign = androidx.compose.ui.text.style.TextAlign.Center)
     }
 }

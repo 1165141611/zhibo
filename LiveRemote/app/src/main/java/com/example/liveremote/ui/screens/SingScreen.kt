@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -33,6 +34,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -45,6 +50,7 @@ import com.example.liveremote.ui.components.MicIcon
 import com.example.liveremote.ui.components.PauseIcon
 import com.example.liveremote.ui.components.Pill
 import com.example.liveremote.ui.components.PlayIcon
+import com.example.liveremote.ui.components.PlusIcon
 import com.example.liveremote.ui.components.SeekBackIcon
 import com.example.liveremote.ui.components.SmoothProgressBar
 import com.example.liveremote.ui.components.SeekFwdIcon
@@ -125,7 +131,7 @@ fun SingScreen(
         }
 
         // 控制条(声卡快切始终可用;演唱控件跟随 active 禁用)
-        ControlBar(st, active, onScene, onKeyDelta, onSeek, onPlayPause, irMode, onIr)
+        ControlBar(st, active, onScene, onKeyDelta, onSeek, onPlayPause, onGoPick, irMode, onIr)
     }
 }
 
@@ -137,14 +143,15 @@ private fun ControlBar(
     onKeyDelta: (Int) -> Unit,
     onSeek: (Int) -> Unit,
     onPlayPause: () -> Unit,
+    onGoPick: () -> Unit,
     irMode: String = "",
     onIr: ((String) -> Unit)? = null,
 ) {
-    Column(Modifier.fillMaxWidth().background(C.ControlBarBg).padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 14.dp)) {
+    Column(Modifier.fillMaxWidth().background(C.ControlBarBg).padding(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 14.dp)) {
         // 手机直播模式:声卡红外快捷行 —— 原音/唱歌 互斥保持选中,闪避/静音 瞬时闪烁
         if (!st.hasScenes && st.irAvailable && onIr != null) {
             val flash = com.example.liveremote.ui.components.rememberIrFlash()
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 9.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 5.dp)) {
                 Text("声卡", color = C.TextFaint, fontSize = F.micro, fontWeight = FontWeight.Bold)
                 Row(Modifier.padding(start = 6.dp).weight(1f), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     listOf("原音", "唱歌", "闪避", "静音").forEach { key ->
@@ -159,7 +166,7 @@ private fun ControlBar(
             }
         }
         // 声卡场景快切行(电脑直播模式;手机模式没有声卡 MIDI)
-        if (st.hasScenes) Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 9.dp)) {
+        if (st.hasScenes) Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 5.dp)) {
             Text("声卡", color = C.TextFaint, fontSize = F.micro, fontWeight = FontWeight.Bold)
             Row(Modifier.padding(start = 6.dp).weight(1f), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 SCENES.forEach { (id, name) ->
@@ -174,13 +181,23 @@ private fun ControlBar(
                 }
             }
         }
-        // 下一首预览
-        val next = st.queue.firstOrNull()
-        Text(
-            if (next != null) "下一首:${next.title} · ${next.artist}" else "下一首:队列已空",
-            color = C.TextDim, fontSize = F.pill, modifier = Modifier.fillMaxWidth().padding(bottom = 9.dp),
-            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-        )
+        if (active) {
+            val next = st.queue.firstOrNull()
+            Row(modifier = Modifier.fillMaxWidth().padding(bottom = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+                val preview = if (next == null) "下一首：队列已空" else "下一首：${next.title}"
+                Text(preview, color = C.TextDim, fontSize = F.pill, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).padding(end = 8.dp))
+                Row(
+                    Modifier.heightIn(min = 48.dp).semantics { role = Role.Button }.noRippleClick(onClick = onGoPick)
+                        .padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    PlusIcon(C.Accent, 17.dp)
+                    Text("点歌", color = C.Accent, fontSize = F.sub, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
         // 主控行
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             // 升降调胶囊
@@ -209,9 +226,11 @@ private fun ControlBar(
                 }
             }
             Box(Modifier.weight(1f))
-            CircleCtl(48.dp, C.Card, border = C.Stroke2, enabled = active, onClick = { onSeek(-5000) }) { SeekBackIcon(C.Text, 23.dp) }
-            CircleCtl(60.dp, C.Accent, enabled = active, onClick = onPlayPause) { if (st.playing) PauseIcon(C.OnAccent, 25.dp) else PlayIcon(C.OnAccent, 27.dp) }
-            CircleCtl(48.dp, C.Card, border = C.Stroke2, enabled = active, onClick = { onSeek(5000) }) { SeekFwdIcon(C.Text, 23.dp) }
+            CircleCtl(48.dp, C.Card, "后退 5 秒", border = C.Stroke2, enabled = active, onClick = { onSeek(-5000) }) { SeekBackIcon(C.Text, 23.dp) }
+            CircleCtl(60.dp, C.Accent, if (st.playing) "暂停" else "播放", enabled = active, onClick = onPlayPause) {
+                if (st.playing) PauseIcon(C.OnAccent, 25.dp) else PlayIcon(C.OnAccent, 27.dp)
+            }
+            CircleCtl(48.dp, C.Card, "前进 5 秒", border = C.Stroke2, enabled = active, onClick = { onSeek(5000) }) { SeekFwdIcon(C.Text, 23.dp) }
             Box(Modifier.weight(1f))
         }
     }
@@ -219,12 +238,13 @@ private fun ControlBar(
 
 @Composable
 private fun CircleCtl(
-    size: androidx.compose.ui.unit.Dp, bg: Color, onClick: () -> Unit,
+    size: androidx.compose.ui.unit.Dp, bg: Color, label: String, onClick: () -> Unit,
     border: Color? = null, enabled: Boolean = true, content: @Composable () -> Unit,
 ) {
     Box(
         Modifier.alpha(if (enabled) 1f else 0.4f).size(size).clip(CircleShape).background(bg)
             .then(if (border != null) Modifier.border(1.dp, border, CircleShape) else Modifier)
+            .semantics { role = Role.Button; contentDescription = label }
             .noRippleClick(enabled = enabled) { onClick() },
         contentAlignment = Alignment.Center,
     ) { content() }

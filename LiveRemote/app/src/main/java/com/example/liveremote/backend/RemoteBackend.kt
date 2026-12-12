@@ -208,32 +208,49 @@ class RemoteBackend(
     }
 
     // ───────────────────────── K歌指令 ─────────────────────────
-    override fun enqueue(song: Song) {
-        client.send("cmd" to "kqueue_add", "mid" to song.mid)
+    override fun enqueue(song: Song): Boolean {
+        if (!client.send("cmd" to "kqueue_add", "mid" to song.mid)) {
+            toast("与电脑断开，点歌未发送")
+            return false
+        }
         // 服务端收到即把该曲"点歌次数"+1;本地同步 +1 让抽屉里的次数即时更新,
         // 但**不重排**(重排会让正在浏览的列表行跳动),新顺序等下次打开抽屉重拉时生效。
         _library.value = _library.value.map {
             if (it.mid == song.mid) it.copy(plays = it.plays + 1) else it
         }
-        toast("已加入队列")
+        toast("点歌请求已发送")
+        return true
     }
     override fun removeAt(idx: Int) {
+        if (!client.send("cmd" to "kqueue_remove", "idx" to idx)) {
+            toast("与电脑断开，移除请求未发送")
+            return
+        }
         // 乐观移除,避免等服务端回推的空窗
         _state.value = _state.value.copy(queue = _state.value.queue.filterIndexed { i, _ -> i != idx })
-        client.send("cmd" to "kqueue_remove", "idx" to idx)
     }
-    override fun playNext() { client.send("cmd" to "kqueue_next"); toast("切下一首") }
+    override fun playNext() {
+        val hasNext = _state.value.queue.isNotEmpty()
+        if (client.send("cmd" to "kqueue_next")) {
+            toast(if (hasNext) "切歌请求已发送" else "结束请求已发送")
+        } else {
+            toast("与电脑断开，请求未发送")
+        }
+    }
     override fun clearQueue() {
-        if (_state.value.queue.isNotEmpty()) toast("已清空队列")
-        client.send("cmd" to "kqueue_clear")
+        if (_state.value.queue.isEmpty()) return
+        toast(if (client.send("cmd" to "kqueue_clear")) "清空请求已发送" else "与电脑断开，清空请求未发送")
     }
     /** 队列重排(长按拖动 / 置顶)。后端 kqueue_move{from,to} 原子重排;本地乐观更新保证顺滑。 */
     override fun moveInQueue(from: Int, to: Int) {
         val q = _state.value.queue.toMutableList()
         if (from !in q.indices || to !in q.indices || from == to) return
+        if (!client.send("cmd" to "kqueue_move", "from" to from, "to" to to)) {
+            toast("与电脑断开，重排请求未发送")
+            return
+        }
         val it = q.removeAt(from); q.add(to, it)
         _state.value = _state.value.copy(queue = q)
-        client.send("cmd" to "kqueue_move", "from" to from, "to" to to)
     }
     override fun playPause() {
         playLockUntil = now() + OPT_LOCK_MS

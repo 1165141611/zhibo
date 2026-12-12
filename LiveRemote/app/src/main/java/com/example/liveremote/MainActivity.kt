@@ -42,6 +42,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -190,10 +191,10 @@ private fun App(vm: RemoteViewModel) {
         else rememberPlayhead(st.posMs, st.playing, st.durMs)
     }
 
-    val goPick = { tab = "queue"; pickerOpen = true }
+    val goPick = { pickerOpen = true }
 
     Box(Modifier.fillMaxSize().background(C.Bg)) {
-        Column(Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize().then(if (pickerOpen) Modifier.clearAndSetSemantics { } else Modifier)) {
             // 状态栏留白(不与系统时间/电量重叠)
             Spacer(Modifier.fillMaxWidth().windowInsetsTopHeight(WindowInsets.statusBars))
             AnimatedVisibility(!st.isPhone && !st.connected) { DisconnectedBanner() }
@@ -208,7 +209,7 @@ private fun App(vm: RemoteViewModel) {
                         irMode = irMode, onIr = if (st.isPhone) vm::irSend else null,
                     )
                     "queue" -> QueueScreen(
-                        st = st, onOpenPicker = { pickerOpen = true }, onSkipNext = vm::playNext,
+                        st = st, playhead = playhead, onOpenPicker = goPick, onSkipNext = vm::playNext,
                         onClear = vm::clearQueue, onRemove = vm::removeAt, onMove = vm::moveInQueue,
                         onMoveTop = vm::moveTop, onOpenSettings = { showSettings = true },
                     )
@@ -236,7 +237,10 @@ private fun App(vm: RemoteViewModel) {
         // 本场点过的歌次数/排序都是旧的,看着就"没按次数倒序"。
         if (pickerOpen) {
             LaunchedEffect(Unit) { vm.refreshLibrary() }
-            PickerSheet(library = library, onAdd = vm::enqueue, onClose = { pickerOpen = false })
+            PickerSheet(
+                library = library, connected = st.connected, isPhone = st.isPhone,
+                onAdd = vm::enqueue, onClose = { pickerOpen = false },
+            )
         }
 
         // 设置(全屏覆盖)

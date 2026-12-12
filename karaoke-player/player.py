@@ -23,6 +23,8 @@ import math
 import re
 import time
 import threading
+from bisect import bisect_left, bisect_right
+from itertools import accumulate, pairwise
 
 import numpy as np
 import sounddevice as sd
@@ -73,6 +75,38 @@ def _viewer_title(t: str) -> str:
         if t2 == t:
             return t
         t = t2
+
+
+class _PitchNoteIndex:
+    def __init__(self, notes):
+        self._notes = notes
+        self.last_end = notes[-1].end if notes else 0
+        self._starts = [note.start for note in notes]
+        self._sorted = all(left <= right for left, right in pairwise(self._starts))
+        self._max_ends = list(accumulate((note.end for note in notes), max))
+
+    def visible(self, left_ms, right_ms, min_width_ms):
+        if not self._sorted:
+            return self._notes
+        # 短音符也画最小像素宽，前缀最大终点则保留跨出左缘的长音符和重叠音符。
+        first = min(bisect_left(self._max_ends, left_ms),
+                    bisect_left(self._starts, left_ms - min_width_ms))
+        last = bisect_right(self._starts, right_ms)
+        return self._notes[first:last]
+
+    def current(self, now):
+        if self._sorted:
+            # 首个超过播放头的前缀终点，来自原顺序里第一个仍未结束的音符。
+            i = bisect_right(self._max_ends, now)
+            if i < len(self._notes) and self._starts[i] <= now:
+                return self._notes[i]
+        else:
+            for note in self._notes:
+                if note.start > now:
+                    break
+                if now < note.end:
+                    return note
+        return None
 
 
 class KaraokeWindow(QtWidgets.QWidget):
@@ -174,15 +208,7 @@ class KaraokeWindow(QtWidgets.QWidget):
         if publish_smtc:
             print("SMTC 发布:", "已启用" if self.smtc.ok else "winrt不可用")
 
-        # 音高范围(用于纵向映射),留 2 半音余量
-        pit = [n.midi for n in song.notes] or [60]
-        self.midi_lo = min(pit) - 2
-        self.midi_hi = max(pit) + 2
-
-        # 内容结束点(最后音符/歌词之后=尾奏),用于尾奏隐藏 playhead 竖线
-        note_end = song.notes[-1].end if song.notes else 0
-        line_end = song.lines[-1].end if song.lines else 0
-        self.content_end = max(note_end, line_end)
+        self._prepare_pitch()
         self._compute_slots()               # 预计算 KTV 双行槽位(乐句首在上排)
         self._compute_title_dur()           # 据首句起点定开头标题卡时长
 
@@ -468,6 +494,14 @@ class KaraokeWindow(QtWidgets.QWidget):
         if self.isVisible():
             self.update()
 
+    def _prepare_pitch(self):
+        self._pitch_notes = _PitchNoteIndex(self.song.notes)
+        pitches = [note.midi for note in self.song.notes] or [60]
+        self.midi_lo = min(pitches) - 2
+        self.midi_hi = max(pitches) + 2
+        line_end = self.song.lines[-1].end if self.song.lines else 0
+        self.content_end = max(self._pitch_notes.last_end, line_end)
+
     def _midi_to_y(self, midi, top, height):
         span = max(1, self.midi_hi - self.midi_lo)
         r = (midi - self.midi_lo) / span
@@ -487,9 +521,13 @@ class KaraokeWindow(QtWidgets.QWidget):
         white = QtGui.QColor(245, 245, 245)          # 未唱=白(同歌词底色)
         blue = QtGui.QColor(80, 220, 255)            # 已唱=蓝(旋律高亮,暂沿用青)
         bar_h = self.PITCH_BAR_H
-        for n in self.song.notes:
+        min_width = 3
+        # 边界向外取整，最终仍用像素坐标精确裁剪。
+        left_ms = math.floor(now + (x - playhead) / ppms)
+        right_ms = math.ceil(now + (x + w - playhead) / ppms)
+        for n in self._pitch_notes.visible(left_ms, right_ms, min_width / ppms):
             nx = playhead + (n.start - now) * ppms
-            nw = max(3, n.dur * ppms)
+            nw = max(min_width, n.dur * ppms)
             if nx + nw < x or nx > x + w:
                 continue
             ny = self._midi_to_y(n.midi, top, bh)
@@ -513,18 +551,10 @@ class KaraokeWindow(QtWidgets.QWidget):
         - **有音符**(唱着):加**轻阻尼**滑向该音符音高(跟手但不生硬,不再瞬吸);
         - **句末/间奏无音符**:加**更慢阻尼**缓缓回落到底部,不直接砸底;
         - **演唱结束**(过了最后一个音符=没音准线了):**隐藏游标**(不再画)。"""
-        notes = self.song.notes
-        last_end = notes[-1].end if notes else 0
-        if now > last_end:                           # 全部音符已过=演唱结束、没音准线 → 隐藏
+        if now > self._pitch_notes.last_end:         # 全部音符已过=演唱结束、没音准线 → 隐藏
             self._dot_y = None                       # 复位:下次(如 seek 回去)有音符时重新吸附
             return
-        cur = None
-        for n in notes:
-            if n.start <= now < n.end:
-                cur = n
-                break
-            if n.start > now:                        # 音符按 start 排序,过了当前时刻即停
-                break
+        cur = self._pitch_notes.current(now)
         if cur is not None:                          # 有音符:轻阻尼滑向音高
             target = self._midi_to_y(cur.midi, top, bh)
             damp = self.PITCH_DOT_DAMP_NOTE
@@ -1026,12 +1056,7 @@ class KaraokeWindow(QtWidgets.QWidget):
         self.use_vocal = False
         self.semitone = 0
         self._ever_played = False            # 新歌载入=未演唱:开唱前绿幕不显歌词/音准线
-        pit = [n.midi for n in song.notes] or [60]
-        self.midi_lo = min(pit) - 2
-        self.midi_hi = max(pit) + 2
-        note_end = song.notes[-1].end if song.notes else 0
-        line_end = song.lines[-1].end if song.lines else 0
-        self.content_end = max(note_end, line_end)
+        self._prepare_pitch()
         self._compute_slots()                # 换歌:重算 KTV 双行槽位
         self._compute_title_dur()            # 换歌:重算开头标题卡时长
         self._word_cache.clear()             # 换歌清文字渲染缓存

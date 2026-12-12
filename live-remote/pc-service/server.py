@@ -64,8 +64,9 @@ import mobile_import
 import karaoke_data
 import gifts
 import phone_sync
+from state_broadcast import StateBroadcaster
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, WebSocket
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import JSONResponse
 
@@ -885,7 +886,7 @@ def _start_bgm_vol_poller():
 #  4) WebSocket 服务
 # ══════════════════════════════════════════════════════════
 app = FastAPI()
-_clients = set()
+_state_broadcaster = StateBroadcaster()
 _loop = None            # uvicorn 的事件循环(供子进程读取线程跨线程广播)
 _smtc_proc = None       # winrt 子进程
 _player_proc = None     # K歌播放器子进程
@@ -962,8 +963,8 @@ def start_smtc_reader():
                 )
                 changed = any(STATE.get(k) != v for k, v in snap.items())
                 STATE.update(snap)
-                if changed and _clients and _loop is not None:
-                    asyncio.run_coroutine_threadsafe(_broadcast(), _loop)
+                if changed:
+                    _threadsafe_broadcast()
                 if auto_switch:
                     _reassert_bgm_vol()   # 自动切歌 → 抢回用户音量(不然新歌 100% 炸响)
             # 子进程退出了,稍等重启(time 用模块级导入;函数内**绝不能** import time,
@@ -973,16 +974,8 @@ def start_smtc_reader():
     threading.Thread(target=worker, daemon=True).start()
 
 
-async def _broadcast():
-    msg = json.dumps({"type": "state", **STATE})
-    dead = []
-    for ws in _clients:
-        try:
-            await ws.send_text(msg)
-        except Exception:
-            dead.append(ws)
-    for d in dead:
-        _clients.discard(d)
+def _broadcast():
+    _state_broadcaster.publish(STATE)
 
 
 _fading = False
@@ -1075,7 +1068,7 @@ async def _bgm_apply(target):
                               time.monotonic() + config.FADE_SECONDS + (6.0 if target else 4.0))
     if STATE.get("bgm_playing") != target:
         STATE["bgm_playing"] = target
-        await _broadcast()
+        _broadcast()
     if _fading:
         return                          # 正在渐变 → 结束时会 reconcile 到最新 _bgm_desired
     _fading = True
@@ -1089,7 +1082,7 @@ async def _bgm_apply(target):
                 break
     finally:
         _fading = False
-    await _broadcast()
+    _broadcast()
 
 
 # 切歌(next/prev)也会触发 QQ音乐 那次"会话音量重置回 100%"(实测:切歌后会话音量从 40 变 100
@@ -1135,17 +1128,17 @@ async def _bgm_switch(direction):
     try:
         full = await _run_pycaw(lambda: _bgm_switch_impl(direction))
         STATE["bgm_vol"] = full or STATE.get("bgm_vol") or 60
-        await _broadcast()
+        _broadcast()
         while _bgm_switch_again:                  # 期间又切了(bare)→ 补一次纯音量接管
             _bgm_switch_again = False
             full = await _run_pycaw(lambda: _bgm_switch_impl(None))
             STATE["bgm_vol"] = full or STATE.get("bgm_vol") or 60
-            await _broadcast()
+            _broadcast()
     finally:
         _fading = False
 
 
-async def _handle_cmd(data):
+def _handle_cmd(data):
     cmd = data.get("cmd")
     if cmd == "scene":
         sid = int(data.get("id"))
@@ -1227,28 +1220,27 @@ async def _handle_cmd(data):
     elif cmd == "ping":
         # 异步刷新一下音量读数(QQ音乐 可能刚开),不阻塞事件循环
         schedule_qq_volume_read()
-    await _broadcast()
+    _broadcast()
+
+
+async def _receive_commands(ws):
+    while True:
+        raw = await ws.receive_text()
+        try:
+            _handle_cmd(json.loads(raw))
+        except Exception as e:
+            print(f"[WS] 处理指令出错: {e}  raw={raw!r}")
+        # receive_text 在已有缓冲数据时可能不会让出循环，给状态发送任务一次运行机会。
+        await asyncio.sleep(0)
 
 
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket):
     await ws.accept()
-    _clients.add(ws)
     # 首次连接时异步读一次 QQ音乐 音量(不阻塞握手;读到后会自动再推一帧 state)
     if STATE.get("bgm_vol") is None:
         schedule_qq_volume_read()
-    await ws.send_text(json.dumps({"type": "state", **STATE}))
-    try:
-        while True:
-            raw = await ws.receive_text()
-            try:
-                await _handle_cmd(json.loads(raw))
-            except Exception as e:
-                print(f"[WS] 处理指令出错: {e}  raw={raw!r}")
-    except WebSocketDisconnect:
-        pass
-    finally:
-        _clients.discard(ws)
+    await _state_broadcaster.serve(ws, STATE, _receive_commands)
 
 
 # 曲库列表(手机点歌用):返回 [{mid,title,artist}]。必须在 StaticFiles 挂载前注册。
@@ -1557,8 +1549,7 @@ def toggle_player():
         _player_proc.stdin.flush()
         STATE["player_visible"] = want
         refresh_tray()
-        if _clients and _loop is not None:
-            asyncio.run_coroutine_threadsafe(_broadcast(), _loop)
+        _threadsafe_broadcast()
     except Exception as e:
         print(f"[PLAYER] 发送指令失败: {e}")
 
@@ -1587,8 +1578,13 @@ def refresh_tray():
 
 def _threadsafe_broadcast():
     """从任意线程把 STATE 推给手机(WS)。"""
-    if _clients and _loop is not None:
-        asyncio.run_coroutine_threadsafe(_broadcast(), _loop)
+    loop = _loop
+    if loop is not None:
+        try:
+            loop.call_soon_threadsafe(_broadcast)
+        except RuntimeError:
+            if not loop.is_closed():
+                raise
 
 
 def _toggle_studio_visible():

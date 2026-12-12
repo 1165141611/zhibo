@@ -220,7 +220,7 @@ class RemoteViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // ───────────────────────── K歌指令(两模式共用) ─────────────────────────
-    fun enqueue(song: Song) { backend?.enqueue(song) }
+    fun enqueue(song: Song): Boolean = backend?.enqueue(song) ?: false
     fun removeAt(idx: Int) { backend?.removeAt(idx) }
     fun playNext() { backend?.playNext() }
     fun clearQueue() { backend?.clearQueue() }

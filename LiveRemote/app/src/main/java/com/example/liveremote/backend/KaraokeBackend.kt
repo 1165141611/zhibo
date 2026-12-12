@@ -25,7 +25,7 @@ interface KaraokeBackend {
     fun refreshLibrary()
 
     // 队列
-    fun enqueue(song: Song)
+    fun enqueue(song: Song): Boolean
     fun removeAt(idx: Int)
     fun playNext()
     fun clearQueue()
