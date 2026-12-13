@@ -159,13 +159,17 @@ def load_pcm(pcm_path: str, decrypt: bool = True) -> np.ndarray:
     """加密PCM → 解密 → float32 数组 shape (N, 2),范围 [-1,1]。"""
     raw = np.fromfile(pcm_path, dtype=np.uint8)
     if decrypt:
-        pad = (-len(raw)) % len(_KEY)
-        keystream = np.resize(_KEY, len(raw) + pad)[: len(raw)]
-        raw = raw ^ keystream
-    samples = np.frombuffer(raw.tobytes(), dtype=SAMPLE_DTYPE)
+        # 直接在输入缓冲上广播，避免为长歌额外复制整段密钥流与中间 PCM。
+        blocks, tail = divmod(len(raw), len(_KEY))
+        whole = raw[:blocks * len(_KEY)].reshape(blocks, len(_KEY))
+        whole ^= _KEY
+        if tail:
+            raw[-tail:] ^= _KEY[:tail]
+    samples = raw.view(SAMPLE_DTYPE)
     if samples.size % CHANNELS:
         samples = samples[: samples.size - (samples.size % CHANNELS)]
-    stereo = samples.reshape(-1, CHANNELS).astype(np.float32) / 32768.0
+    stereo = samples.reshape(-1, CHANNELS).astype(np.float32)
+    stereo *= 1.0 / 32768
     return stereo
 
 

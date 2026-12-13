@@ -4,14 +4,15 @@
 =====================================
 职责:
   1. 收手机(悬浮窗 App / 测试网页)通过 WebSocket 发来的指令
-  2. 声卡音轨   → 通过 loopMIDI 虚拟口发 MIDI 给 Studio One
+  2. 声卡音轨   → 通过选定的 MIDI 端口切换 Studio One 场景
   3. 背景音乐   → 系统媒体键控制 QQ音乐 播放,pycaw 单独调 QQ音乐 音量
   4. 把当前状态实时推回手机(当前场景 / BGM 音量 / 连接状态)
 
 运行: python server.py
-依赖: pip install -r requirements.txt  (还需另装 loopMIDI 虚拟 MIDI 驱动)
+依赖: pip install -r requirements.txt  (使用 Studio One 场景时需 MIDI 端口，例如 loopMIDI)
 """
 
+import argparse
 import os
 import sys
 import json
@@ -25,19 +26,17 @@ import warnings
 import gc
 import queue
 import concurrent.futures
+from functools import cache
 from ipaddress import IPv4Address, IPv4Network
 from math import isfinite
 
 warnings.filterwarnings("ignore")  # 屏蔽 pycaw 对未接入设备的无害 COMError 警告
 
 import comtypes
-from comtypes import CLSCTX_ALL, cast, POINTER
 import psutil
 import win32con
 from win32gui import PostMessage
-from pycaw.pycaw import (AudioUtilities, ISimpleAudioVolume,
-                         IAudioSessionManager2, IAudioSessionControl2,
-                         IAudioEndpointVolume)
+import qq_audio
 
 # ── 关键防崩:全局禁用 comtypes 的 GC 自动 Release ──────────────────────────
 # 本进程 comtypes 只用于 pycaw(WASAPI 会话音量)。实测(server.log + Windows 事件日志):
@@ -60,7 +59,9 @@ try:
 except Exception as _e:      # comtypes 版本升级找不到该私有类时不拦启动,仅提示
     print(f"[COM] 禁用 comtypes GC Release 失败(继续运行,注意崩溃风险): {_e}")
 
-import winmm_midi
+import audio_settings
+from audio_settings import current_settings
+from midi_scenes import MidiScenes
 import studio_win
 import library
 import mobile_import
@@ -68,6 +69,7 @@ import karaoke_data
 import gifts
 import phone_sync
 from desktop_dpi import enable_desktop_dpi_awareness, set_editor_geometry
+import app_icon
 from green_screen_style import DEFAULT_GREEN_SCREEN_STYLE  # karaoke_data 已加入播放器目录
 from state_broadcast import StateBroadcaster
 
@@ -136,9 +138,8 @@ def _lower_thread_priority():
 def _ui_thread_main():
     global _ui_root, _ui_thread_id
     enable_desktop_dpi_awareness()
-    import tkinter as tk
     _lower_thread_priority()   # 开窗尖峰不抢播放器音频(见 DEV_LOG 二十四)
-    _ui_root = tk.Tk()
+    _ui_root = app_icon.create_tk_root()
     _ui_root.withdraw()                     # 根本身永不显示,只做所有窗口的宿主
     _ui_thread_id = threading.get_ident()
 
@@ -254,7 +255,7 @@ STATE = {
     "bgm_artist": "",          # 歌手
     "bgm_pos": 0,              # 播放位置(秒)
     "bgm_dur": 0,              # 总时长(秒)
-    "bgm_playing": True,       # 播放状态(渐变方向 + 进度条;假定启动时在播)
+    "bgm_playing": False,      # 收到 QQ 音乐的媒体快照后再显示播放中
     "studio_visible": True,    # Studio One 窗口是否显示
     "player_visible": False,   # K歌歌词窗口是否显示(初始隐藏,由服务器托管)
     "pitch_visible": True,     # 音准线是否显示(手机遥控 + 跨重启缓存)
@@ -283,28 +284,22 @@ STATE = {
 # ══════════════════════════════════════════════════════════
 #  1) 声卡音轨 —— MIDI 发送
 # ══════════════════════════════════════════════════════════
-_midi_out = None
+def _receive_midi_feedback(sender, note, muted):
+    if _midi.feedback(sender, note, muted):
+        _save_persist()
+        _broadcast()
 
 
-def open_midi():
-    """打开 loopMIDI 虚拟端口。返回是否成功。"""
-    global _midi_out
-    names = winmm_midi.list_output_names()
-    out = winmm_midi.MidiOut()
-    matched = out.open_by_name(config.MIDI_PORT_NAME)
-    if matched is None:
-        print(f"[MIDI] 未找到端口 '{config.MIDI_PORT_NAME}'。现有端口: {names}")
-        print("[MIDI] 请先安装 loopMIDI 并创建同名端口。")
-        return False
-    _midi_out = out
-    print(f"[MIDI] 已连接: {matched}")
-    return True
+def _post_midi_feedback(sender, note, muted):
+    loop = _loop
+    if loop is not None and loop.is_running():
+        try:
+            loop.call_soon_threadsafe(_receive_midi_feedback, sender, note, muted)
+        except RuntimeError:  # 服务正关闭
+            pass
 
 
-# 4 条人声通道的静音状态(note -> True=已静音)。约定:启动/归位时全部"不静音"。
-# 只要直播前把 4 条通道的 M 都关掉,这里的记录就和 Studio One 实际一致,之后切换一直准。
-_mute_state = {note: False for note in config.VOCAL_MUTE_NOTES.values()}
-_midi_in = None
+_midi = MidiScenes(STATE, _post_midi_feedback)
 
 # ── 跨重启持久缓存:声卡场景 + 静音记录 + 演唱(伴奏)音量 ──────────────
 # Studio One 和播放器在服务重启期间状态不变,所以把"场景/静音记录"原样存盘、启动时恢复记录
@@ -325,8 +320,7 @@ def _save_persist():
     try:
         with _persist_lock:
             data = {
-                "scene": STATE.get("scene"),
-                "mute_state": {str(k): bool(v) for k, v in _mute_state.items()},
+                **_midi.snapshot(),
                 "k_vol": int(STATE.get("k_vol", 100)),
                 "studio_visible": bool(STATE.get("studio_visible", True)),
                 "pitch_visible": bool(STATE.get("pitch_visible", True)),
@@ -361,18 +355,12 @@ def _restore_persist():
             data = json.load(f)
     except Exception:
         return
+    if not isinstance(data, dict):
+        return
     panel_preferences = data.get("desktop_panel")
     if isinstance(panel_preferences, dict):
         _desktop_preferences = panel_preferences
-    ms = data.get("mute_state") or {}
-    for note in list(_mute_state.keys()):
-        if str(note) in ms:
-            _mute_state[note] = bool(ms[str(note)])
-    if data.get("scene") is not None:
-        try:
-            STATE["scene"] = int(data["scene"])
-        except Exception:
-            pass
+    _midi.restore(current_settings(), data)
     if data.get("k_vol") is not None:
         try:
             STATE["k_vol"] = max(0, min(100, int(data["k_vol"])))
@@ -403,8 +391,15 @@ def _restore_persist():
         except Exception:
             pass
     if isinstance(data.get("gifts"), list):          # 礼物菜单内容(拉起播放器后统一推,见 start_player)
-        STATE["gifts"] = [{"id": int(g["id"]), "text": str(g.get("text", ""))}
-                          for g in data["gifts"] if g.get("id") is not None]
+        valid = []
+        for gift in data["gifts"]:
+            if not isinstance(gift, dict):
+                continue
+            try:
+                valid.append({"id": int(gift.get("id")), "text": str(gift.get("text", ""))})
+            except (TypeError, ValueError, OverflowError):
+                continue
+        STATE["gifts"] = valid
     if data.get("gifts_visible") is not None:
         STATE["gifts_visible"] = bool(data["gifts_visible"])
     for _k in ("gift_x", "gift_y"):
@@ -423,72 +418,26 @@ def _restore_persist():
                 STATE[_k] = int(data[_k])
             except Exception:
                 pass
-    if (data.get("performer") or "").strip():    # 演唱者(主播名),拉起播放器后下发
+    if isinstance(data.get("performer"), str) and data["performer"].strip():
         STATE["performer"] = data["performer"].strip()
     print(f"[PERSIST] 已恢复: scene={STATE['scene']} k_vol={STATE['k_vol']} "
           f"studio_visible={STATE['studio_visible']} pitch_visible={STATE['pitch_visible']} "
-          f"mute={_mute_state}")
+          f"mute={_midi.snapshot()['mute_state']}")
 
 
 def reset_mute_state():
     """归位:把记录重置为"全不静音"。配合"把 4 条 M 都关掉"使用,恢复同步。"""
-    for note in config.VOCAL_MUTE_NOTES.values():
-        _mute_state[note] = False
-    STATE["scene"] = None
+    _midi.reset()
     _save_persist()
+    _threadsafe_broadcast()
 
 
-def _on_feedback(status, d1, d2):
-    """Studio One 回传的 Mackie 消息。静音 LED = Note On(0x90) 音符16-23,力度>0 表示已静音。"""
-    if (status & 0xF0) == 0x90 and d1 in config.VOCAL_MUTE_NOTES.values():
-        _mute_state[d1] = (d2 > 0)
-
-
-def open_feedback():
-    """打开回传端口,开始读 Studio One 的静音状态。"""
-    global _midi_in
-    _midi_in = winmm_midi.MidiIn()
-    matched = _midi_in.open_by_name(config.MIDI_FEEDBACK_NAME, _on_feedback)
-    if matched:
-        print(f"[MIDI] 状态回读已连接: {matched}")
-        return True
-    print(f"[MIDI] 未找到回读端口 '{config.MIDI_FEEDBACK_NAME}'")
-    return False
-
-
-def _toggle_mute(note):
-    """Mackie 静音切换 = 音符按下(vel127)+ 松开(vel0)。"""
-    _midi_out.note_on(note, 127, config.MIDI_CHANNEL)
-    _midi_out.note_on(note, 0, config.MIDI_CHANNEL)
-
-
-def learn_states():
-    """启动时用"双翻转"探明每条通道的真实静音状态(净效果为零,只为触发回传)。"""
-    import time
-    for note in config.VOCAL_MUTE_NOTES.values():
-        _toggle_mute(note)
-        time.sleep(0.2)
-        _toggle_mute(note)
-        time.sleep(0.2)
-
-
-def send_scene(scene_id):
-    """切换声卡场景:让 active 那条人声"未静音"、其余"静音";闭麦(active=None)全部静音。
-    依据 Studio One 回传的真实状态,只翻转需要改变的通道。"""
-    sc = config.SCENES.get(scene_id)
-    if _midi_out is None or sc is None:
-        return False
-    active = sc.get("active")
-    try:
-        for name, note in config.VOCAL_MUTE_NOTES.items():
-            target_muted = (name != active)   # active 那条=False(不静音),其余=True;None 时全 True
-            if _mute_state.get(note) != target_muted:
-                _toggle_mute(note)
-                _mute_state[note] = target_muted   # 乐观更新,随后回传会再校正
-        return True
-    except Exception as e:
-        print(f"[MIDI] 发送失败: {e}")
-        return False
+def reconnect_midi():
+    """设置窗口保存后在工作线程调用，也可用同一份设置重连。"""
+    messages = _midi.reconnect(current_settings())
+    _save_persist()
+    _threadsafe_broadcast()
+    return messages
 
 
 # ══════════════════════════════════════════════════════════
@@ -554,17 +503,10 @@ def _pycaw_call(fn, *args):
         return None
 
 
-# 这台机器是 ROUTIST R2 声卡,QQ音乐 会同时出现在多个虚拟路由(设备)上。
-# 所以要跨"所有活跃设备"找出全部 QQ音乐 会话,音量一起调,谁喂给监听/直播都同步。
-_qq_vols = []  # 缓存:所有匹配到的 ISimpleAudioVolume
-# ── 设备级缓存:哪些设备上见过 QQ音乐 会话 ──────────────────────────────
-# SessionManager 和端点音量接口都是**设备级**的,不随会话销毁失效(ROUTIST 虚拟设备也不会拔插),
-# 可以在"QQ暂停、会话已死"期间提前拿着用。两个用途(都为治"恢复播放炸响"):
-#   ① 恢复播放时只扫这几个设备等新会话(毫秒级),不再全量枚举 35 个设备(一轮几百 ms,慢半拍);
-#   ② 恢复播放**之前**先把这些设备端点静音——新会话纵然默认 100%,也一个采样都放不出来,
-#     等压到 0 再解除静音。全量解析(_resolve_qq_sessions)时顺带刷新这两个缓存。
-_qq_dev_mgrs = []   # [IAudioSessionManager2] 见过 QQ 会话的设备的会话管理器
-_qq_dev_eps = []    # [IAudioEndpointVolume]  同一批设备的端点音量接口(mute 保险丝用)
+# 路由与会话缓存只在 pycaw 工作线程切换，正在执行的渐变先完成。
+_qq_route = current_settings().qq
+_qq_vols = []
+_quitting = threading.Event()
 # 指针坟场:被丢弃的会话指针**永久持有引用、绝不释放**。QQ暂停/切歌后其 COM 指针悬空,
 # 若任由 GC 触发 comtypes __del__→Release(),就是对已释放内存写 → access violation 连环崩
 # (2026-07-13 实崩:server.log 连环 "access violation writing ..." 后进程死)。
@@ -579,19 +521,10 @@ def _proc_name(pid):
         return ""
 
 
-# pid → (是否QQ音乐, 过期时刻)。归属校验要 psutil 爬父链,较贵;快速轮询 80ms 一拍高频调用,
-# 必须缓存。TTL 60s 防 pid 复用造成的陈旧判定。
-_qq_pid_cache = {}
-
-
 def _is_qq_pid(pid):
     """该 pid 是否真属于 QQ音乐。**不能只看进程名**:MediaSDK_Server.exe 是腾讯共用进程,
     直播伴侣也用它挂推流麦克风链路的会话(实锤:按名裸匹配把主麦当 BGM 压到 0 = 直播间静音)。
     QQMUSIC_OWNER_CHECK 里的共用进程,必须父链(向上 4 级)含指定归属进程(QQMusic.exe)才算。"""
-    hit = _qq_pid_cache.get(pid)
-    now = time.monotonic()
-    if hit is not None and hit[1] > now:
-        return hit[0]
     name = _proc_name(pid)
     ok = name in [p.lower() for p in config.QQMUSIC_PROCS]
     if ok:
@@ -613,7 +546,6 @@ def _is_qq_pid(pid):
                         break
             except Exception:
                 ok = False
-    _qq_pid_cache[pid] = (ok, now + 60.0)
     return ok
 
 
@@ -632,82 +564,22 @@ def _qq_running():
 
 
 def _resolve_qq_sessions():
-    """收集 QQ音乐 会话的音量接口(**带归属校验**,直播伴侣的同名 MediaSDK_Server 绝不入选);
-    优先只搜 BGM 设备白名单(QQMUSIC_DEVICE_HINT,如 PLAYBACK 1/2),白名单一无所获才退回
-    全设备搜(应对用户改了 QQ 输出设备;归属校验仍兜底,推流链路设备上不会误伤)。
-    顺带刷新设备级缓存(_qq_dev_mgrs/_qq_dev_eps,供恢复播放时快速轮询 + 端点静音保险丝)。"""
-    global _qq_dev_mgrs, _qq_dev_eps
     if not _qq_running():
         return []
     _ensure_com()
-    hint = (getattr(config, "QQMUSIC_DEVICE_HINT", "") or "").lower()
-
-    def scan(devices):
-        vols, mgrs, eps = [], [], []
-        for d in devices:
-            try:
-                mgr = cast(d._dev.Activate(IAudioSessionManager2._iid_, CLSCTX_ALL, None),
-                           POINTER(IAudioSessionManager2))
-                senum = mgr.GetSessionEnumerator()
-                found = False
-                for i in range(senum.GetCount()):
-                    ctl = senum.GetSession(i)
-                    ctl2 = ctl.QueryInterface(IAudioSessionControl2)
-                    if _is_qq_pid(ctl2.GetProcessId()):
-                        vols.append(ctl.QueryInterface(ISimpleAudioVolume))
-                        found = True
-                if found:        # 该设备上有 QQ 会话(哪怕 Inactive 残留)→ 记住设备
-                    mgrs.append(mgr)
-                    try:
-                        eps.append(cast(d._dev.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None),
-                                        POINTER(IAudioEndpointVolume)))
-                    except Exception:
-                        pass
-            except Exception:
-                continue
-        return vols, mgrs, eps
-
-    vols, mgrs, eps = [], [], []
     try:
-        devs = [d for d in AudioUtilities.GetAllDevices() if "Active" in str(d.state)]
-        hinted = [d for d in devs if hint and hint in str(d.FriendlyName).lower()]
-        if hinted:
-            vols, mgrs, eps = scan(hinted)
-        if not vols:                       # 白名单缺失/一无所获 → 全设备搜兜底
-            vols, mgrs, eps = scan(devs)
+        # 只在本轮枚举中复用归属结果，避免 Windows 将退出进程的 PID 分给其他应用。
+        return qq_audio.session_volumes(_qq_route, cache(_is_qq_pid))
     except Exception as e:
-        print(f"[VOL] 枚举设备失败: {e}")
-    if mgrs:   # 这轮真的见到 QQ 会话才更新设备缓存;否则保留旧的(QQ 暂停期会话可能全无)
-        _qq_graveyard.extend(_qq_dev_mgrs)
-        _qq_graveyard.extend(_qq_dev_eps)
-        _qq_dev_mgrs, _qq_dev_eps = mgrs, eps
-    return vols
+        print(f"[VOL] 枚举播放设备失败: {e}")
+        return []
 
 
-def _mute_qq_endpoints():
-    """恢复播放前的"保险丝":把见过 QQ 会话的设备端点静音,返回 [(ep, 原mute)] 供恢复。
-    **仅在伴奏静默(k_playing=False)时用**——端点静音会连带掐掉共用 PLAYBACK 1/2 上的伴奏。
-    用途:QQ音乐 恢复播放时会把自己的会话音量**重置回 100%**(QQ 自身行为),端点先静音,
-    等它重置完、我们压回目标音量、再解除静音,恢复瞬间一个 100% 采样都放不出去(防炸响)。"""
-    if not _qq_dev_eps:
-        _resolve_qq_sessions()
-    saved = []
-    for ep in _qq_dev_eps:
-        try:
-            saved.append((ep, bool(ep.GetMute())))
-            ep.SetMute(True, None)
-        except Exception:
-            continue
-    return saved
-
-
-def _restore_qq_endpoints(saved):
-    """恢复端点静音原状(必须在 finally 里调——绝不能把用户设备留在静音态)。"""
-    for ep, was in saved:
-        try:
-            ep.SetMute(was, None)
-        except Exception:
-            pass
+def _apply_qq_route():
+    global _qq_route
+    _qq_route = current_settings().qq
+    _clear_qq_cache()
+    _qq_vols_cached()
 
 
 _QQ_RESOLVE_INTERVAL = 1.5   # 缓存为空时最短重解析间隔(秒)。防高频枚举 35 个设备把 COM 打崩
@@ -780,7 +652,7 @@ def get_qq_volume():
 # 渐变正占着单线程 pycaw 执行器,整个循环卡死→手机按钮全失灵、状态不再广播。
 # 现改为:STATE 乐观更新(UI 立即跟手)+ 把"最新目标值"丢到 pycaw 线程,连拖只应用最后一档。
 _qq_vol_lock = threading.Lock()
-_qq_vol_target = None      # 待应用的最新音量(0-100);None=无待办
+_qq_vol_target = None      # (目标设备, 最新音量)；切换设备时作废旧请求
 _qq_vol_running = False    # pump 是否已在 pycaw 线程上跑
 
 
@@ -795,7 +667,12 @@ def _qq_vol_pump():
                 _qq_vol_running = False
                 return
         try:
-            _set_qq_volume_impl(tgt)
+            route, volume = tgt
+            if route != current_settings().qq:
+                continue
+            if route != _qq_route:
+                _apply_qq_route()
+            _set_qq_volume_impl(volume)
         except Exception:
             pass
 
@@ -809,7 +686,7 @@ def schedule_qq_volume(v):
     v = max(0, min(100, int(v)))
     _qq_vol_set_at = time.monotonic()      # 记一笔,抑制反向轮询回读旧值(见 schedule_qq_volume_read)
     with _qq_vol_lock:
-        _qq_vol_target = v
+        _qq_vol_target = (current_settings().qq, v)
         if _qq_vol_running:
             return          # pump 还在跑,它会读走最新 target
         _qq_vol_running = True
@@ -826,7 +703,10 @@ def schedule_qq_volume_read():
     把手机滑条硬拽回旧数字(用户设 40 → 轮询读到旧 100 → 滑条弹回 100)。反向同步只该同步
     "PC 上手动改的",不该和手机自己的前向设置打架。"""
     def work():
-        if _qq_vol_target is not None or time.monotonic() - _qq_vol_set_at < 3.0:
+        # 暂停渐弱后的会话音量为零，不能把它当成用户设置（手机重连和 ping 也会进来）。
+        if (not STATE.get("bgm_playing") or _fading or _qq_vol_target is not None
+                or _qq_route != current_settings().qq
+                or time.monotonic() - _qq_vol_set_at < 3.0):
             return                               # 有待应用的设值 / 刚设过 → 让路,不回读
         v = _get_qq_volume_impl(resolve=False)   # 只读缓存,绝不引发设备枚举(防拖垮 pycaw 线程)
         # **≥98 的读数不反向同步**:QQ音乐 换歌/恢复时会把会话音量重置回 100,那不是"PC 上手动
@@ -847,11 +727,13 @@ def _reassert_bgm_vol():
     自动切歌时新歌已在播、无法预先静音,只能尽快压回缩短炸响窗(配合 smtc_helper 的快速换歌检测)。"""
     global _qq_vol_set_at
     target = STATE.get("bgm_vol")
-    if not target or _fading:
+    if target is None or _fading:
         return
     _qq_vol_set_at = time.monotonic()   # 抑制反向轮询把 QQ 重置的 100 当 PC 端改动回读
     def work():
         for _ in range(6):
+            if _fading or STATE.get("bgm_vol") != target or _qq_route != current_settings().qq:
+                break
             _set_qq_volume_impl(target)
             time.sleep(0.3)
     try:
@@ -884,6 +766,7 @@ _state_broadcaster = StateBroadcaster()
 _loop = None            # uvicorn 的事件循环(供子进程读取线程跨线程广播)
 _smtc_proc = None       # winrt 子进程
 _player_proc = None     # K歌播放器子进程
+_player_audio_error = False
 # 专用单线程 IO 执行器:所有发往播放器 stdin 的写都丢到这里 FIFO 有序执行,
 # 让事件循环**永不**因阻塞的管道写而卡住(手机连点时尤其关键)。
 _player_io_exec = concurrent.futures.ThreadPoolExecutor(
@@ -951,7 +834,9 @@ def start_smtc_reader():
                     continue
                 # 渐变刚按过媒体键 → 抑制窗内不采信快照里的 bgm_playing(可能是按键前的旧状态,
                 # 会把乐观更新翻回去,导致 playpause 方向反打)。窗外恢复 SMTC 权威。
-                if time.monotonic() < _bgm_smtc_mute_until:
+                empty = (snap.get("bgm_playing") is False and not snap.get("bgm_title")
+                         and not snap.get("bgm_artist") and not snap.get("bgm_pos") and not snap.get("bgm_dur"))
+                if not empty and time.monotonic() < _bgm_smtc_mute_until:
                     snap.pop("bgm_playing", None)
                 # 自动切歌检测:歌名变 / 进度大幅回退(且在播、不在渐变=非手机点的 next/prev)。
                 # QQ音乐 自动换下一首时同样会把会话音量重置回 100% → 补一次音量接管(手机点的
@@ -961,10 +846,14 @@ def start_smtc_reader():
                 new_title = snap.get("bgm_title")
                 new_pos = snap.get("bgm_pos")
                 auto_switch = (
-                    not _fading and STATE.get("bgm_playing") and snap.get("bgm_playing", True)
+                    new_title and not _fading and STATE.get("bgm_playing") and snap.get("bgm_playing", True)
                     and ((new_title and old_title and new_title != old_title)
                          or (new_pos is not None and old_pos is not None and new_pos < old_pos - 5))
                 )
+                if old_title and empty:
+                    _pycaw_exec.submit(_clear_qq_cache)
+                elif new_title and not old_title:
+                    _pycaw_exec.submit(_apply_qq_route)
                 changed = any(STATE.get(k) != v for k, v in snap.items())
                 STATE.update(snap)
                 if changed:
@@ -990,42 +879,47 @@ _fading = False
 _bgm_smtc_mute_until = 0.0   # monotonic 时刻;在此之前 SMTC 快照的 bgm_playing 不采信
 
 
-# ── QQ音乐 播放/暂停:在**持久会话**上做纯音量渐变(整段在专用 pycaw 线程一次跑完)──────────
-# 关键事实(2026-07-16 实测):**有方向 SMTC 控制下,QQ音乐 暂停并不销毁音频会话**——它只是转
-# Inactive、音量原样保留,恢复播放沿用同一会话(转回 Active);持有的 ISimpleAudioVolume 指针
-# 暂停期间依旧可读可写(实测:暂停时把它设 30,播放后仍是 30)。所以老那套"暂停即销毁会话→恢复
-# 新会话默认 100% 炸响→端点静音保险丝 + 轮询新会话 + 指针坟场"已无必要(那是**无方向媒体键**
-# 时代 QQ 的行为),而且正是它把这条路搞坏的:
-#   ① 播放要死等"新 Active 会话"轮询 ~3s,整段 ~6s,期间 _fading 把用户后续点击**全丢**
-#      → "暂停后连点播放没反应";
-#   ② 老会话被 graveyard、重解析成默认值 → 音量被打回 100%。
-# 但**实测另一条铁律**:QQ音乐 恢复播放时会把自己的会话音量**重置回 100%**(一次性,恢复后
-# ~1~1.5s 发生;之后再设就稳)。老代码"轮询到会话就压 0 再渐强"压得太早——渐强跑完了 QQ 才重置到
-# 100,于是**最终卡在 100、用户设的音量丢失 + 炸响**(正是本次要修的症状)。
-# 现方案:会话持久(指针不失效),播放时① 先静音设备端点当保险丝(仅伴奏静默时,别掐共用通道的伴奏);
-# ② 有方向 play;③ **等 QQ 那次"重置回100"真的发生**(会话音量跳到≥90 即知),再压 0 接管;
-# ④ 解除端点静音;⑤ 渐强到 full;⑥ 再补设两拍兜底。整段在 pycaw 专线程串行跑。
+# QQ 音乐恢复或切歌后可能重置音量。临时静音仅限 QQ 会话，不能连带静音伴奏、系统和麦克风。
+def _bgm_target_volume():
+    value = STATE.get("bgm_vol")
+    if value is None:
+        value = _get_qq_volume_impl()
+    if STATE.get("bgm_vol") is None:
+        # 暂停渐弱前保留原音量，避免下次恢复把会话暂时的 0 当成用户选择。
+        STATE["bgm_vol"] = 60 if value is None else value
+    return STATE["bgm_vol"]
+
+
+def _guard_bgm_command(command, volume):
+    volumes = _qq_vols_cached()
+    if _quitting.is_set():
+        return
+    guards = qq_audio.mute_sessions(volumes)
+    try:
+        if command:
+            _smtc_send(command)
+        # 没有可控会话时不空等 2.5 秒，外层渐变/补设仍可接管新建的会话。
+        if volumes:
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline:
+                current = _get_qq_volume_impl(resolve=False)
+                if current is None or current >= 90:
+                    break
+                time.sleep(0.1)
+        _set_qq_volume_impl(volume)
+    finally:
+        qq_audio.restore_sessions(guards)
+
+
 def _bgm_fade_impl(target):
     """在持久的 QQ音乐 会话上做音量渐变。target=True 播放渐强,False 暂停渐弱。返回目标音量 full。"""
     global _bgm_smtc_mute_until
     steps = 20
     dt = config.FADE_SECONDS / steps if config.FADE_SECONDS > 0 else 0
-    full = STATE.get("bgm_vol") or _get_qq_volume_impl() or 60
+    full = _bgm_target_volume()
     if target:
         _bgm_smtc_mute_until = time.monotonic() + config.FADE_SECONDS + 6.0
-        _qq_vols_cached()                        # 确保缓存(持久会话指针)
-        guards = _mute_qq_endpoints() if not STATE.get("k_playing") else []
-        try:
-            _smtc_send("play")                   # 有方向播放(沿用同一持久会话)
-            deadline = time.monotonic() + 2.5    # 等 QQ 的"重置回100"发生(端点已静音,它重置也无声)
-            while time.monotonic() < deadline:
-                v = _get_qq_volume_impl(resolve=False)
-                if v is not None and v >= 90:
-                    break
-                time.sleep(0.1)
-            _set_qq_volume_impl(0)               # 重置已发生 → 压 0 接管(端点还静着,无声)
-        finally:
-            _restore_qq_endpoints(guards)        # 解除端点静音(会话已 0,解除也不炸)
+        _guard_bgm_command("play", 0)
         for i in range(1, steps + 1):            # 渐强 0→full(QQ 不会再重置,渐强稳稳到位)
             _set_qq_volume_impl(round(full * i / steps))
             if dt:
@@ -1036,12 +930,13 @@ def _bgm_fade_impl(target):
             _set_qq_volume_impl(full)
     else:
         _bgm_smtc_mute_until = time.monotonic() + config.FADE_SECONDS + 4.0
-        _qq_vols_cached()                        # 解析一次填缓存,后续步骤复用
+        levels = qq_audio.pause_levels(_qq_vols_cached()) if full else []
         for i in range(steps - 1, -1, -1):
             _set_qq_volume_impl(round(full * i / steps))
             if dt:
                 time.sleep(dt)
-        _smtc_send("pause")                      # 渐弱到 0 后有方向暂停(会话转 Inactive,不销毁)
+        if _smtc_send("pause"):                  # 暂停后只还原已停止输出的原会话
+            qq_audio.restore_paused_levels(levels)
         _bgm_smtc_mute_until = time.monotonic() + 4.0
     return full
 
@@ -1060,7 +955,7 @@ async def _bgm_apply(target):
     **正在渐变时绝不丢弃后续指令**:只更新期望 _bgm_desired,当前渐变收尾后自动续到最新期望
     ——治老代码"_fading 期间直接 return 把用户后续点击全丢"导致的"暂停后连点播放没反应、
     几秒后又自动回到暂停"(那几秒是老的 ~6s 慢渐变 + 丢指令 + SMTC 抑制窗过期后把真实态翻回)。"""
-    global _fading, _bgm_desired, _bgm_smtc_mute_until
+    global _bgm_desired, _bgm_smtc_mute_until
     _bgm_desired = target
     # ★ 抑制窗必须**在事件循环线程同步设好**(早于把渐变丢进 pycaw 执行器):_pycaw_exec 是单线程
     #   (max_workers=1),被 _reassert_bgm_vol(自动切歌占 1.8s)/音量泵/回读占着时,_bgm_fade_impl
@@ -1073,47 +968,18 @@ async def _bgm_apply(target):
     if STATE.get("bgm_playing") != target:
         STATE["bgm_playing"] = target
         _broadcast()
-    if _fading:
-        return                          # 正在渐变 → 结束时会 reconcile 到最新 _bgm_desired
-    _fading = True
-    try:
-        while True:
-            tgt = _bgm_desired
-            full = await _run_pycaw(lambda t=tgt: _bgm_fade_impl(t))
-            if tgt:                     # 播放收尾才记目标音量;暂停不动 bgm_vol,滑条保持用户设定
-                STATE["bgm_vol"] = full or STATE.get("bgm_vol") or 60
-            if _bgm_desired == tgt:     # 期间无新指令 → 收敛完成
-                break
-    finally:
-        _fading = False
-    _broadcast()
+    await _drive_bgm()
 
 
-# 切歌(next/prev)也会触发 QQ音乐 那次"会话音量重置回 100%"(实测:切歌后会话音量从 40 变 100
-# 并保持)。老代码切歌只发 transport、不管音量 → 新歌以 100% 炸响、手机音量条也弹回 100。
-# 处理:静音端点当保险丝(仅伴奏静默时)→ 有方向切歌 → 等 QQ 重置发生 → 压回用户音量 → 解静音。
-_bgm_switch_again = False   # 连点切歌:渐变/切歌进行中又来切歌 → 置位,收尾补一次纯音量接管
+_bgm_switch_again = False
 
 
 def _bgm_switch_impl(direction):
     """切歌 + 音量接管。direction 给出则有方向切歌;为 None 只补做音量接管(不再切歌)。返回 full。"""
     global _bgm_smtc_mute_until
-    full = STATE.get("bgm_vol") or _get_qq_volume_impl() or 60
+    full = _bgm_target_volume()
     _bgm_smtc_mute_until = time.monotonic() + 5.0
-    _qq_vols_cached()                            # 确保缓存(持久会话指针)
-    guards = _mute_qq_endpoints() if not STATE.get("k_playing") else []
-    try:
-        if direction:
-            _smtc_send(direction)                # 有方向切歌
-        deadline = time.monotonic() + 2.5        # 等 QQ 的"重置回100"发生(端点已静音,新歌炸不出来)
-        while time.monotonic() < deadline:
-            v = _get_qq_volume_impl(resolve=False)
-            if v is not None and v >= 90:
-                break
-            time.sleep(0.1)
-        _set_qq_volume_impl(full)                # 压回用户音量(端点还静着,无声切换)
-    finally:
-        _restore_qq_endpoints(guards)            # 解静音(会话已是 full,新歌以正确音量出声)
+    _guard_bgm_command(direction, full)
     for _ in range(2):                           # 补设两拍:盖过任何迟到的重置
         time.sleep(0.3)
         _set_qq_volume_impl(full)
@@ -1121,33 +987,44 @@ def _bgm_switch_impl(direction):
 
 
 async def _bgm_switch(direction):
-    """切歌(next/prev):有方向切 + 接管音量(治切歌后音量被 QQ 重置回 100%)。
-    正忙(渐变/切歌中)时直接发 transport 立即切,并置 _bgm_switch_again,收尾补一次音量接管。"""
-    global _fading, _bgm_switch_again
+    global _bgm_switch_again
     if _fading:
         _smtc_send(direction)
         _bgm_switch_again = True
         return
+    await _drive_bgm(direction)
+
+
+async def _drive_bgm(direction=None):
+    """切歌、播放和暂停共用同一条队列。渐变中最新的播放意图优先于补设音量。"""
+    global _fading, _bgm_desired, _bgm_switch_again
+    if _fading or _quitting.is_set():
+        return
     _fading = True
     try:
-        full = await _run_pycaw(lambda: _bgm_switch_impl(direction))
-        STATE["bgm_vol"] = full or STATE.get("bgm_vol") or 60
-        _broadcast()
-        while _bgm_switch_again:                  # 期间又切了(bare)→ 补一次纯音量接管
+        if direction:
+            await _run_pycaw(lambda: _bgm_switch_impl(direction))
+        while not _quitting.is_set() and (_bgm_desired is not None or _bgm_switch_again):
+            target, _bgm_desired = _bgm_desired, None
             _bgm_switch_again = False
-            full = await _run_pycaw(lambda: _bgm_switch_impl(None))
-            STATE["bgm_vol"] = full or STATE.get("bgm_vol") or 60
-            _broadcast()
+            if target is None:
+                await _run_pycaw(lambda: _bgm_switch_impl(None))
+            else:
+                await _run_pycaw(lambda t=target: _bgm_fade_impl(t))
+            if _bgm_desired == target:
+                _bgm_desired = None
     finally:
         _fading = False
+    _broadcast()
 
 
 def _handle_cmd(data):
     cmd = data.get("cmd")
     if cmd == "scene":
         sid = int(data.get("id"))
-        if send_scene(sid):
-            STATE["scene"] = sid
+        if STATE["studio_connected"] and sid in config.SCENES and STATE["scene"] != sid:
+            _midi.send(current_settings(), sid)
+            # 发送中途断开时也要记住已成功切换的音轨。
             _save_persist()
     elif cmd == "bgm":
         action = data.get("action")
@@ -1166,6 +1043,7 @@ def _handle_cmd(data):
             asyncio.create_task(_bgm_apply(True))
     elif cmd == "reset_scene":
         reset_mute_state()   # 归位:记录重置为全不静音(需你先把 4 条 M 都关掉)
+        return
     elif cmd == "studio_toggle":
         _request_studio_toggle()
     elif cmd == "player_toggle":
@@ -1196,12 +1074,12 @@ def _handle_cmd(data):
         k_clear()
     elif cmd == "kqueue_move":
         k_move(int(data.get("from", -1)), int(data.get("to", -1)))
-    elif cmd == "kplay":
-        _player_send("play")
+    elif cmd in ("kplay", "kplaypause"):
+        if _player_audio_error and _now_mid:
+            _player_load(_now_mid)  # 设备故障后按播放重试当前曲，保留队列
+        _player_send("play" if cmd == "kplay" else "playpause")
     elif cmd == "kpause":
         _player_send("pause")
-    elif cmd == "kplaypause":
-        _player_send("playpause")
     elif cmd == "kkey":
         _player_send("key " + str(int(data.get("semi", 0))))
     elif cmd == "kvocal":
@@ -1394,6 +1272,7 @@ def restore_default_style():
 def _player_reader(proc):
     """读播放器 stdout:VIS:0/1(可见性)、STATE {json}(进度/播放/调/原唱)。
     更新服务状态并推给客户端，同时处理唱完自动切歌。"""
+    global _player_audio_error
     prev_playing = False
     try:
         for line in proc.stdout:
@@ -1402,11 +1281,17 @@ def _player_reader(proc):
             line = line.strip()
             if line.startswith("VIS:"):
                 _set_player_visible(line[4:] == "1")
+            elif line.startswith("AUDIO_ERROR "):
+                _player_audio_error = True
+                _report_audio_error(line[12:])
             elif line.startswith("STATE "):
                 try:
                     st = json.loads(line[6:])
                 except Exception:
                     continue
+                if st.get("mid") and st["mid"] == _now_mid and not st.get("audio_error"):
+                    # 快速切歌时上一首的失败可能晚于下一首的 load，成功帧才是当前曲的最终结果。
+                    _player_audio_error = False
                 vol_before = STATE.get("k_vol")
                 pitch_before = STATE.get("pitch_visible")
                 font_before = STATE.get("k_font")
@@ -1449,7 +1334,7 @@ def _player_reader(proc):
                     _save_persist()
                 # 结束检测:曾在播、现在停、且已到尾 → 切到下一首**开头并暂停**(不自动开唱)。
                 # 只在"结束的正是当前曲"时才自动切,避免与手动切歌(事件循环线程)撞车导致跳一首。
-                ended = (prev_playing and not st["playing"]
+                ended = (prev_playing and not st["playing"] and not st.get("audio_error")
                          and st["dur"] > 0 and st["pos"] >= st["dur"] - 800)
                 prev_playing = st["playing"]
                 if ended and _now_mid is not None and st.get("mid") == _now_mid:
@@ -1462,28 +1347,15 @@ def _player_reader(proc):
             _set_player_visible(False)
 
 
-def _resolve_player_device():
-    """按名字实时解析播放器输出设备索引(防设备枚举漂移)。找 WASAPI 下名字含 PLAYER_DEVICE_NAME
-    且有输出通道的设备;找不到回退 config.PLAYER_DEVICE。教训见 config.py PLAYER_DEVICE_NAME。"""
-    try:
-        import sounddevice as sd
-        want = config.PLAYER_DEVICE_NAME
-        cands = []
-        for i, d in enumerate(sd.query_devices()):
-            if d["max_output_channels"] > 0 and want in d["name"]:
-                ha = sd.query_hostapis(d["hostapi"])["name"]
-                cands.append((i, ha, d["name"]))
-        for i, ha, nm in cands:                     # 优先 WASAPI(伴奏走这条)
-            if config.PLAYER_DEVICE_HOSTAPI in ha:
-                print(f"[PLAYER] 输出设备按名解析 → [{i}] {nm} ({ha})")
-                return i
-        if cands:
-            print(f"[PLAYER] 未找到 {config.PLAYER_DEVICE_HOSTAPI},用 [{cands[0][0]}] {cands[0][2]}")
-            return cands[0][0]
-    except Exception as e:
-        print(f"[PLAYER] 设备名解析失败,回退索引 {config.PLAYER_DEVICE}: {e}")
-    print(f"[PLAYER] 未匹配到 '{config.PLAYER_DEVICE_NAME}',回退索引 {config.PLAYER_DEVICE}")
-    return config.PLAYER_DEVICE
+def _report_audio_error(message):
+    global _last_import_mid
+    print(f"[PLAYER] {message}")
+    if _tray_icon is not None:
+        _last_import_mid = None
+        try:
+            _tray_icon.notify(message[:180], "伴奏无法播放 · 点击打开设置")
+        except Exception:
+            pass
 
 
 def start_player(*, show_on_start=False):
@@ -1495,10 +1367,12 @@ def start_player(*, show_on_start=False):
         # 会让下面 encoding="utf-8" 的读取在第一行就 UnicodeDecodeError 崩掉读取线程 → 管道写满 → 播放器
         # GUI 卡死无响应)。errors="replace":父进程侧再加一层兜底,任何杂字节也绝不崩读取循环。
         _env = dict(os.environ, PYTHONIOENCODING="utf-8")
-        dev_idx = _resolve_player_device()
+        output = current_settings().player
+        device_args = ["--auto-output"] if output is None else [f"--output-name={output}"]
         _player_proc = subprocess.Popen(
             [config.PLAYER_PYTHON, config.PLAYER_PATH,
-             "--device", str(dev_idx),
+             *device_args, "--library-dir", config.KARAOKE_LIBRARY_DIR,
+             "--res-dir", config.WESING_RES_DIR,
              "--hidden", "--paused", "--no-smtc"],
             # CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS:播放器整进程高于 pc-service,
             # 开工具窗(前台加成 + 建控件 CPU 尖峰)不再挤到它的 Python 音频回调/GIL 持有线程
@@ -1685,13 +1559,13 @@ def _set_desktop_visibility(visible):
         refresh_tray()
 
 
-def _request_desktop_panel(icon, *, toggle=False, activate=True):
+def _request_desktop_panel(*, toggle=False, activate=True):
     def open_panel():
         global _desktop_panel
         if _desktop_panel is None:
             from desktop_window import DesktopPanelWindow
             _desktop_panel = DesktopPanelWindow(
-                _ui_root, url=_desktop_remote["remote_url"], icon=icon,
+                _ui_root, url=_desktop_remote["remote_url"],
                 invoke=_invoke_desktop_action,
                 read_state=_desktop_snapshot, preferences=_desktop_preferences,
                 save_preferences=_save_desktop_preferences, on_visibility=_set_desktop_visibility,
@@ -1969,7 +1843,7 @@ def _open_pair_dialog(parent, on_connected):
         from PIL import ImageTk
     except Exception as e:
         from tkinter import messagebox
-        messagebox.showerror("缺少依赖", "无线配对二维码需要 qrcode 库:\npip install qrcode\n\n%s" % e)
+        messagebox.showerror("缺少依赖", "无线配对二维码需要 qrcode 库:\npip install qrcode\n\n%s" % e, parent=parent)
         return
 
     name, code, data = mobile_import.make_pair_payload()
@@ -2037,7 +1911,7 @@ _preview_proc = None
 
 
 def _preview(cand):
-    """扫描窗口「试听」:子进程拉起 preview_play.py 播该曲伴奏(**系统默认输出**=自己听的通道)
+    """扫描窗口「试听」:子进程拉起 preview_play.py 播该曲伴奏(独立的试听设备和音量)
     + 纯文本歌词窗(←→ 步退进、Esc 退出)。单实例:再点/换歌先杀掉上一个。
     cand['src_root']/'mid' 指向已转换好的四件套(手机=暂存目录,PC=WeSing 缓存)。"""
     global _preview_proc
@@ -2047,9 +1921,10 @@ def _preview(cand):
         except Exception:
             pass
     try:
+        settings = current_settings()
         _preview_proc = subprocess.Popen(
             [config.PLAYER_PYTHON, config.PREVIEW_PLAY_PATH, cand["src_root"], cand["mid"],
-             "--volume", str(config.PREVIEW_VOLUME)],
+             "--volume", str(settings.preview_volume / 100), f"--output-name={settings.preview}"],
             creationflags=0x08000000,       # CREATE_NO_WINDOW(抑制控制台;Tk 预览窗照常显示)
             env=dict(os.environ, PYTHONIOENCODING="utf-8"))
     except Exception as e:
@@ -2772,7 +2647,7 @@ def _open_library_browser(selftest=False):
 
             from library_canvas import LibraryCanvas
 
-            root = tk.Tk() if selftest else tk.Toplevel(_ui_root)
+            root = app_icon.create_tk_root() if selftest else tk.Toplevel(_ui_root)
             root.title("K歌曲库管理")
             set_editor_geometry(root, 720, 500, minimum=(650, 320))
             _lib_root = root
@@ -2975,7 +2850,10 @@ def _player_load(mid):
     """载入某曲并应用它保存的**默认调式**:player 的 `load` 会归位清调到 0(原调),
     随后按曲库存的默认 key 补下发 `key <n>`(非 0 才发),这样手机点到这首就是调好的调,
     不必每次手动升降。player 端 stdin 单线程 FIFO,load→key 顺序不乱。"""
-    _player_send("load " + mid)
+    global _player_audio_error
+    _player_audio_error = False
+    _player_send("load " + json.dumps({"mid": mid, "output_name": current_settings().player},
+                                      ensure_ascii=False))
     k = library.get_key(mid)
     if k:
         _player_send("key " + str(k))
@@ -3037,6 +2915,18 @@ def k_enqueue(mid):
     _sync_queue_state()
 
 
+def _resume_paused(mid, position):
+    """仅用于显式的服务重启恢复。复用载歌管道，避免重新点歌或自动开唱。"""
+    global _now_mid
+    if library.song_meta(mid) is None:
+        print(f"[PLAYER] 无法恢复暂停位置，曲库中没有 {mid}")
+        return
+    _now_mid = mid
+    _player_load(mid)
+    _player_send(f"seek {max(0, position)}")
+    _sync_queue_state()
+
+
 def k_remove(idx):
     if 0 <= idx < len(_queue):
         _queue.pop(idx)
@@ -3082,7 +2972,7 @@ def _open_gift_window(selftest=False):
             from tkinter import ttk
             from PIL import Image, ImageTk
 
-            root = tk.Tk() if selftest else tk.Toplevel(_ui_root)
+            root = app_icon.create_tk_root() if selftest else tk.Toplevel(_ui_root)
             root.title("礼物菜单配置")
             set_editor_geometry(root, 720, 560, minimum=(670, 360))
             _gift_root = root
@@ -3374,7 +3264,7 @@ def _open_style_window(selftest=False):
         try:
             import tkinter as tk
             from tkinter import colorchooser, messagebox
-            root = tk.Tk() if selftest else tk.Toplevel(_ui_root)
+            root = app_icon.create_tk_root() if selftest else tk.Toplevel(_ui_root)
             root.title("绿幕样式控制")
             set_editor_geometry(root, 470, 560, minimum=(460, 530))
             _style_root = root
@@ -3503,27 +3393,69 @@ def _open_style_window(selftest=False):
         _ui_post(_win)
 
 
+_settings_window = None
+
+
+def _apply_settings(settings):
+    """写盘、驱动重连均在后台进行。曲库和导入工具在下次启动时一起切换。"""
+    previous = current_settings()
+    audio_settings.save_settings(settings)
+    messages = []
+    if settings.paths != config.STARTUP_PATHS:
+        messages.append("路径修改将在重启服务后生效。")
+    if settings.player != previous.player:
+        messages.append("下次载歌使用新输出。")
+    if settings.qq != previous.qq or settings == previous:
+        _pycaw_exec.submit(_apply_qq_route)
+    if (not STATE["studio_connected"] or settings == previous or
+            (settings.midi_in and not _midi.feedback_connected) or
+            any(getattr(settings, k) != getattr(previous, k)
+                for k in ("midi_out", "midi_in", "midi_channel", "tracks"))):
+        messages.extend(reconnect_midi())
+    return messages
+
+
+def _open_settings():
+    global _settings_window
+    if _settings_window is not None:
+        _settings_window.deiconify()
+        _settings_window.lift()
+        _settings_window.focus_force()
+        return
+    from settings_window import SettingsWindow
+
+    def closed():
+        global _settings_window
+        _settings_window = None
+
+    _settings_window = SettingsWindow(
+        _ui_root, background=_window_background, apply=_apply_settings,
+        reset_midi=reset_mute_state, connected=lambda: STATE["studio_connected"],
+        feedback_connected=lambda: _midi.feedback_connected)
+    _tk_win_close_guard(_settings_window, closed)
+    _schedule_dialog_focus(_settings_window)
+
+
+def _finish_audio_before_exit():
+    """让正在切歌或恢复播放的工作线程完成 finally，避免退出后 QQ 会话仍被静音。"""
+    _quitting.set()
+    if _fading:
+        try:
+            _pycaw_exec.submit(lambda: None).result(timeout=config.FADE_SECONDS + 5)
+        except (TimeoutError, RuntimeError) as exc:
+            print(f"[VOL] 等待渐变结束失败 {exc!r}")
+
+
 def run_tray(url):
     global _tray_icon
     _desktop_remote["remote_url"] = url
     import pystray
-    from PIL import Image, ImageDraw
-
-    ico = os.path.join(BASE_DIR, "ico.ico")
-    if os.path.exists(ico):
-        with Image.open(ico) as source:
-            image = source.convert("RGBA")
-    else:
-        image = Image.new("RGBA", (64, 64))
-        d = ImageDraw.Draw(image)
-        d.rounded_rectangle((2, 2, 61, 61), radius=15, fill="#15232f", outline="#42617a", width=2)
-        for x, height in ((16, 16), (24, 26), (32, 36), (40, 25), (48, 14)):
-            d.rounded_rectangle((x - 2, 32 - height // 2, x + 2, 32 + height // 2),
-                                radius=2, fill="#66d9ef")
+    image = app_icon.tray_image()
 
     def _really_quit(icon):
+        _finish_audio_before_exit()
         icon.stop()
-        for p in (_smtc_proc, _player_proc):     # 收尾两个子进程
+        for p in (_smtc_proc, _player_proc, _preview_proc):
             try:
                 if p is not None:
                     p.terminate()
@@ -3559,13 +3491,18 @@ def run_tray(url):
         threading.Thread(target=_confirm, daemon=True).start()
 
     def on_toggle_panel(icon, item):
-        _request_desktop_panel(image, toggle=True)
+        _request_desktop_panel(toggle=True)
+
+    def on_settings(icon, item):
+        _ui_post(_open_settings)
 
     menu = pystray.Menu(
         pystray.MenuItem(
             lambda _item: "隐藏控制台" if _desktop_panel_visible else "显示控制台",
             on_toggle_panel, default=True,
         ),
+        pystray.MenuItem("设置", on_settings),
+        pystray.Menu.SEPARATOR,
         pystray.MenuItem("退出", do_quit),
     )
     _tray_icon = pystray.Icon("live_remote", image, "直播遥控 · 后台服务", menu)
@@ -3592,10 +3529,13 @@ def run_tray(url):
     def _on_tray_notify(wparam, lparam):
         nonlocal menu_open, deferred_refresh
         if lparam == NIN_BALLOONUSERCLICK:
-            _open_rename_dialog(_last_import_mid)   # 点气泡→编辑该通知对应的歌
+            if _last_import_mid is None:
+                _ui_post(_open_settings)
+            else:
+                _open_rename_dialog(_last_import_mid)
             return 0
         if lparam == win32con.WM_LBUTTONUP:
-            _request_desktop_panel(image)
+            _request_desktop_panel()
             return 0
         if lparam == win32con.WM_RBUTTONUP:
             if menu_open:
@@ -3618,7 +3558,7 @@ def run_tray(url):
         _tray_hwnd = getattr(icon, "_hwnd", None)  # loop 已起,_hwnd 已建
         icon.visible = True                       # 自定义 setup 须自己置可见
         if _desktop_preferences.get("visible", True) is not False:
-            _request_desktop_panel(image, activate=False)
+            _request_desktop_panel(activate=False)
 
     _tray_icon.run(setup=_tray_setup)
 
@@ -3635,6 +3575,18 @@ def _port_in_use(port):
 
 
 def main():
+    parser = argparse.ArgumentParser(description="直播遥控电脑服务")
+    parser.add_argument("--headless", action="store_true", help="不显示托盘")
+    parser.add_argument("--resume-paused", nargs=2, metavar=("MID", "MS"),
+                        help="恢复指定歌曲及毫秒位置，不自动播放")
+    options = parser.parse_args()
+    if options.resume_paused:
+        try:
+            position = int(options.resume_paused[1])
+        except ValueError:
+            parser.error("暂停位置必须是整数毫秒")
+    if not options.headless:
+        app_icon.set_taskbar_identity()
     if _port_in_use(config.PORT):
         try:
             ctypes.windll.user32.MessageBoxW(
@@ -3647,8 +3599,8 @@ def main():
         return
 
     _restore_persist()   # 先恢复上次的场景/静音记录/演唱音量,再起各子系统
-    STATE["studio_connected"] = open_midi()
-    # 说明:Studio One 的 Mackie 不回传静音状态,故不用回读,改为"纯记录 + 归位"。
+    for message in _midi.reconnect(current_settings()):
+        print(f"[MIDI] {message}")
     # 注意:不要在主线程调 get_qq_volume()——pycaw 的 COM 会和主线程托盘冲突导致崩溃。
     # bgm_vol 改由 _start_bgm_vol_poller() 后台线程周期回读(走 pycaw 专线程,不碰主线程 COM),
     # 首次连接也会异步读一次(见 ws_endpoint)。
@@ -3656,10 +3608,12 @@ def main():
     start_smtc_reader()   # winrt 子进程(歌名/进度 + 有方向传输控制),与主进程 COM 隔离
     library.start(STATE, _on_lib_change, _on_lib_import)  # 曲库监听(WeSing缓存→永久曲库,入库弹通知)
     start_player()        # 拉起 K歌播放器子进程(隐藏+暂停)
+    if options.resume_paused:
+        _resume_paused(options.resume_paused[0], position)
     _start_bgm_vol_poller()   # 周期回读 QQ音乐 音量 → 反向同步到手机(PC 上手动改音量也能同步)
     threading.Thread(target=_prewarm_qqmusic, daemon=True).start()  # 预热 QQ 导入(消除首开扫描窗几秒卡顿)
     try:
-        _pycaw_exec.submit(_resolve_qq_sessions)   # 后台预热会话缓存:让首次播放/暂停渐变不必现场枚举
+        _pycaw_exec.submit(_qq_vols_cached)   # 后台预热会话缓存:让首次播放/暂停渐变不必现场枚举
     except Exception:
         pass
 
@@ -3668,14 +3622,13 @@ def main():
     print("=" * 50)
     print("  直播遥控 · 电脑后台服务已启动")
     print(f"  手机 App / 网页填:   {ip}:{config.PORT}")
-    print(f"  Studio One MIDI:     {'已连接' if STATE['studio_connected'] else '未连接(检查 loopMIDI)'}")
-    print("  单击右下角托盘图标打开主窗口，右键可隐藏主窗口或退出。")
+    print(f"  Studio One MIDI:     {'已连接' if STATE['studio_connected'] else '未连接或已禁用，可在托盘设置中重连'}")
+    print("  单击右下角托盘图标打开主窗口，右键可设置音频、显隐控制台或退出。")
     print("=" * 50)
 
     # --headless:无托盘,uvicorn 跑主线程阻塞。供无界面/自动化测试(pystray 需交互桌面,
     # 分离进程里 icon.run() 会立即返回致主线程结束、服务随之退出;headless 绕开)。
-    headless = "--headless" in sys.argv
-    if headless:
+    if options.headless:
         # 服务器仍跑后台线程(与正常路径一致,避免主线程 uvicorn 与 COM/pycaw 冲突段错误),
         # 主线程仅阻塞等待(替代托盘)。供无界面/自动化测试。
         print("[headless] 无托盘模式,服务后台线程运行(Ctrl+C 退出)", flush=True)

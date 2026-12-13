@@ -258,7 +258,7 @@ class DesktopPanelWindow:
     """常驻 Tk 窗口，所有操作由现有 UI 线程执行。"""
 
     def __init__(self, master, *, url, invoke, read_state, preferences, save_preferences,
-                 on_visibility, icon=None):
+                 on_visibility):
         from desktop_dpi import desktop_dpi_scale
         from desktop_panel import DesktopPanelView
 
@@ -305,11 +305,6 @@ class DesktopPanelWindow:
         self._window.geometry(f"{self._px(_PANEL_WIDTH)}x{self._px(_PANEL_HEIGHT)}")
         self._window.resizable(False, False)
         self._window.attributes("-topmost", self._preferences["pinned"])
-        if icon is not None:
-            from PIL import ImageTk
-
-            self._icon = ImageTk.PhotoImage(icon, master=self._window)
-            self._window.iconphoto(False, self._icon)
         self._native = None
         if sys.platform == "win32":
             try:

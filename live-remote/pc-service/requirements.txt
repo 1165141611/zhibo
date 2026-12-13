@@ -1,6 +1,7 @@
 fastapi
 uvicorn[standard]
-pycaw
+pycaw>=20251023
+pywin32
 comtypes
 psutil
 pystray
@@ -11,7 +12,11 @@ winrt-Windows.Foundation
 imageio-ffmpeg          # 手机/QQ导入:解码音频→PCM(自带 ffmpeg 二进制)
 qrcode                  # 扫描窗口「扫码连接」:生成无线 ADB 配对二维码(pillow 已有)
 qqmusic-api-python      # QQ音乐导入:登录态 API 搜索 + 取明文伴奏/原唱/逐字歌词(qqmusic_import.py);niquests 随它装
-# 另需 karaoke-player 的 numpy/sounddevice/PySide6/audiotsm(同一解释器,见 config 注释)
+# 托管播放器、WASAPI 设备枚举与试听使用同一解释器
+numpy
+sounddevice>=0.5.5
+PySide6
+audiotsm
 #
 # 可选(QQ音乐 无官方伴奏 stem 的歌,人声分离出伴奏;qqmusic_import.separate_accompaniment):
 #   有 NVIDIA GPU 装 CUDA 版:pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu124

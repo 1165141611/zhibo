@@ -16,6 +16,7 @@ PC 播伴奏、自己当时钟 → 逐字高亮滚动歌词 + 原唱音高提示
   ↑↓拖动 鼠标拖动窗口
   Esc   退出
 """
+import argparse
 import sys
 import os
 import json
@@ -28,29 +29,59 @@ from collections import OrderedDict
 from itertools import accumulate, pairwise
 
 import numpy as np
-import sounddevice as sd
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from assets import Song, SAMPLE_RATE, load_pcm
+from assets import Song, load_pcm
+import app_icon
 from audio_engine import AudioEngine
 from green_screen_style import DEFAULT_GREEN_SCREEN_STYLE
 from smtc_publisher import SmtcPublisher
 
 # ------------------------------------------------ 配置
-# 输出设备:None=系统默认;或填设备索引(见 audio_test.py --list)。--device N 可覆盖。
-OUTPUT_DEVICE = None
-
 # 歌曲来源:优先永久曲库(pc-service 入库),回退 WeSing 缓存。IPC `load <mid>` 载入任意歌。
 LIB_DIR = r"D:\KaraokeLibrary"
 RES_DIR = r"D:\WeSingCache\WeSingDL\Res"
-MID = "0039DPnd48clp5"        # 启动默认曲(吉姆餐厅);服务模式下 pc-service 会 IPC 载别的歌
+MID = "0039DPnd48clp5"        # 仅独立 Demo 使用。托管模式可直接启动空曲库。
 
 
-def song_dir_for(mid):
+def song_dir_for(mid, library_dir=LIB_DIR, res_dir=RES_DIR):
     """给定 mid 返回它所在的目录:曲库优先,回退 Res。"""
-    if os.path.isdir(os.path.join(LIB_DIR, mid)):
-        return LIB_DIR
-    return RES_DIR
+    if os.path.isdir(os.path.join(library_dir, mid)):
+        return library_dir
+    return res_dir
+
+
+class _IdleSong:
+    mid = title = artist = ""
+    notes = lines = ()
+    _empty = np.empty((0, 2), np.float32)
+
+    def accompany(self):
+        return self._empty
+
+    def duration_ms(self):
+        return 0
+
+
+def _prepare_song(arg, options, engine):
+    """在管道读取线程完成解码与设备切换，保证后续 key、play 等指令仍按序生效。"""
+    if arg.startswith("{"):
+        request = json.loads(arg)
+        mid, output_name, device = request["mid"], request["output_name"], None
+        if output_name is not None and not isinstance(output_name, str):
+            raise ValueError("无效的输出设备名")
+    else:
+        mid, output_name, device = arg, options.output_name, options.device
+    if not isinstance(mid, str) or mid in ("", ".", "..") or os.path.basename(mid) != mid:
+        raise ValueError("无效的歌曲 ID")
+    try:
+        song = Song(song_dir_for(mid, options.library_dir, options.res_dir), mid)
+        if not len(song.accompany()):
+            raise ValueError("伴奏文件为空")
+    except FileNotFoundError as exc:
+        raise ValueError("找不到歌曲文件，请检查曲库目录或重新导入") from exc
+    engine.prepare_output(output_name, device)
+    return song
 
 
 class _NoSmtc:
@@ -65,6 +96,8 @@ class _NoSmtc:
 class _Ctl(QtCore.QObject):
     """服务模式下的控制桥:后台线程读 stdin 的指令,经信号回到 GUI 线程执行。"""
     cmd = QtCore.Signal(str)
+    reset = QtCore.Signal()
+    loaded = QtCore.Signal(object, str)
 
 
 def _viewer_title(t: str) -> str:
@@ -112,6 +145,7 @@ class _PitchNoteIndex:
 
 
 class KaraokeWindow(QtWidgets.QWidget):
+    vocal_loaded = QtCore.Signal(object, object)
     BG_MODES = ["transparent", "chroma", "dark"]
     # 歌词字体循环(Q 键切换,pc-service 缓存):(显示名, 字体族, 是否加粗)。
     # bold=False 的是字体名已含字重(Black/Medium)的,不再叠加粗——与选字时的示例一致。
@@ -127,11 +161,14 @@ class KaraokeWindow(QtWidgets.QWidget):
     MARQUEE_SPEED = 45          # 顶端歌单滚动速度(像素/秒)
     SETLIST_TILE_LIMIT = 32     # 大曲库只驻留当前窗口附近用过的歌名字图
 
-    def __init__(self, song: Song, publish_smtc=True, service_mode=False):
+    def __init__(self, song: Song, publish_smtc=True, service_mode=False, *,
+                 output_name="", device=None):
         super().__init__()
         style = DEFAULT_GREEN_SCREEN_STYLE
         self.song = song
         self.service_mode = service_mode            # 由服务器托管时:Esc=隐藏而非退出
+        self.audio_error = ""
+        self.vocal_loaded.connect(self._finish_vocal)
         self.accompany = song.accompany()          # 伴奏(key=0)
         self.kongsinger = None                      # 原唱,懒加载
         self._loading_vocal = False                 # 原唱是否正在后台线程加载(防重入 + GUI 不冻)
@@ -204,7 +241,8 @@ class KaraokeWindow(QtWidgets.QWidget):
         self._make_line_pixmap([("预热", fm.horizontalAdvance("预热"))],
                                self.font_big, QtGui.QColor(0, 0, 0), 1)
 
-        self.engine = AudioEngine(self.accompany, device=OUTPUT_DEVICE)
+        self.engine = AudioEngine(self.accompany, device=device, output_name=output_name,
+                                  start_stream=not service_mode)
 
         # 发布 SMTC 会话(可选)。被 pc-service 托管时关掉,避免与其 smtc_helper 读会话打架。
         self.smtc = SmtcPublisher() if publish_smtc else _NoSmtc()
@@ -1031,7 +1069,7 @@ class KaraokeWindow(QtWidgets.QWidget):
     def keyPressEvent(self, e):
         k = e.key()
         if k == QtCore.Qt.Key_Space:
-            self.engine.toggle()
+            self.set_playing(not self.engine.is_playing())
         elif k == QtCore.Qt.Key_Left:
             self.engine.seek_ms(-5000)
         elif k == QtCore.Qt.Key_Right:
@@ -1070,7 +1108,7 @@ class KaraokeWindow(QtWidgets.QWidget):
         原唱首次使用需解码整段 PCM——放到**后台线程**做,绝不阻塞 GUI 线程
         (否则连续点"音源"会把窗口冻死)。加载完成后再切引擎缓冲(engine 自带锁,跨线程安全)。"""
         want = bool(want)
-        if want == self.use_vocal:
+        if not self.song.mid or want == self.use_vocal:
             return
         self.use_vocal = want
         if not want:
@@ -1083,23 +1121,30 @@ class KaraokeWindow(QtWidgets.QWidget):
             return                                       # 后台已在加载,等它完成
         self._loading_vocal = True
         self.status_text = "加载原唱中…"
-        path = self.song.kongsinger_path
+        song = self.song
 
         def _work():
             buf = None
             try:
-                buf = load_pcm(path)
+                buf = load_pcm(song.kongsinger_path)
             except Exception as e:
                 print("[VOCAL] 加载失败", e, flush=True)
-            self._loading_vocal = False
-            self.status_text = ""
-            if buf is None:
-                return
-            self.kongsinger = buf
-            if self.use_vocal:            # 加载期间没被切回伴奏,才真正应用(engine 内部有锁)
-                self.engine.swap_buffer(buf)
+            self.vocal_loaded.emit(song, buf)
 
         threading.Thread(target=_work, daemon=True).start()
+
+    @QtCore.Slot(object, object)
+    def _finish_vocal(self, song, buf):
+        if song is not self.song:  # 换歌前启动的解码任务，不能把旧原唱写进新歌或新设备。
+            return
+        self._loading_vocal = False
+        self.status_text = ""
+        if buf is None:
+            self.use_vocal = False
+            return
+        self.kongsinger = buf
+        if self.use_vocal:
+            self.engine.swap_buffer(buf)
 
     def _toggle_vocal(self):
         self.set_vocal(not self.use_vocal)
@@ -1111,13 +1156,29 @@ class KaraokeWindow(QtWidgets.QWidget):
         self.semitone = semi
         self.engine.set_semitones(semi)   # 实时秒切
 
-    def load_song(self, mid):
-        """载入曲库(或Res)里的任意一首歌:换全部数据 + 引擎归位、清调、暂停。"""
-        try:
-            song = Song(song_dir_for(mid), mid)
-        except Exception as e:
-            print("[LOAD] 失败", mid, e, flush=True)
-            return False
+    def set_playing(self, playing):
+        if playing and (not self.song.mid or self.audio_error):
+            return  # 空曲库或上次载入失败时，后续 play 不能误播前一首。
+        self.engine.set_playing(playing)
+
+    def _audio_failed(self, error):
+        self.engine.set_playing(False)
+        self.audio_error = " ".join(str(error).splitlines())
+        print("AUDIO_ERROR " + self.audio_error, flush=True)
+
+    @QtCore.Slot()
+    def begin_load(self):
+        """先在 GUI 线程停旧歌，再允许工作线程重新枚举和打开声卡。"""
+        self.finish_load(_IdleSong(), "")
+
+    @QtCore.Slot(object, str)
+    def finish_load(self, song, error):
+        if error:
+            self._audio_failed(error)
+            return
+        self.audio_error = ""
+        self._loading_vocal = False
+        self.status_text = ""
         self.song = song
         self.accompany = song.accompany()
         self.kongsinger = None
@@ -1134,11 +1195,13 @@ class KaraokeWindow(QtWidgets.QWidget):
         self._dot_y = None                   # 换歌:音高游标复位(下次绘制吸附到目标)
         self.engine.load(self.accompany)     # 换源、归位到0、清调、暂停
         self.smtc.set_song(song.title, song.artist, song.duration_ms() / 1000)
-        print("[LOAD]", mid, song.title, "-", song.artist, flush=True)
-        return True
+        if song.mid:
+            print("[LOAD]", song.mid, song.title, "-", song.artist, flush=True)
 
     def _smtc_tick(self):
         """定时同步:SMTC(若启用)+ 服务模式下把播放状态/进度上报给 pc-service(stdout)。"""
+        if self.engine.playing and not self.engine.output_active():
+            self._audio_failed("伴奏输出已断开，请在托盘设置中检查设备，再按播放重试当前歌曲")
         self.smtc.set_playing(self.engine.playing)
         self.smtc.update_position(self.engine.current_ms() / 1000)
         if self.engine.playing:      # 隐藏时也追踪:开唱后再显示窗口不会闪一帧空白
@@ -1149,6 +1212,7 @@ class KaraokeWindow(QtWidgets.QWidget):
             st = {"pos": round(self.engine.current_ms()),
                   "dur": round(self.song.duration_ms()),
                   "playing": bool(self.engine.playing),
+                  "audio_error": self.audio_error,
                   "key": self.semitone, "vocal": self.use_vocal,
                   "vol": self.engine.volume_pct, "pitch": self.show_pitch,
                   "font": self.font_idx,
@@ -1286,7 +1350,6 @@ class KaraokeWindow(QtWidgets.QWidget):
 
 
 def main():
-    global OUTPUT_DEVICE
     # 关键:强制 stdout/stdin 用 UTF-8。被 pc-service 托管时,STATE/VIS 及启动打印含中文歌名,
     # Windows 下子进程默认 GBK(cp936)→ 父进程按 UTF-8 读会在第一行中文就 UnicodeDecodeError 崩掉
     # 读取线程,随后 stdout 管道写满、本进程 flush 阻塞 GUI 线程 → 对指令完全无响应(点歌不弹播放器)。
@@ -1298,22 +1361,31 @@ def main():
     # GIL 切换间隔调小(默认5ms):GUI 线程绘制/stdout 上报期间,让 sounddevice 的
     # Python 音频回调更快抢到 GIL,减小回调抖动(欠载=吱吱声)
     sys.setswitchinterval(0.002)
-    argv = sys.argv
-    if "--device" in argv:
-        OUTPUT_DEVICE = int(argv[argv.index("--device") + 1])
-    hidden = "--hidden" in argv     # 隐藏启动(由服务器托管,靠托盘/HWND 显示)
-    paused = "--paused" in argv     # 不自动播放
-    no_smtc = "--no-smtc" in argv   # 关闭 SMTC 发布(避免与 pc-service 打架)
-    default_dir = song_dir_for(MID)
-    if not os.path.exists(os.path.join(default_dir, MID)):
-        print("找不到默认歌曲:", os.path.join(default_dir, MID))
-        return
-    app = QtWidgets.QApplication(sys.argv)
-    song = Song(default_dir, MID)
-    print("载入:", song.title, "-", song.artist,
-          "| 行", len(song.lines), "音符", len(song.notes))
-    win = KaraokeWindow(song, publish_smtc=not no_smtc, service_mode=hidden)
-    if hidden:
+    parser = argparse.ArgumentParser()
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--device", type=int)
+    output.add_argument("--output-name", default="")
+    output.add_argument("--auto-output", dest="output_name", action="store_const", const=None)
+    parser.add_argument("--library-dir", default=LIB_DIR)
+    parser.add_argument("--res-dir", default=RES_DIR)
+    parser.add_argument("--hidden", action="store_true")
+    parser.add_argument("--paused", action="store_true")
+    parser.add_argument("--no-smtc", action="store_true")
+    options, qt_args = parser.parse_known_args()
+    app_icon.set_taskbar_identity()
+    app = QtWidgets.QApplication([sys.argv[0], *qt_args])
+    app_icon.set_qt_icon(app)
+    if options.hidden:
+        song = _IdleSong()
+    else:
+        default_dir = song_dir_for(MID, options.library_dir, options.res_dir)
+        if not os.path.exists(os.path.join(default_dir, MID)):
+            print("找不到默认歌曲:", os.path.join(default_dir, MID))
+            return
+        song = Song(default_dir, MID)
+    win = KaraokeWindow(song, publish_smtc=not options.no_smtc, service_mode=options.hidden,
+                        output_name=options.output_name, device=options.device)
+    if options.hidden:
         # 服务模式:不预建窗口——原生 HWND 只在 show 时由 Qt 创建、hide 后销毁
         # (见 _hide_and_release):这种逐像素 alpha 分层窗口只要存在(即使隐藏),
         # ToDesk 远程会话里光标一动 DWM 就多合成一次 → 远程鼠标严重拖影。
@@ -1330,18 +1402,17 @@ def main():
                 win.show_lyrics()
             elif c == "toggle":
                 win.toggle_lyrics()
-            # 载歌
-            elif c == "load" and arg:
-                win.load_song(arg)
             # 播放控制
             elif c == "play":
-                win.engine.set_playing(True)
+                win.set_playing(True)
             elif c == "pause":
-                win.engine.set_playing(False)
+                win.set_playing(False)
             elif c == "playpause":
-                win.engine.set_playing(not win.engine.is_playing())
+                win.set_playing(not win.engine.is_playing())
             elif c == "seek" and arg is not None:
                 win.engine.seek_to_ms(int(arg))
+                if win.engine.current_ms() > 0:
+                    win._ever_played = True
             # 升降调
             elif c == "key" and arg is not None:
                 win._change_key(int(arg))          # 绝对半音
@@ -1416,15 +1487,30 @@ def main():
                 win._title_card = None          # 重建标题卡
             # 父进程(pc-service)退出/崩溃 → stdin 关闭,本播放器自退,避免成为关不掉的孤儿
             elif c == "__quit__":
-                QtWidgets.QApplication.quit()
+                try:
+                    win.engine.close()
+                finally:
+                    QtWidgets.QApplication.quit()
 
         ctl = _Ctl()
         ctl.cmd.connect(on_cmd)
+        ctl.reset.connect(win.begin_load, QtCore.Qt.ConnectionType.BlockingQueuedConnection)
+        ctl.loaded.connect(win.finish_load)
 
         def _stdin_reader():
             for line in sys.stdin:
                 s = line.strip()
-                if s:
+                if s and s.split(None, 1)[0] == "load":
+                    # 只有本工作线程等待 GUI 归位。耗时的 PCM 解码、声卡重枚举都不占 GUI。
+                    ctl.reset.emit()
+                    try:
+                        song = _prepare_song(s[4:].strip(), options, win.engine)
+                    except Exception as exc:
+                        ctl.loaded.emit(None, str(exc) or "载入歌曲失败")
+                    else:
+                        ctl.loaded.emit(song, "")
+                        del song
+                elif s:
                     ctl.cmd.emit(s)     # 跨线程 → 排队到 GUI 线程执行
             # 循环结束 = stdin EOF = 托管本进程的 pc-service 已退出(正常关会先 terminate 我们,
             # 走到这里通常是服务端异常崩溃)。服务模式下窗口禁用了手动关闭,若不自退就成了
@@ -1436,7 +1522,7 @@ def main():
         threading.Thread(target=_stdin_reader, daemon=True).start()
     else:
         win.show()
-    if not paused:
+    if not options.paused and not options.hidden:
         win.engine.toggle()     # 自动开始播放
     sys.exit(app.exec())
 

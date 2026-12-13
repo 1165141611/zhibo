@@ -27,10 +27,10 @@ class MIDIOUTCAPS(ctypes.Structure):
 
 
 _winmm.midiOutGetNumDevs.restype = wintypes.UINT
-_winmm.midiOutGetDevCapsW.argtypes = [ctypes.c_uint, ctypes.POINTER(MIDIOUTCAPS), wintypes.UINT]
+_winmm.midiOutGetDevCapsW.argtypes = [ctypes.c_size_t, ctypes.POINTER(MIDIOUTCAPS), wintypes.UINT]
 _winmm.midiOutGetDevCapsW.restype = wintypes.UINT
 _winmm.midiOutOpen.argtypes = [ctypes.POINTER(wintypes.HANDLE), wintypes.UINT,
-                               wintypes.DWORD, wintypes.DWORD, wintypes.DWORD]
+                               ctypes.c_size_t, ctypes.c_size_t, wintypes.DWORD]
 _winmm.midiOutOpen.restype = wintypes.UINT
 _winmm.midiOutShortMsg.argtypes = [wintypes.HANDLE, wintypes.DWORD]
 _winmm.midiOutShortMsg.restype = wintypes.UINT
@@ -38,15 +38,34 @@ _winmm.midiOutClose.argtypes = [wintypes.HANDLE]
 _winmm.midiOutClose.restype = wintypes.UINT
 
 
+def _device_name(device, get_caps, caps_type):
+    # WinMM 允许用设备编号或已打开的句柄查询，后者可检查枚举后发生的热插拔。
+    caps = caps_type()
+    if get_caps(device, ctypes.byref(caps), ctypes.sizeof(caps)) == 0:
+        return caps.szPname
+    return None
+
+
+def _devices(count, get_caps, caps_type):
+    """保留原始编号，跳过枚举失败的设备时不能让后面的端口错位。"""
+    for i in range(count):
+        name = _device_name(i, get_caps, caps_type)
+        if name:
+            yield i, name
+
+
+def _unique_device(devices, name):
+    # WinMM 只给 31 个字符，长设备名称截断后可能重名，不能随便挑第一个。
+    matches = [(i, label) for i, label in devices if name and label.casefold() == name.casefold()]
+    return matches[0] if len(matches) == 1 else (None, None)
+
+
+def _outputs():
+    return _devices(_winmm.midiOutGetNumDevs(), _winmm.midiOutGetDevCapsW, MIDIOUTCAPS)
+
+
 def list_output_names():
-    """返回所有 MIDI 输出设备名列表。"""
-    names = []
-    n = _winmm.midiOutGetNumDevs()
-    for i in range(n):
-        caps = MIDIOUTCAPS()
-        if _winmm.midiOutGetDevCapsW(i, ctypes.byref(caps), ctypes.sizeof(caps)) == 0:
-            names.append(caps.szPname)
-    return names
+    return [name for _, name in _outputs()]
 
 
 class MidiOut:
@@ -56,18 +75,14 @@ class MidiOut:
         self.handle = wintypes.HANDLE()
         self.device_id = None
 
-    def open_by_name(self, keyword):
-        """按名字(部分匹配,不区分大小写)打开端口。成功返回匹配到的名字,否则 None。"""
-        kw = keyword.lower()
-        n = _winmm.midiOutGetNumDevs()
-        for i in range(n):
-            caps = MIDIOUTCAPS()
-            if _winmm.midiOutGetDevCapsW(i, ctypes.byref(caps), ctypes.sizeof(caps)) != 0:
-                continue
-            if kw in caps.szPname.lower():
-                if _winmm.midiOutOpen(ctypes.byref(self.handle), i, 0, 0, 0) == 0:
-                    self.device_id = i
-                    return caps.szPname
+    def open_by_name(self, name):
+        """只连接完整名称一致且唯一的端口，不区分大小写。"""
+        i, label = _unique_device(_outputs(), name)
+        if i is not None and _winmm.midiOutOpen(ctypes.byref(self.handle), i, 0, 0, 0) == 0:
+            if _device_name(self.handle.value, _winmm.midiOutGetDevCapsW, MIDIOUTCAPS) == label:
+                self.device_id = i
+                return label
+            self.close()
         return None
 
     def _short(self, status, data1, data2):
@@ -110,13 +125,24 @@ class MIDIINCAPS(ctypes.Structure):
 
 
 _winmm.midiInGetNumDevs.restype = wintypes.UINT
-_winmm.midiInGetDevCapsW.argtypes = [ctypes.c_uint, ctypes.POINTER(MIDIINCAPS), wintypes.UINT]
+_winmm.midiInGetDevCapsW.argtypes = [ctypes.c_size_t, ctypes.POINTER(MIDIINCAPS), wintypes.UINT]
 _winmm.midiInGetDevCapsW.restype = wintypes.UINT
 _MIDIIN_CB = ctypes.WINFUNCTYPE(None, ctypes.c_void_p, wintypes.UINT,
-                                ctypes.c_ulonglong, ctypes.c_ulonglong, ctypes.c_ulonglong)
+                                ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t)
 _winmm.midiInOpen.argtypes = [ctypes.POINTER(wintypes.HANDLE), wintypes.UINT,
                               _MIDIIN_CB, ctypes.c_void_p, wintypes.DWORD]
 _winmm.midiInOpen.restype = wintypes.UINT
+for _fn in (_winmm.midiInStart, _winmm.midiInStop, _winmm.midiInClose):
+    _fn.argtypes = [wintypes.HANDLE]
+    _fn.restype = wintypes.UINT
+
+
+def _inputs():
+    return _devices(_winmm.midiInGetNumDevs(), _winmm.midiInGetDevCapsW, MIDIINCAPS)
+
+
+def list_input_names():
+    return [name for _, name in _inputs()]
 
 
 class MidiIn:
@@ -126,21 +152,22 @@ class MidiIn:
         self.handle = wintypes.HANDLE()
         self._cb = None  # 必须保留引用,否则回调被 GC
 
-    def open_by_name(self, keyword, on_message):
-        kw = keyword.lower()
-        for i in range(_winmm.midiInGetNumDevs()):
-            caps = MIDIINCAPS()
-            if _winmm.midiInGetDevCapsW(i, ctypes.byref(caps), ctypes.sizeof(caps)) != 0:
-                continue
-            if kw in caps.szPname.lower():
-                def _proc(h, msg, inst, p1, p2, _cb=on_message):
-                    if msg == MIM_DATA:
-                        _cb(p1 & 0xFF, (p1 >> 8) & 0xFF, (p1 >> 16) & 0xFF)
-                self._cb = _MIDIIN_CB(_proc)
-                if _winmm.midiInOpen(ctypes.byref(self.handle), i, self._cb, None,
-                                     CALLBACK_FUNCTION) == 0:
-                    _winmm.midiInStart(self.handle)
-                    return caps.szPname
+    def open_by_name(self, name, on_message):
+        i, label = _unique_device(_inputs(), name)
+        if i is None:
+            return None
+
+        def _proc(h, msg, inst, p1, p2):
+            if msg == MIM_DATA:
+                on_message(p1 & 0xFF, (p1 >> 8) & 0xFF, (p1 >> 16) & 0xFF)
+
+        self._cb = _MIDIIN_CB(_proc)
+        if _winmm.midiInOpen(ctypes.byref(self.handle), i, self._cb, None, CALLBACK_FUNCTION) == 0:
+            if (_device_name(self.handle.value, _winmm.midiInGetDevCapsW, MIDIINCAPS) == label
+                    and _winmm.midiInStart(self.handle) == 0):
+                return label
+            self.close()
+        self._cb = None
         return None
 
     def close(self):
@@ -148,3 +175,4 @@ class MidiIn:
             _winmm.midiInStop(self.handle)
             _winmm.midiInClose(self.handle)
             self.handle = wintypes.HANDLE()
+            self._cb = None

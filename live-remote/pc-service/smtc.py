@@ -12,12 +12,9 @@
     现按 source_app_user_model_id 含 hint(config.QQMUSIC_SMTC_HINT)从**所有**会话里锁定 QQ音乐。
   - **有方向控制**:用会话自己的 try_play/try_pause 而非无方向的全局媒体键,
     彻底消除"方向反打"(媒体键无方向,状态一旦漂移就越点越乱)。
-  - 锁不到 QQ音乐 会话时退回 current session(保底,行为不劣于老版)。
+  - QQ音乐 退出后清空曲目信息，忽略传输指令，避免误控浏览器或其他播放器。
 """
 import time as _time
-
-from winrt.windows.media.control import (
-    GlobalSystemMediaTransportControlsSessionManager as MediaManager)
 
 # GlobalSystemMediaTransportControlsSessionPlaybackStatus:
 #   0=Closed 1=Opened 2=Changing 3=Stopped 4=Playing 5=Paused
@@ -51,33 +48,24 @@ _HINT = "qqmusic"
 def set_hint(hint):
     """由子进程注入 config 里配置的匹配片段(小写化)。"""
     global _HINT
-    if hint:
-        _HINT = str(hint).lower()
+    _HINT = str(hint or "").strip().lower()
 
 
 async def _qq_session(mgr):
-    """在所有媒体会话里按 AUMID 锁定 QQ音乐;找不到则退回系统当前会话(保底)。"""
-    try:
-        sessions = list(mgr.get_sessions())
-    except Exception:
-        sessions = []
-    for s in sessions:
+    """只操作 AUMID 匹配的会话。枚举异常留给调用方处理，避免把临时错误当作退出。"""
+    for s in mgr.get_sessions():
         try:
             aumid = (s.source_app_user_model_id or "").lower()
         except Exception:
-            aumid = ""
+            continue
         if _HINT and _HINT in aumid:
             return s
-    try:
-        return mgr.get_current_session()
-    except Exception:
-        return None
+    return None
 
 
-async def list_aumids():
+def list_aumids(mgr):
     """列出当前所有媒体会话的 AUMID(诊断用:帮作者确认 QQMUSIC_SMTC_HINT 该填什么)。"""
     try:
-        mgr = await MediaManager.request_async()
         out = []
         for s in mgr.get_sessions():
             try:
@@ -93,15 +81,22 @@ async def get_manager():
     """请求一次 SMTC 会话管理器。**由调用方(smtc_helper)缓存复用**——绝不能每帧 request_async:
     它会重新枚举整个 SMTC 基础设施,配合每帧新建 asyncio 事件循环,会让 winrt 线程池膨胀到数百线程、
     反复 churn,拖垮系统调度器 → 全桌面 UI 卡顿(用户态 CPU 却不高)。见 smtc_helper 的常驻循环。"""
+    from winrt.windows.media.control import (
+        GlobalSystemMediaTransportControlsSessionManager as MediaManager)
+
     return await MediaManager.request_async()
 
 
 async def snapshot(mgr):
-    """返回 QQ音乐 会话快照 dict,无会话返回 None。mgr 由调用方缓存复用(不要每帧 request_async)。"""
+    """无会话时明确清空旧曲目，读取异常则返回 None 让子进程重取管理器。"""
     try:
         s = await _qq_session(mgr)
         if s is None:
-            return None
+            _last.update(pos=None, at=0.0, playing=False)
+            return {
+                "bgm_title": "", "bgm_artist": "", "bgm_pos": 0,
+                "bgm_dur": 0, "bgm_playing": False,
+            }
         tl = s.get_timeline_properties()
         info = s.get_playback_info()
         pos = round(tl.position.total_seconds(), 1)
@@ -137,17 +132,15 @@ async def control(mgr, action):
         if s is None:
             return False
         if action == "play":
-            await s.try_play_async()
-        elif action == "pause":
-            await s.try_pause_async()
-        elif action == "next":
-            await s.try_skip_next_async()
-        elif action == "prev":
-            await s.try_skip_previous_async()
-        elif action == "toggle":
-            await s.try_toggle_play_pause_async()
-        else:
-            return False
-        return True
+            return await s.try_play_async()
+        if action == "pause":
+            return await s.try_pause_async()
+        if action == "next":
+            return await s.try_skip_next_async()
+        if action == "prev":
+            return await s.try_skip_previous_async()
+        if action == "toggle":
+            return await s.try_toggle_play_pause_async()
+        return False
     except Exception:
         return False

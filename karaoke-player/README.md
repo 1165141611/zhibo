@@ -6,7 +6,7 @@
 
 ---
 
-## 现状(2026-07-28)
+## 现状（2026-12-13）
 
 **已整合进直播系统、多曲可用**:由 pc-service 托管为绿幕字幕源(见 [../live-remote/README.md](../live-remote/README.md)),
 手机 App / 曲库管理页远程控制。核心四件套 + 一批直播打磨功能都已落地:
@@ -20,7 +20,7 @@
 | 干净伴奏 | 破解 WeSing 的加密PCM(静态256字节XOR) |
 | 升降调 | 实时时域 WSOLA(秒切、无杂音、音量不损) |
 | 伴奏/原唱切换 | 两条 PCM 缓冲切换 |
-| 多曲/曲库 | pc-service 曲库导入器 + IPC `load <mid>`;Windows 主窗口打开曲库管理(勾选/编辑/播放/搜索) |
+| 多曲/曲库 | pc-service 曲库导入器 + IPC `load`;Windows 主窗口打开曲库管理(勾选/编辑/播放/搜索) |
 | 直播画面 | 自渲染绿底 + 黑描边 → 绿幕抠图;**竖屏 3:4 窗 720×960** |
 | 字体 | `Q` 键循环 7 款(雅黑/黑体/思源黑/思源宋/楷体…),缓存 |
 | 顶端歌单 | 曲库勾选的歌 → 顶端**水平居中带**横向滚动字幕;`O` 显隐、**鼠标竖直拖动**(仅纵向,上不越顶下不压歌词)/`Ctrl+↑↓` 移位;**字号/描边宽/描边色/左右边距**(=居中带宽度)可调,缓存 |
@@ -52,7 +52,7 @@
 1. **歌词 QRC** —— hex 文本 → 三重魔改DES(ECB, key=`!@#)(*$%123ZXC!@!@#)(NHL`)→ zlib。
    实现见 `tripledes.py` + `qmc1.py`(移植自开源 LDDC 项目)。标准 3DES 解不了。
 2. **音频 PCM** —— **静态 256 字节重复 XOR**(所有歌、伴奏和原唱共用同一密钥)。
-   密钥存 `wesing_pcm_key.py`。解密 = `raw XOR tile(key,256)` 再当 int16 立体声。
+   密钥存 `wesing_pcm_key.py`。原始缓冲按 256 字节分组，与密钥逐组异或后按 int16 立体声读取。
    > 破解经过:字节熵 7.998 看似强加密,但"最长连续相同块 run=1"排除了块加密(AES/SM4 的
    > ECB 静音段会有长串相同块);自相关在 256/512/1024 显著、44100 处随机 → 周期 256 的 XOR;
    > 从歌曲开头静音段直接读出密钥。验证:解密后前 1 秒精确静音、整轨 RMS 0.2 = 真音乐。
@@ -101,10 +101,12 @@ PC 版对用户自传/部分歌下不了伴奏;手机版能下。安卓(adb 可�
 |---|---|
 | `player.py` | 主程序:PySide6 无边框窗 + 逐字歌词/音高条/KTV引导圆点渲染 + 热键。**顶部写死当前歌配置**。 |
 | `green_screen_style.py` | 礼物、歌单和歌词的 12 项默认样式。播放器启动与 Windows 样式工具的恢复默认使用同一套值。 |
+| `audio_output.py` | 列出 Windows WASAPI 播放设备，按完整名称解析本次索引，伴奏和试听共用。 |
+| `app_icon.py` | 托盘、Tk 窗口和 Qt 歌词窗口共用的多尺寸图标和 Windows 任务栏标识。歌词窗口隐藏、重建后沿用应用图标。 |
 | `audio_engine.py` | 实时音频引擎:后台生产者线程做**连续流式 WSOLA 变调**喂队列,sd 回调只取。 |
 | `assets.py` | 数据加载:QRC 歌词解码、`.note`/`.oke` 音高解析、加密PCM 解密加载(`load_pcm`)。 |
 | `mobile_convert.py` | **手机版资源 → PC 四件套**转换器(子进程 CLI):tkm(QMCv1)→m4a→XOR-PCM、oke→note、qrc 拷贝、伴奏/原唱自动判。 |
-| `preview_play.py` | 扫描导入窗「▶试听」用的**轻量预览播放器**(子进程):sounddevice 系统默认输出播伴奏(音量压低)+ Tk 纯文本歌词窗(当前行高亮、←→步退进5s、Esc退出)。 |
+| `preview_play.py` | 扫描导入窗「▶试听」用的**轻量预览播放器**(子进程):使用托盘内配置的试听输出和音量+ Tk 纯文本歌词窗(当前行高亮、←→步退进5s、Esc退出)。 |
 | `segment_pitch.py` | **分段变调工具**(离线 CLI,2026-08-14):把曲库某歌**指定时间段**升/降调,生成新曲目入库、原曲不动(典型:副歌太高单独降全音、主歌保持原调)。`analyze` 打印逐句时间轴+音高辅助挑边界;`build` 用 stftpitchshift 相位声码器(输出**严格等长**,歌词/音准时间轴零漂移)移调、段边界放唱句间隙、1.2s 等功率交叉淡化衔接、RMS 响度补偿(限峰按 99.99 分位,防声码器个别相位尖峰把整段增益卡低 1~2dB);伴奏/原唱两轨同处理,`.note` 段内音高同步移调。入库带 `named:true` 防启动迁移改标题;**生成后须重启 pc-service**(清单 library.json 启动载入,服务运行中外部改动会被内存覆盖)。**标记约定**:歌名尾缀方括号(如「再也不会去丽江[副歌-2]」)——托盘/手机列表可见标记,播放器绿幕(开头标题卡+顶端滚动歌单)经 `player._viewer_title` **剥掉结尾方括号**不给观众展示(只剥结尾防误伤真带括号歌名);**不禁整首升降调**(实时 WSOLA 叠加在烘焙音频上,整体升降不破坏衔接)。清单/meta 记 `source_mid`/`pitch_segments`/`pitch_fade` 留档,微调过渡点时删目录按参数重跑即可复现。首例:「再也不会去丽江[副歌-2]」三段副歌各降全音。 |
 | `tripledes.py` / `qmc1.py` | QRC 的魔改 DES 解密(被 assets 引用)。 |
 | `wesing_pcm_key.py` | 伴奏/原唱 PCM 的静态 256 字节 XOR 密钥(**= 手机 tkm 的 QMCv1 KEY256,同一张表**)。 |
@@ -202,10 +204,11 @@ PC 版对用户自传/部分歌下不了伴奏;手机版能下。安卓(adb 可�
   可见时 `_smtc_tick` 持续记录)，`show_lyrics()` 在重建 HWND 前应用保存的位置，避免首帧在默认位置曝光。位置随
   `STATE` 的 `win_x/win_y` 上报,pc-service 存 `state_cache.json`,拉起播放器时用 `pos x y` 下发恢复
   (服务重启也记得)。
-- **音频输出走声卡 ROUTIST 的 `PLAYBACK 1/2`**(=用户 BGM 那条路由;独立跑时 `--device 27`,但**索引不稳**——接相机/ToDesk 虚拟音频会挤动枚举顺序,pc-service 托管时改**按名解析** `PLAYBACK 1/2`,27 仅回退)。
-  **不能**走默认的 `PLAYBACK 3/4`(那是麦克风监听通道,会回授炸麦)。
-- **低内存**:机器 RAM 紧张(WeSing+StudioOne+QQ音乐全开时连 59MB 分配都失败),避免整首一次性
-  分配大数组——流式处理正好也解决了这点。
+- **音频输出**由电脑端托盘「设置 → 声音输出」管理。自动模式优先匹配 `PLAYBACK 1/2 (ROUTIST R2)`，否则用系统默认。
+  R2 的 `PLAYBACK 3/4` 是原机的麦克风监听通道。自动和系统默认模式会拦截它，显式选择前请核对路由。
+  指定设备离线或重名时停止载歌并提示，修正后可重新按播放。WASAPI 共享模式支持系统采样率转换，PCM 和歌词时钟仍为 44.1 kHz。
+  切换输出在下一次载歌时生效。固定且仍连接的设备复用音频流，暂停时生产线程等待唤醒，避免轮询。
+- **解码内存**。载歌仍会将整首 PCM 转成双声道浮点数组。解密在输入缓冲上按 256 字节分组异或，末尾不足一组的字节单独处理，省去整首长度的密钥数组和解密副本。变调和重采样按块处理。
 - **绘制绝不能拖累音频回调(GIL)**(2026-07-13 修"显示绿幕窗时伴奏断续吱吱声,隐藏就消失"):
   sounddevice 的回调是 Python 函数,要抢 GIL;原来 `paintEvent` 每帧对每个字重建
   `QPainterPath.addText`(字形轮廓提取)+ 描边矢量填充,一帧 30ms+(实测 60fps 只跑出 30fps),
@@ -229,8 +232,7 @@ PC 版对用户自传/部分歌下不了伴奏;手机版能下。安卓(adb 可�
 - **GUI 线程绝不做整段 PCM 解码等重活**(2026-07-13 修):`set_vocal` 首次切原唱要解码整段 kongsinger
   PCM,原来在 GUI 线程同步跑,连点"音源"就把窗口冻死。现放**后台线程**加载,完成后 `engine.swap_buffer`
   (引擎自带锁,跨线程安全),`_loading_vocal` 防重入。绘制定时器随窗口显示启动、随隐藏停止。
-  同理 `load_song` 换歌的重解码若日后要提速,也只能后台做——但注意 pc-service 的 `load→show→play` 指令
-  靠单线程 FIFO 保序,换歌若改异步须自行处理"加载完再 play"的时序。
+  服务模式的 `load` 在管道线程完成 PCM 解码、设备刷新和切换，后续调式、播放与定位指令仍按顺序到达 GUI。
 - **隐藏期间必须销毁原生 HWND,不能只 `hide()`**(2026-07-14 修"服务器一开,ToDesk 远程鼠标
   严重拖影卡顿"):本窗口是 `WA_TranslucentBackground` 的**逐像素 alpha 分层窗口**,实测只要它的
   HWND 存在——哪怕 `SW_HIDE` 完全隐藏、0 重绘——ToDesk 被控端**光标每移动一次,dwm.exe 就多做
@@ -240,27 +242,30 @@ PC 版对用户自传/部分歌下不了伴奏;手机版能下。安卓(adb 可�
   (`_hide_and_release`)，窗口标题保持，Qt 对象和渲染状态可在下次重建时复用。直播伴侣按标题自动重挂。
   80 ms 内收到 `show` 或再次切换会取消隐藏并恢复绘制。`--hidden` 启动时不创建原生窗口。已验证:显隐循环
   HWND 正确生灭、重建窗口渲染正常、播放跨显隐不断、dwm 开销回到基线。
-- **暂停时生产者线程降频轮询**(2026-07-14):`_produce` 空转 sleep 从固定 4ms 改为
-  播放中 4ms / 暂停 50ms——服务托管下播放器 7×24 常驻,原来空闲也烧 ~5% 单核。
+- **暂停与定位**。暂停、已读完或输出队列已满时，生产线程在条件变量上等待。播放、定位、回调取走音频块或关闭引擎都会唤醒它。
+  界面时钟和相对快进退都以扣除设备缓冲延迟后的听感位置为准。暂停定位后再切调或切换原唱，进度不会回退到指定位置之前。
 
 ---
 
 ## 运行
 
 ```bash
-# 用真 Python(PATH 里的是 Store 占位版,不能用)
-"C:/Users/11651/AppData/Local/Programs/Python/Python313/python.exe" player.py --device 27
+# 独立调试，先保持暂停
+python player.py --auto-output --paused
+# 查看播放设备与默认输出
+python audio_output.py
 ```
 
-命令行开关:`--device N`(声卡输出设备索引)、`--hidden`(服务模式:**不预建窗口**,起线程读 **stdin 指令** `show/hide/toggle` 用 Qt 自己显隐;HWND 只在 `show` 时创建、隐藏后销毁,见"关键技术决策"的 ToDesk 拖影条目)、`--paused`(不自动播放)、`--no-smtc`(关闭 SMTC 发布,避免与 pc-service 的 `smtc_helper` 打架)。服务模式下:**禁用手动关闭**(任务栏 X/关闭窗口不关也不隐藏;但 **stdin EOF=托管它的 pc-service 退出/崩溃时会自退**,避免成为关不掉的孤儿隐藏进程);隐藏歌词(ESC 或托盘/stdin `hide`)时 **先把内容清成全绿(`blank` 态,同步画一帧,80ms 后隐藏并销毁 HWND)**,让直播伴侣捕获冻结帧=纯绿、不残留歌词;显示(`show`)重建窗口恢复正常渲染。`showEvent/hideEvent` 经 **stdout 上报 `VIS:0/1`** 给 pc-service 同步状态。播放器由 pc-service 托管时用 `--device 27 --hidden --paused --no-smtc` 拉起,显隐走管道 IPC(不能用外部 win32 `ShowWindow`——Qt 透明窗不会重绘),见 [../live-remote/README.md](../live-remote/README.md)。
+独立调试可用 `--output-name "设备完整名称"`、`--auto-output` 或临时索引 `--device N`、`--hidden`(服务模式:**不预建窗口**,起线程读 **stdin 指令** `show/hide/toggle` 用 Qt 自己显隐;HWND 只在 `show` 时创建、隐藏后销毁,见"关键技术决策"的 ToDesk 拖影条目)、`--paused`(不自动播放)、`--no-smtc`(关闭 SMTC 发布,避免与 pc-service 的 `smtc_helper` 打架)。服务模式下:**禁用手动关闭**(任务栏 X/关闭窗口不关也不隐藏;但 **stdin EOF=托管它的 pc-service 退出/崩溃时会自退**,避免成为关不掉的孤儿隐藏进程);隐藏歌词(ESC 或托盘/stdin `hide`)时 **先把内容清成全绿(`blank` 态,同步画一帧,80ms 后隐藏并销毁 HWND)**,让直播伴侣捕获冻结帧=纯绿、不残留歌词;显示(`show`)重建窗口恢复正常渲染。`showEvent/hideEvent` 经 **stdout 上报 `VIS:0/1`** 给 pc-service 同步状态。播放器由 pc-service 托管时用 `--hidden --paused --no-smtc` 和输出及路径参数拉起,显隐走管道 IPC(不能用外部 win32 `ShowWindow`——Qt 透明窗不会重绘),见 [../live-remote/README.md](../live-remote/README.md)。
 
 ### 服务模式 IPC 协议(pc-service ↔ 播放器)
-歌曲来源:优先 `D:\KaraokeLibrary\<mid>\`(永久曲库),回退 WeSing `Res\`(`song_dir_for`)。
+服务启动时传入 `--library-dir` 和 `--res-dir`。先查永久曲库，再查全民 K 歌缓存。托管模式空载启动，没有默认歌曲也能打开绿幕。
 
 **stdin 指令**(一行一条,`cmd [arg]`):
 | 指令 | 作用 |
 |---|---|
 | `show` / `hide` / `toggle` | 显示或隐藏歌词窗。`hide` 先绘制纯绿帧，`show` 或 `toggle` 也可还原系统最小化的窗口。服务从 `VIS` 更新开关。 |
+| `load {"mid":"…","output_name":"…"}` | 同时指定歌曲与本次输出。设备名为完整名称，`null` 表示自动，空字符串表示系统默认。 |
 | `load <mid>` | 载入曲库任意歌(自动归位0/清调/复位原唱/暂停) |
 | `play` / `pause` / `playpause` | 播放/暂停 |
 | `seek <ms>` | 绝对定位 |
@@ -286,13 +291,17 @@ PC 版对用户自传/部分歌下不了伴奏;手机版能下。安卓(adb 可�
 | `performer <名>` | 演唱者(主播名),供开头标题卡显示。可在 Windows 主窗口设置并保存。 |
 
 **stdout 上报**:
+- `AUDIO_ERROR <原因>` 表示设备或载歌失败。后续 `STATE` 包含 `audio_error`，重载成功后清空。
+  服务只用当前曲目成功的状态解除重试标记，避免上一首迟到的错误导致下一次按暂停时重新载歌。
 - `VIS:0/1` —— 窗口可见性(showEvent/hideEvent 触发)
 - `STATE {json}` —— 每 500ms:`pos/dur`(ms)、`playing`、`key`、`vocal`、`vol`(0-100)、`pitch`(音准线显隐)、`font`(字体索引)、`setlist_show`(歌单显隐)、`setlist_y`(歌单位置)、`gifts_show`(礼物菜单显隐)、`gift_x`/`gift_y`(礼物条位置)、`gift_scale`(缩放)、`gift_outline`/`gift_gap`/`gift_color`(描边宽/间距/颜色)、`setlist_pt`/`setlist_outline`/`setlist_color`/`setlist_margin`(歌单样式)、`lyric_pt`/`lyric_outline`/`lyric_color`/`lyric_margin`(歌词样式)、`win_x`/`win_y`(窗口桌面位置)、`mid`、`title`、`artist`
 
 对应引擎接口(`audio_engine.py`):`set_playing`、`seek_to_ms`、`load`、`set_semitones`、`swap_buffer`、`set_volume`/`volume_pct`、`is_playing`、`duration_ms`,全部线程安全。
 
-依赖:`numpy scipy sounddevice PySide6 audiotsm pycryptodome`
-(`pip install numpy scipy sounddevice PySide6 audiotsm pycryptodome`)
+独立运行播放器请安装依赖（包括绘制共享图标使用的 Pillow）。
+```powershell
+python -m pip install numpy scipy "sounddevice>=0.5.5" PySide6 audiotsm pycryptodome Pillow
+```
 
 ### 热键
 | 键 | 功能 |

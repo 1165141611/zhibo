@@ -68,22 +68,26 @@ def main():
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
 
-    _mgr = [None]   # 缓存的 SMTC 会话管理器(request 一次,长期复用;失败置 None 下轮重取)
+    mgr = None
+    retry_at = 0.0
 
     def _run(coro):
         return loop.run_until_complete(coro)
 
     def _ensure_mgr():
-        if _mgr[0] is None:
+        nonlocal mgr, retry_at
+        if mgr is None and time.monotonic() >= retry_at:
+            # WinRT 暂时不可用时限制重建频率，避免每次轮询或收到指令都重新枚举。
+            retry_at = time.monotonic() + 2.0
             try:
-                _mgr[0] = _run(smtc.get_manager())
+                mgr = _run(smtc.get_manager())
             except Exception:
-                _mgr[0] = None
-        return _mgr[0]
+                mgr = None
+        return mgr
 
-    # 启动时把所有会话 AUMID 打进 server.log,方便作者确认 QQMUSIC_SMTC_HINT 是否匹配得上
+    # 启动诊断也复用同一管理器，避免为了记录 AUMID 重复请求。
     try:
-        aumids = _run(smtc.list_aumids())
+        aumids = smtc.list_aumids(_ensure_mgr())
         _emit("#SMTC 媒体会话 AUMID: " + json.dumps(aumids, ensure_ascii=False))
     except Exception:
         pass
@@ -100,9 +104,9 @@ def main():
                 drained = True
                 try:
                     if _ensure_mgr() is not None:
-                        _run(smtc.control(_mgr[0], cmd))
+                        _run(smtc.control(mgr, cmd))
                 except Exception:
-                    _mgr[0] = None   # 管理器可能失效,下轮重取
+                    mgr = None
         except queue.Empty:
             pass
 
@@ -115,10 +119,12 @@ def main():
             snap = None
             try:
                 if _ensure_mgr() is not None:
-                    snap = _run(smtc.snapshot(_mgr[0]))
+                    snap = _run(smtc.snapshot(mgr))
+                    if snap is None:   # 读取失败。正常关闭 QQ 时收到的是已清空曲目的完整快照。
+                        mgr = None
             except Exception:
                 snap = None
-                _mgr[0] = None
+                mgr = None
             key = (snap.get("bgm_title"), snap.get("bgm_playing")) if snap else (None, None)
             # 歌名/播放态变了 → 立即发;否则每 1s 无条件重发一帧(含 pos + 心跳,防管道断成孤儿)
             if drained or key != last_key or now - last_full_emit_at >= 1.0:

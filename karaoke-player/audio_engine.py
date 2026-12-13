@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """实时音频引擎:后台生产者线程做变调,喂环形队列;sounddevice 回调只取。
 - 升降调:改 semitones 即秒切(延迟≈队列深度~0.2s)
-- 变调核心:stftpitchshift 逐块处理 + 块间交叉淡化(消除相位不连续)
+- 变调核心:连续 WSOLA 拉伸后重采样
 - semitones=0 时直通原始音频(最干净)
 - 时钟:heard_frame = base + 已输出帧数 - 设备缓冲延迟(与所听内容对齐)
 - 设备缓冲给足 ~120ms:回调是 Python 函数会被 GUI 抢 GIL 拖延,缓冲薄了会欠载吱吱声
@@ -11,16 +11,17 @@ import queue
 import time
 
 import numpy as np
-import sounddevice as sd
 from audiotsm import wsola
 from audiotsm.io.array import ArrayReader, ArrayWriter
+
+from audio_output import LEGACY_OUTPUT, open_output
 
 SR = 44100
 FEED = 4096       # 每次喂给管线的 source 样本数
 
 
 class AudioEngine:
-    def __init__(self, buffer: np.ndarray, device=None, start_stream=True):
+    def __init__(self, buffer: np.ndarray, device=None, start_stream=True, output_name=""):
         self.source = np.ascontiguousarray(buffer, np.float32)
         self.semitones = 0
         self.playing = False
@@ -29,32 +30,58 @@ class AudioEngine:
         self._gain = 1.0          # 实际增益 = 感知曲线(_vol_pct);回调用它,float 赋值原子免锁
 
         self._lock = threading.Lock()
+        self._feed = threading.Condition(self._lock)
         self._q = queue.Queue(maxsize=6)
         self._pending = np.zeros((0, 2), np.float32)   # 消费者未用完的余量(仅回调线程访问)
         self._pending_gen = 0
         self._base = 0            # 当前播放段起始 source 帧(时钟基准)
+        self._seek_floor = 0      # 新定位前没有可补偿的缓冲，显示位置不能倒退
         self._out = 0             # 自 base 起已输出帧数
         self._prod_pos = 0        # 生产者下一个要提交的 source 帧
         self._gen = 0             # 代数,seek/换源时+1 使旧数据作废
         self._run = True
 
+        self.stream = None
+        self._route = None
+        self._fixed_output = False
+        self._last_callback = 0.0
+        self._lat_frames = 0      # 设备缓冲延迟(帧),current_ms 用于显示时钟补偿
+        if start_stream:
+            self.prepare_output(output_name, device)
+
         self._producer = threading.Thread(target=self._produce, daemon=True)
         self._producer.start()
 
-        self.stream = None
-        self._lat_frames = 0      # 设备缓冲延迟(帧),current_ms 用于显示时钟补偿
-        if start_stream:
-            # latency 给足(实测约180ms):回调是 Python 函数,GUI 会抢 GIL 拖它——
-            # 窗口每次 show 的首帧曝光要 ~150ms,换行建字缓存 10~35ms;缓冲太薄
-            # (WASAPI "high"≈46ms)就会欠载=断续吱吱声。代价是切调/seek 多 ~0.15s
-            # 才被听到,可接受;显示时钟已用 _lat_frames 补偿,歌词不会提前。
-            self.stream = sd.OutputStream(
-                samplerate=SR, channels=2, dtype="float32",
-                device=device, blocksize=1024, latency=0.16, callback=self._cb)
-            self.stream.start()
-            self._lat_frames = int(self.stream.latency * SR)
-            dev = sd.query_devices(self.stream.device)["name"]
-            print("音频输出 →", dev, "| 延迟 %.0fms" % (self.stream.latency * 1000))
+    def output_active(self):
+        try:
+            return bool(self.stream and self.stream.active and
+                        time.monotonic() - self._last_callback < 2.0)
+        except Exception:
+            return False
+
+    def prepare_output(self, output_name, device=None):
+        """仅在换歌前由同一工作线程调用。固定输出可复用，默认输出每次按系统重选。"""
+        route = (output_name, device)
+        if self._fixed_output and self._route == route and self.output_active():
+            return
+        if self._route is not None:
+            self._close_output()
+            # PortAudio 的设备表在初始化时缓存。本子进程独占一个流，关闭后才可刷新。
+            import sounddevice as sd
+            if sd._initialized:
+                sd._terminate()
+            sd._initialize()
+
+        # 即使打开失败也标记为已枚举，下次重试才能看见重新接入的设备。
+        self._route = route
+        # 实测约 180ms 缓冲抵御 GUI 首帧 GIL 抢占，时钟用 _lat_frames 补偿。
+        self.stream, name = open_output(self._cb, output_name, device=device,
+                                        samplerate=SR, blocksize=1024, latency=0.16)
+        self._last_callback = time.monotonic()
+        self._lat_frames = int(self.stream.latency * SR)
+        self._fixed_output = (device is not None or bool(output_name) or
+                              (output_name is None and name.casefold() == LEGACY_OUTPUT.casefold()))
+        print("音频输出 →", name, "| 延迟 %.0fms" % (self.stream.latency * 1000), flush=True)
 
     # ---------------------------------------------------- 生产者(连续流式 WSOLA 管线)
     def _produce(self):
@@ -63,9 +90,14 @@ class AudioEngine:
         rpos = 0.0                            # 重采样读位置(rbuf 内)
         local_gen = -1
         cur_speed = None
-        while self._run:
+        while True:
             with self._lock:
-                playing = self.playing
+                # 暂停、播完或队列已满时完全休眠。恢复播放、定位或回调取走块时唤醒。
+                while self._run and (not self.playing or self._prod_pos >= len(self.source)
+                                     or self._q.full()):
+                    self._feed.wait()
+                if not self._run:
+                    return
                 src = self.source
                 pos = self._prod_pos
                 semi = self.semitones
@@ -81,12 +113,6 @@ class AudioEngine:
             if cur_speed != speed:
                 tsm.set_speed(speed)
                 cur_speed = speed
-            if (not playing) or pos >= len(src) or self._q.full():
-                # 播放中队列满 → 4ms 快轮询保供给;暂停/播完 → 50ms 慢轮询省 CPU
-                # (服务托管下播放器 7×24 常驻,空闲自旋别白烧核)
-                time.sleep(0.004 if playing else 0.05)
-                continue
-
             end = min(pos + FEED, len(src))
             block = np.ascontiguousarray(src[pos:end])
             B = end - pos
@@ -126,6 +152,7 @@ class AudioEngine:
                     rbuf = rbuf[:, drop:]
                     rpos -= drop
 
+            del src, block  # 待机期间不通过局部变量保留已卸载的整首 PCM。
             with self._lock:
                 if gen == self._gen:
                     self._prod_pos = pos + B          # 已消费的 source
@@ -137,6 +164,7 @@ class AudioEngine:
 
     # ---------------------------------------------------- 消费者(回调)
     def _cb(self, outdata, frames, time_info, status):
+        self._last_callback = time.monotonic()
         if status:
             self.xruns += 1
         with self._lock:
@@ -155,6 +183,7 @@ class AudioEngine:
                     g, chunk = self._q.get_nowait()
                 except queue.Empty:
                     break
+                self._feed.notify()
                 if g != gen:
                     continue
                 buf = np.concatenate([buf, chunk], axis=0) if len(buf) else chunk
@@ -183,6 +212,7 @@ class AudioEngine:
             if self._base + self._out >= len(self.source):
                 self._reset_to(0)
             self.playing = not self.playing
+            self._feed.notify()
 
     def set_playing(self, playing):
         """绝对设置播放/暂停(供 IPC play/pause)。"""
@@ -190,6 +220,7 @@ class AudioEngine:
             if playing and self._base + self._out >= len(self.source):
                 self._reset_to(0)
             self.playing = bool(playing)
+            self._feed.notify()
 
     def is_playing(self):
         return self.playing
@@ -213,15 +244,15 @@ class AudioEngine:
 
     def seek_ms(self, delta_ms):
         with self._lock:
-            cur = self._base + self._out
+            cur = self._heard_frame()
             tgt = int(np.clip(cur + delta_ms * SR / 1000, 0, len(self.source)))
-            self._reset_to(tgt)
+            self._reset_to(tgt, seek=True)
 
     def seek_to_ms(self, ms):
         """绝对定位(供 IPC seek)。"""
         with self._lock:
             tgt = int(np.clip(ms * SR / 1000, 0, len(self.source)))
-            self._reset_to(tgt)
+            self._reset_to(tgt, seek=True)
 
     def load(self, source):
         """载入新歌:换源、归位到 0、清调、暂停。"""
@@ -240,10 +271,12 @@ class AudioEngine:
             self.source = np.ascontiguousarray(new_buf, np.float32)
             self._reset_to(min(cur, len(self.source)))
 
-    def _reset_to(self, frame):
+    def _reset_to(self, frame, *, seek=False):
         """锁内调用:跳到 source 帧,清队列/pending,时钟归位。"""
         self._gen += 1
         self._base = frame
+        # 切调和切原唱只刷新管线，保留最近的定位下限。换歌、重播归零。
+        self._seek_floor = frame if seek else min(self._seek_floor, frame)
         self._out = 0
         self._prod_pos = frame
         self._pending = np.zeros((0, 2), np.float32)
@@ -253,17 +286,28 @@ class AudioEngine:
                 self._q.get_nowait()
         except queue.Empty:
             pass
+        self._feed.notify()
+
+    def _heard_frame(self):
+        """锁内调用。相对定位和界面时钟都从实际听到的位置计算。"""
+        return max(self._seek_floor, self._base + self._out - self._lat_frames)
 
     def current_ms(self):
         """所听位置(ms):已提交给声卡的帧数减去设备缓冲延迟,与耳朵对齐
         (缓冲加大到 ~120ms 后不补偿的话,歌词高亮会明显提前于人声)。"""
         with self._lock:
-            return max(0, self._base + self._out - self._lat_frames) / SR * 1000
+            return self._heard_frame() / SR * 1000
+
+    def _close_output(self):
+        stream, self.stream = self.stream, None
+        if stream is not None:
+            try:
+                stream.abort()
+            finally:
+                stream.close()
 
     def close(self):
-        self._run = False
-        try:
-            self.stream.stop()
-            self.stream.close()
-        except Exception:
-            pass
+        with self._lock:
+            self._run = False
+            self._feed.notify()
+        self._close_output()

@@ -145,10 +145,10 @@ def rename(mid, title, artist):
 def delete(mid):
     """从曲库删除一首:删歌文件夹(四件套+meta)+ 清内存清单/library.json + 刷新(_on_change)。
     返回是否原本在库。歌单/队列的摘除由 server 侧 _lib_delete 先做(library 层不碰 server 状态)。"""
-    existed = mid in _MANIFEST
-    _MANIFEST.pop(mid, None)
-    if existed:
-        _save_manifest(_MANIFEST)
+    if not _valid_mid(mid) or mid not in _MANIFEST:
+        return False
+    _MANIFEST.pop(mid)
+    _save_manifest(_MANIFEST)
     dst = os.path.join(config.KARAOKE_LIBRARY_DIR, mid)
     if os.path.isdir(dst):
         shutil.rmtree(dst, ignore_errors=True)   # 删不掉(占用)也不抛,清单已清
@@ -156,7 +156,7 @@ def delete(mid):
         _state["lib_count"] = len(_MANIFEST)
     if _on_change:
         _on_change()   # 刷托盘 + 推手机(库列表)
-    return existed
+    return True
 
 
 # ---------------------------------------------------- QRC → 歌名/歌手
@@ -262,6 +262,11 @@ def scan_pc():
 
 
 # ---------------------------------------------------- 入库(单个候选)
+def _valid_mid(mid):
+    return (isinstance(mid, str) and mid not in ("", ".", "..")
+            and mid == mid.rstrip(" .") and os.path.basename(mid) == mid and ":" not in mid)
+
+
 def import_candidate(cand, title=None, artist=None, swap=False):
     """把一个候选(PC 或手机来源)拷进永久曲库并登记。
     - cand["src_root"] 决定源目录(PC=WESING_RES_DIR;手机=已转换的暂存目录);
@@ -269,8 +274,12 @@ def import_candidate(cand, title=None, artist=None, swap=False):
     - swap=True 把 _accompany.pcm / _kongsinger.pcm 对调(修正伴奏/原唱判别);
     - 重入库保留已有 plays / key。返回 meta。"""
     mid = cand["mid"]
+    if not _valid_mid(mid):
+        raise ValueError("无效的歌曲 ID")
     src_root = cand["src_root"]
     dst = os.path.join(config.KARAOKE_LIBRARY_DIR, mid)
+    if os.path.isdir(dst) and os.path.samefile(os.path.join(src_root, mid), dst):
+        raise ValueError("歌曲来源与入库位置相同，请检查本机路径设置")
     os.makedirs(dst, exist_ok=True)
     for p in _paths(src_root, mid):                  # 拷四件套(PCM 各 ~50MB)
         name = os.path.basename(p)

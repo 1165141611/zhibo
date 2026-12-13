@@ -6,10 +6,10 @@
 ## 一、项目速览
 
 三个正式子项目,详见 [README.md](README.md)。一句话:
-- `live-remote/` = PC 遥控服务(Python/FastAPI)和可贴边停靠的 Windows 主窗口。托盘负责唤出、收起和退出。
+- `live-remote/` = PC 遥控服务(Python/FastAPI)和可贴边停靠的 Windows 主窗口。托盘负责唤出、收起、设置和退出。
 - `LiveRemote/` = 安卓遥控 App(Kotlin),开发中。**双模式**(2026-10-11):电脑直播(遥控 pc-service)/ 手机直播
   (本机 `audio/LocalEngine` 放伴奏,曲库从 pc-service `phone_sync.py` 同步到手机私有目录,离线可用)。
-- `karaoke-player/` = 自制K歌播放器(Python/PySide6),单曲 Demo 已通。
+- `karaoke-player/` = PC 服务托管的多曲 K 歌播放器（Python/PySide6）。`audio_output.py` 负责伴奏和试听的 WASAPI 选择，`app_icon.py` 提供托盘、Tk 和 Qt 共用的图标与任务栏标识。
 
 > 注:早先的 `auto-director/`(多机位自动切镜/运镜,拟接 OBS)已于 2026-07-23 移除——回归直播伴侣直接推流、
 > 不再用 OBS/多机位。开播后叠加评论/礼物悬浮窗 + QQ音乐时,无线主摄卡成 PPT、音画不同步,遂弃用整条 OBS 链路。
@@ -39,16 +39,15 @@
   PATH 里的 `python` 是 Microsoft Store 占位版,**不能用**。
 - **adb**:`D:\scrcpy-win64-v3.3.1\adb.exe`(随 scrcpy 附带)。安卓手机常连在 `192.168.1.6:5555`。
 - **声卡**:ROUTIST R2(虚拟路由多通道)+ Studio One。
-  - 伴奏/BGM 走 `PLAYBACK 1/2`(WeSing/karaoke-player 用)。**设备索引不稳**(接相机/ToDesk 虚拟音频会
-    挤动 WASAPI 枚举顺序,曾把写死的索引 27 顶成 ToDesk Virtual Audio 致播放器音乐听不到);pc-service
-    已改**按名解析** `_resolve_player_device()`(WASAPI 下名字含 `PLAYBACK 1/2`),`config.PLAYER_DEVICE=27` 仅回退。
+  - 本机伴奏默认走 `PLAYBACK 1/2 (ROUTIST R2)`。托盘设置可指定完整输出名，播放进程在 WASAPI 中解析，禁止固定索引回退。
+    设备、MIDI、曲库与工具路径存于本机 `%LOCALAPPDATA%\LiveRemote\settings.json`。服务启动时把目录传给播放器，载歌时传入当次选择。
   - **别往 `PLAYBACK 3/4` 灌音频**(麦克风监听通道,会回授炸麦)。
   - 推流采集链路:音乐→`PLAYBACK 1/2`→Studio One「他人听」总线→ASIO `PLAYBACK 3/4`→
     `VIRTUAL REC 3/4`→直播伴侣主麦克风。**直播间没声先查 Windows 里 `VIRTUAL REC 3/4`
     录音端点音量**(2026-07 曾被归零,全链路静音;已破案:是 pc-service 按进程名裸匹配
     `MediaSDK_Server.exe` 调 BGM 音量误伤——该进程是腾讯共用组件,**直播伴侣**的同名子进程
     在 `PLAYBACK 3/4`/`VIRTUAL REC 3/4` 挂着麦克风链路会话。现已按父进程链归属校验 + 设备
-    白名单修复。**教训:腾讯系音频会话按进程名匹配必须校验父链归属**)。
+    范围限制修复。仅操作 QQ 音乐播放会话，不静音整台设备。**教训:腾讯系音频会话按进程名匹配必须校验父链归属**)。
 - **全民K歌**:PC 版 `WeSing.exe`(`D:\WeSing\WeSing.exe`),缓存在 `D:\WeSingCache\WeSingDL\`;
   手机版包名 `com.tencent.karaoke`(资源在 `/sdcard/Android/data/com.tencent.karaoke/files/{qrc,note,obbligato}`,
   adb 可读、模拟器免 root)。**手机版补 PC 下不到的歌**:歌词 `.qrc`/音高 `.oke` 与 PC 同 3DES+zlib 链;伴奏

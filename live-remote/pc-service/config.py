@@ -1,28 +1,17 @@
 # -*- coding: utf-8 -*-
 """直播遥控 · 电脑后台服务配置"""
 
+import os as _os
+import sys as _sys
+
+from audio_settings import current_settings, DEFAULT_PATHS
+
 # ── 网络 ──────────────────────────────────────────────
 HOST = "0.0.0.0"          # 监听所有网卡,手机才能连进来
 PORT = 8765               # 手机 App / 测试网页连这个端口
 
 # ── Studio One 声卡音轨(MIDI 控制)────────────────────
-# 需与 loopMIDI 里创建的虚拟端口名一致(部分匹配即可,不区分大小写)
-MIDI_PORT_NAME = "loopMIDI Port"   # 发给 Studio One(Mackie 接收自)
-MIDI_FEEDBACK_NAME = "MackieFB"    # Studio One 回传静音状态(Mackie 发送到),服务读它
-MIDI_CHANNEL = 0          # MIDI 通道 (0 = 通道 1)
-
-# Studio One 用 Mackie Control 设备接收(接收自 loopMIDI Port)。
-# Mackie 协议里,每条通道的"静音"按钮 = 固定 MIDI 音符:
-#   通道1=16 2=17 3=18 4=19 5=20 6=21 7=22 8=23
-# 我们的 4 条人声通道 = 混音台第 3~6 条 = 音符 18~21。
-# 发"音符按下(vel127)+松开(vel0)"= 切换该通道静音(Mackie 是开关式)。
-VOCAL_MUTE_NOTES = {
-    "chat": 18,   # 通道3 聊天
-    "wet":  19,   # 通道4 唱歌(湿)
-    "dry":  20,   # 通道5 唱歌(干)
-    "horn": 21,   # 通道6 喇叭
-}
-
+# 端口、MIDI 通道、4 条 Mackie 轨道由托盘「设置」管理。
 # 场景 id → {label, active}
 # active = 该场景要"取消静音(开)"的那条人声通道;其余人声通道全部静音。
 # 闭麦(active=None):4 条人声全部静音,BGM 不受影响。
@@ -43,11 +32,9 @@ FADE_SECONDS = 1.0
 # 上挂着**麦克风链路**的音频会话!按进程名裸匹配会把它们当 QQ音乐 调音量:暂停 BGM 渐弱到 0
 # = 把直播间主麦静音(即"点暂停 BGM 通道就静音"事故;VIRTUAL REC 3/4 音量莫名归零悬案同源)。
 # 因此 server.py 匹配会话时做**归属校验**:QQMUSIC_OWNER_CHECK 里列出的共用进程,必须父进程链
-# (向上 4 级)里含指定归属进程才算 QQ音乐;并优先只在 QQMUSIC_DEVICE_HINT 设备上找会话。
+# (向上 4 级)里含指定归属进程才算 QQ音乐;且仅在设置指定的播放设备或自动检测到的播放设备上找会话。
 QQMUSIC_PROCS = ["MediaSDK_Server.exe", "QQMusic.exe"]
 QQMUSIC_OWNER_CHECK = {"MediaSDK_Server.exe": "QQMusic.exe"}   # 共用进程 → 父链须含此进程
-QQMUSIC_DEVICE_HINT = "PLAYBACK 1/2"   # BGM 设备白名单(FriendlyName 含此串);白名单上找不到
-                                       # 任何会话时才退全设备搜(归属校验仍兜底,推流链不受伤)
 
 # ── QQ音乐 传输控制(SMTC / winrt,有方向)────────────────
 # winrt 子进程(smtc_helper.py)按 AUMID 从**所有**系统媒体会话里锁定 QQ音乐 自己的会话,
@@ -63,35 +50,29 @@ QQMUSIC_SMTC_HINT = "qqmusic"
 BGM_VOL_POLL_INTERVAL = 4.0
 
 # ── K歌播放器(独立子进程,由本服务拉起 + 按 HWND 显隐)──
-import os as _os, sys as _sys
 BASE_DIR = _os.path.dirname(_os.path.abspath(__file__))
 KARAOKE_DIR   = _os.path.abspath(_os.path.join(BASE_DIR, "..", "..", "karaoke-player"))
 PLAYER_PATH   = _os.path.join(KARAOKE_DIR, "player.py")
 PLAYER_PYTHON = _sys.executable    # 与本服务同一解释器(已装 PySide6/sounddevice/numpy/audiotsm)
-PLAYER_DEVICE = 27                 # 回退索引(名字解析失败时用;索引会随设备增减漂移,不可靠)
-# 优先按名字实时解析输出设备(防漂移):找 WASAPI 下名字含此串、有输出通道的设备。
-# 教训:接相机/ToDesk 虚拟音频等会新增音频端点,挤动 WASAPI 枚举顺序,写死索引 27 会指到别的设备
-# (曾指到 ToDesk Virtual Audio,音乐灌进去听不到)。见 server.py _resolve_player_device。
-PLAYER_DEVICE_NAME    = "PLAYBACK 1/2"   # ROUTIST R2 的伴奏/BGM 路由
-PLAYER_DEVICE_HOSTAPI = "WASAPI"
 PLAYER_TITLE  = "KaraokePlayer"    # 播放器窗口标题(player.py 里写死),karaoke_win 靠它找 hwnd
 
 # ── 曲库导入(手动扫描窗口触发,不再后台轮询)────────────────
 # PC 版 WeSing 缓存(LRU 只留最近几首)+ 手机版全民K歌(adb 拉取解密),扫描去重后勾选入库。
-WESING_RES_DIR        = r"D:\WeSingCache\WeSingDL\Res"
-KARAOKE_LIBRARY_DIR   = r"D:\KaraokeLibrary"
+# 启动时统一确定目录。服务与播放器使用同一份路径，运行中不切换已打开的曲库。
+STARTUP_PATHS = current_settings().paths
+KARAOKE_LIBRARY_DIR, WESING_RES_DIR, ADB_PATH = (
+    selected or default for selected, default in zip(STARTUP_PATHS, DEFAULT_PATHS)
+)
 LIBRARY_JSON          = _os.path.join(KARAOKE_LIBRARY_DIR, "library.json")
 LIBRARY_SUFFIXES      = ("_accompany.pcm", "_kongsinger.pcm", ".note", ".qrc")
 
 # ── 手机版全民K歌导入(mobile_import.py + karaoke-player/mobile_convert.py)──
-ADB_PATH            = r"D:\scrcpy-win64-v3.3.1\adb.exe"   # scrcpy 附带(见 CLAUDE.md)
 MOBILE_PKG          = "com.tencent.karaoke"
 MOBILE_FILES        = "/sdcard/Android/data/com.tencent.karaoke/files"  # qrc/note/obbligato 在此
 MOBILE_STAGING_DIR  = _os.path.join(KARAOKE_LIBRARY_DIR, "_staging")    # 转换暂存
 MOBILE_CONVERT_PATH = _os.path.join(KARAOKE_DIR, "mobile_convert.py")
 MOBILE_TKM_WINDOW   = 180          # song↔tkm 按 mtime 聚类的时间窗(秒):qrc 与其两条 tkm 同批落盘
 PREVIEW_PLAY_PATH   = _os.path.join(KARAOKE_DIR, "preview_play.py")  # 扫描窗口「试听」轻量预览播放器
-PREVIEW_VOLUME      = 0.4           # 预览音量(走系统默认输出=自己听的通道,压低不吵)
 
 # ── QQ音乐 导入(qqmusic_import.py:登录态 API 搜索 + 下明文伴奏/原唱,无音准)──
 # 扫描窗口「QQ(无音准)」页签用:扫码登录一次 → 搜索 → 勾选 → 下载高质量原唱(明文 FLAC/MP3)
