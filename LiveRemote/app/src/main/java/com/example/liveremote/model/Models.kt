@@ -31,6 +31,11 @@ data class AppState(
     val queue: List<Song> = emptyList(),
     // —— 声卡场景 ——
     val scene: Int = 0,            // 1..5(1聊天/2湿唱/3干唱/4喇叭/5闭麦),0=未知
+    val studioMode: String = "midi",
+    val studioConnected: Boolean? = null, // 等待电脑首个状态包时禁用操作
+    val studioPending: Boolean = false,
+    val studioError: String = "",
+    val studioOpenChannels: List<Int>? = null, // 1..4，空列表表示四路静音，null 表示未提供
     // —— QQ音乐 BGM ——
     val bgmPlaying: Boolean = true,
     val bgmVol: Int = 50,
@@ -59,6 +64,16 @@ data class AppState(
     val isPhone: Boolean get() = mode == Mode.PHONE
     /** 能力标志:声卡场景/遥控页/BGM 传输控制(上下首·音量)都只在 PC 模式有。 */
     val hasScenes: Boolean get() = !isPhone
+    val canSwitchScene: Boolean get() = hasScenes && connected && studioConnected == true
+    val studioMultiOpen: Boolean get() = (studioOpenChannels?.size ?: 0) > 1 && !studioPending && studioProblem.isBlank()
+    val studioProblem: String get() = when {
+        !connected -> "未连接电脑"
+        studioConnected == null -> "正在获取声卡状态…"
+        studioError.isNotBlank() -> studioError
+        !studioConnected && studioMode == "vst3" -> "VST3 未连接，请检查电脑端插件设置"
+        !studioConnected -> "MIDI 未连接，请检查电脑端发送端口"
+        else -> ""
+    }
     val hasRemoteTab: Boolean get() = !isPhone || irAvailable
     val hasBgmTransport: Boolean get() = !isPhone || bgmSession
     /** BGM 只读展示行:`歌名 - 歌手  0:43 / 4:27`。 */

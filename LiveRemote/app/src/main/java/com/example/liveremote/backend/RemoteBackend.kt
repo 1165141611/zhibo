@@ -67,7 +67,7 @@ class RemoteBackend(
     private val client = RemoteClient(
         onState = { j -> reduce(j) },
         onConn = { ok ->
-            _state.value = _state.value.copy(connected = ok)
+            clearStudioStatus(connected = ok)
             if (ok) { volPullPending = true; refreshLibrary() }
         },
     )
@@ -76,8 +76,14 @@ class RemoteBackend(
     override fun stop() { client.disconnect() }
 
     // ───────────────────────── 连接 ─────────────────────────
+    private fun clearStudioStatus(connected: Boolean) {
+        _state.value = _state.value.copy(connected = connected, scene = 0,
+            studioConnected = null, studioPending = false, studioError = "", studioOpenChannels = null)
+    }
+
     fun connect(host: String) {
         prefs.edit().putString("ip", host).apply()
+        clearStudioStatus(connected = false)
         client.connect(host)
     }
 
@@ -115,6 +121,14 @@ class RemoteBackend(
                 Song(s.optString("mid"), s.optString("title"), s.optString("artist"))
             }
         val old = _state.value
+        // 旧服务没有 studio_* 字段，仍可通过 MIDI 切换场景。
+        val vst3 = j.optString("studio_mode") == "vst3"
+        val studioMode = if (vst3) "vst3" else "midi"
+        val studioConnected = j.opt("studio_connected") == true || (!vst3 && !j.has("studio_connected"))
+        // 四路静音状态必须完整。旧版或缺项时沿用 scene，不把未知通道当成已开启。
+        val muted = if (vst3 && studioConnected) j.optJSONArray("studio_muted") else null
+        val openChannels = muted?.takeIf { m -> m.length() == 4 && (0..3).all { m.opt(it) is Boolean } }
+            ?.let { m -> (1..4).filter { !m.getBoolean(it - 1) } }
         val ns = old.copy(
             mode = Mode.PC,
             hasSong = hasSong,
@@ -128,8 +142,16 @@ class RemoteBackend(
             vocal = if (now() < vocalLockUntil) old.vocal else j.optBoolean("k_vocal", old.vocal),
             kVol = if (now() < volLockUntil) old.kVol else j.optInt("k_vol", old.kVol),
             queue = queue,
-            // scene=null(服务端归位后)→ 0=全部未选中;缺字段才保留旧值
-            scene = if (!j.has("scene")) old.scene else if (j.isNull("scene")) 0 else j.optInt("scene"),
+            studioMode = studioMode,
+            studioConnected = studioConnected,
+            studioOpenChannels = openChannels,
+            studioPending = vst3 && studioConnected && j.optBoolean("studio_pending", false),
+            studioError = if (!j.isNull("studio_error")) j.optString("studio_error") else "",
+            scene = when {
+                !studioConnected -> 0
+                !j.has("scene") && old.studioMode == studioMode -> old.scene
+                else -> j.optInt("scene", 0) // null 表示没有选中场景
+            },
             bgmPlaying = if (now() < bgmPlayingLockUntil) old.bgmPlaying else j.optBoolean("bgm_playing", old.bgmPlaying),
             bgmVol = if (j.has("bgm_vol") && !j.isNull("bgm_vol")) j.optInt("bgm_vol") else old.bgmVol,
             bgmTitle = j.optString("bgm_title", old.bgmTitle),
@@ -279,13 +301,13 @@ class RemoteBackend(
 
     // ───────────────────────── 声卡场景 ─────────────────────────
     fun setScene(id: Int) {
-        _state.value = _state.value.copy(scene = id)
-        client.send("cmd" to "scene", "id" to id)
+        if (!_state.value.canSwitchScene || id !in 1..5) return
+        if (!client.send("cmd" to "scene", "id" to id)) toast("场景指令未发送，请检查电脑连接")
     }
     fun resetScene() {
-        _state.value = _state.value.copy(scene = 0)   // 乐观清零:所有场景按钮立即回未选中
-        client.send("cmd" to "reset_scene")
-        toast("已归位")
+        val st = _state.value
+        if (st.studioMode != "midi" || !st.canSwitchScene) return
+        toast(if (client.send("cmd" to "reset_scene")) "已发送归位请求" else "归位请求未发送，请检查电脑连接")
     }
 
     // ───────────────────────── QQ音乐 BGM ─────────────────────────

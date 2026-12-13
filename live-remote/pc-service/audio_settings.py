@@ -23,12 +23,15 @@ class Settings:
     library_dir: str = ""
     res_dir: str = ""
     adb_path: str = ""
+    studio_mode: str = "midi"   # 旧版配置默认使用 MIDI，切换 VST3 时保留原有映射
 
     @property
     def paths(self):
         return self.library_dir, self.res_dir, self.adb_path
 
     def validate(self):
+        if self.studio_mode not in ("midi", "vst3"):
+            raise ValueError("Studio One 控制模式必须为 MIDI 或 VST3")
         for name in (self.preview, self.qq, self.midi_out, self.midi_in, *self.paths,
                      "" if self.player is None else self.player):
             if not isinstance(name, str) or any(c in name for c in "\n\r\0"):

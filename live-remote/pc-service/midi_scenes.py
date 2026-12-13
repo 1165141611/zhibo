@@ -33,6 +33,7 @@ class MidiScenes:
         self._out = self._in = None
         self._route = None
         self._muted = {}
+        self._needs_reset = False
 
     def _configure(self, settings):
         self._route = _route(settings)
@@ -57,6 +58,7 @@ class MidiScenes:
         """旧版本仅有一套固定输出映射。改了映射或缺失部分静音记录时整组舍弃。"""
         with self._lock:
             self._configure(settings)
+            self._needs_reset = data.get("midi_needs_reset") is True
             muted = data.get("mute_state")
             if (self._route == data.get("midi_route", _LEGACY_ROUTE)
                     and isinstance(muted, dict)
@@ -68,28 +70,45 @@ class MidiScenes:
         with self._lock:
             return {
                 "midi_route": self._route,
+                "midi_needs_reset": self._needs_reset,
                 "scene": self.state["scene"],
                 "mute_state": {str(k): v for k, v in self._muted.items()},
             }
 
-    def reset(self):
+    @property
+    def needs_reset(self):
         with self._lock:
+            return self._needs_reset
+
+    def reset(self, *, require_confirmation=False):
+        with self._lock:
+            self._needs_reset = require_confirmation
             self._muted = dict.fromkeys(self._muted, False)
             self.state["scene"] = None
+
+    def _detach_ports(self):
+        # 先让已排队的回传失效，再关驱动。切换到插件模式时保留原 MIDI 记录。
+        with self._lock:
+            old_in, old_out = self._in, self._out
+            self._in = self._out = None
+            self.state["studio_connected"] = False
+        if old_in:
+            old_in.close()
+        if old_out:
+            old_out.close()
+
+    def disconnect(self):
+        with self._reconnect_lock:
+            self._detach_ports()
 
     def reconnect(self, settings):
         """在工作线程重连。枚举和开关端口期间不阻塞快照或网络指令。"""
         with self._reconnect_lock:
+            self._detach_ports()
             with self._lock:
-                old_in, old_out = self._in, self._out
-                self._in = self._out = None
-                self.state.update(studio_connected=False, scene=None)
+                self.state["scene"] = None
                 if self._route != _route(settings):
                     self._configure(settings)
-            if old_in:
-                old_in.close()
-            if old_out:
-                old_out.close()
             if not settings.midi_out:
                 return []
 
@@ -131,7 +150,8 @@ class MidiScenes:
         """只发送需要翻转的轨道。失败时停止本次切换，不向其它输出重试。"""
         scene = config.SCENES.get(scene_id)
         with self._lock:
-            if (not self.state["studio_connected"] or not scene or self._route != _route(settings)):
+            if (self._needs_reset or not self.state["studio_connected"] or not scene
+                    or self._route != _route(settings)):
                 return False
             try:
                 for name, note in self._notes.items():

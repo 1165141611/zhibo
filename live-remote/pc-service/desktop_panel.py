@@ -293,16 +293,28 @@ class DesktopPanelView(tk.Frame):
             return
         self._last_state = dict(state)
         ready = bool(state.get("service_ready"))
-        midi = bool(state.get("studio_connected"))
+        connected = bool(state.get("studio_connected"))
+        vst = state.get("studio_mode") == "vst3"
+        pending = vst and bool(state.get("studio_pending"))
+        mode = "VST3" if vst else "MIDI"
         scene = state.get("scene")
-        active_scene = _SCENES.get(scene, "未选场景")
+        active_scene = _SCENES.get(scene, "多轨开启" if vst else "未选场景")
         _text(self._service, "● 服务就绪" if ready else "● 正在启动", ui.OK if ready else ui.WARN)
-        self._midi.present(f"{active_scene} · MIDI 已连接  ›" if midi else "连接 MIDI  ›",
-                           tone="link" if midi else "offline")
+        if not vst and not connected and state.get("studio_error"):
+            self._midi.present("MIDI 待归位  ›", tone="offline")
+        elif not connected:
+            self._midi.present(f"连接 {mode}  ›", tone="offline")
+        elif pending:
+            self._midi.present("VST3 · 待确认  ›", tone="offline")
+        elif vst and state.get("studio_error"):
+            self._midi.present("切换失败 · 查看  ›", tone="offline")
+        else:
+            self._midi.present(f"{active_scene} · {mode} 已连接  ›", tone="link")
         for sid, label in _SCENES.items():
-            active = midi and scene == sid
+            # 宿主回报后才高亮。等待期间仍能改选场景或立即闭麦。
+            active = connected and not pending and not state.get("studio_error") and scene == sid
             tone = ("dangerOn" if active else "danger") if sid == 5 else ("active" if active else "regular")
-            self._scenes[sid].present(label, tone=tone, enabled=ready and midi)
+            self._scenes[sid].present(label, tone=tone, enabled=ready and connected)
 
         for action, _, key, *_ in _WINDOW_ACTIONS:
             self._windows[action].present(bool(state.get(key)), ready)

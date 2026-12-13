@@ -4,12 +4,12 @@
 =====================================
 职责:
   1. 收手机(悬浮窗 App / 测试网页)通过 WebSocket 发来的指令
-  2. 声卡音轨   → 通过选定的 MIDI 端口切换 Studio One 场景
+  2. 声卡音轨   → 通过 MIDI 或本机 VST3 桥接切换 Studio One 场景
   3. 背景音乐   → 系统媒体键控制 QQ音乐 播放,pycaw 单独调 QQ音乐 音量
   4. 把当前状态实时推回手机(当前场景 / BGM 音量 / 连接状态)
 
 运行: python server.py
-依赖: pip install -r requirements.txt  (使用 Studio One 场景时需 MIDI 端口，例如 loopMIDI)
+依赖: pip install -r requirements.txt  (MIDI 模式需要 MIDI 端口，例如 loopMIDI)
 """
 
 import argparse
@@ -26,6 +26,7 @@ import warnings
 import gc
 import queue
 import concurrent.futures
+from dataclasses import replace
 from functools import cache
 from ipaddress import IPv4Address, IPv4Network
 from math import isfinite
@@ -62,6 +63,7 @@ except Exception as _e:      # comtypes 版本升级找不到该私有类时不�
 import audio_settings
 from audio_settings import current_settings
 from midi_scenes import MidiScenes
+from studio_bridge import BridgeClient, BridgeSnapshot
 import studio_win
 import library
 import mobile_import
@@ -259,7 +261,11 @@ if sys.stdout is None or sys.stderr is None:
 STATE = {
     "scene": None,             # 当前声卡场景 id
     "bgm_vol": None,           # QQ音乐 音量 0-100
-    "studio_connected": False, # MIDI 口是否打开成功
+    "studio_mode": current_settings().studio_mode,
+    "studio_connected": False, # 当前场景控制方式是否就绪
+    "studio_pending": False,   # 插件请求尚未收到宿主回执
+    "studio_muted": (),        # 只有 VST3 回读四路静音。通道名称留在本机设置页。
+    "studio_error": "",        # 桥接连接或最近一次切换失败的提示
     "bgm_title": "",           # BGM 歌名(来自 winrt 子进程)
     "bgm_artist": "",          # 歌手
     "bgm_pos": 0,              # 播放位置(秒)
@@ -291,12 +297,35 @@ STATE = {
 }
 
 # ══════════════════════════════════════════════════════════
-#  1) 声卡音轨 —— MIDI 发送
+#  1) 声卡音轨 —— MIDI 和 VST3 两种互斥的控制方式
 # ══════════════════════════════════════════════════════════
+_studio_state_lock = threading.Lock()
+
+
+def _update_studio(mode, connected, scene, pending=False, error="", muted=()):
+    values = dict(studio_mode=mode, studio_connected=connected, studio_error=error,
+                  studio_muted=muted if mode == "vst3" and connected else (),
+                  scene=scene if connected else None, studio_pending=connected and pending)
+    # 设置在后台线程切换。模式检查与发布串行，避免旧轮询覆盖新连接。
+    with _studio_state_lock:
+        if mode != current_settings().studio_mode or all(STATE[k] == v for k, v in values.items()):
+            return False
+        STATE.update(values)
+        return True
+
+
+def _publish_midi_state():
+    if _midi.needs_reset:
+        return _update_studio("midi", False, None, error="请先在电脑端确认静音记录归位")
+    return _update_studio("midi", _midi.state["studio_connected"], _midi.state["scene"])
+
+
 def _receive_midi_feedback(sender, note, muted):
-    if _midi.feedback(sender, note, muted):
+    if current_settings().studio_mode == "midi" and _midi.feedback(sender, note, muted):
+        changed = _publish_midi_state()
         _save_persist()
-        _broadcast()
+        if changed:
+            _broadcast()
 
 
 def _post_midi_feedback(sender, note, muted):
@@ -308,11 +337,67 @@ def _post_midi_feedback(sender, note, muted):
             pass
 
 
-_midi = MidiScenes(STATE, _post_midi_feedback)
+# MIDI 的本地静音记录单独持有。其它窗口保存设置时，不能把 VST3 场景写进 MIDI 缓存。
+_midi = MidiScenes({"scene": None, "studio_connected": False}, _post_midi_feedback)
+_bridge = BridgeClient()
+_bridge_snapshot = BridgeSnapshot()
+_bridge_timer = None
+_bridge_failed_until = 0.0
+_bridge_send_lock = threading.Lock()
+
+
+def _poll_bridge(*, sent=None):
+    """服务事件循环内轮询，Tk 只读不可变快照。接到指令后缩短确认间隔。"""
+    global _bridge_timer, _bridge_snapshot, _bridge_failed_until
+    if _bridge_timer is not None:
+        _bridge_timer.cancel()
+        _bridge_timer = None
+    if current_settings().studio_mode != "vst3" or _quitting.is_set():
+        _bridge_snapshot = BridgeSnapshot()
+        _bridge_failed_until = 0.0
+        return
+    snapshot = _bridge.poll()
+    if current_settings().studio_mode != "vst3":
+        return
+    if sent is not None or not snapshot.connected:
+        _bridge_failed_until = time.monotonic() + 3 if sent is False and snapshot.connected else 0.0
+    if time.monotonic() < _bridge_failed_until:
+        snapshot = replace(snapshot, error="场景切换未送达，请重试")
+    _bridge_snapshot = snapshot
+    changed = _update_studio("vst3", snapshot.connected, snapshot.scene, snapshot.pending,
+                             snapshot.error, snapshot.muted)
+    if changed or (sent is True and not snapshot.pending):
+        _broadcast()
+    if _loop is not None and _loop.is_running():
+        delay = 0.4 if not snapshot.connected else (0.03 if snapshot.pending else 0.1)
+        _bridge_timer = _loop.call_later(delay, _poll_bridge)
+
+
+def _switch_bridge_mode(settings):
+    """工作线程先停用 MIDI，再由服务事件循环接管新模式。切换本身不发场景命令。"""
+    if settings.studio_mode == "vst3":
+        _midi.disconnect()
+    else:
+        with _bridge_send_lock:
+            _bridge.close()
+    if _loop is not None and _loop.is_running():
+        _loop.call_soon_threadsafe(_poll_bridge)
+    else:
+        _poll_bridge()
+
+
+def _start_studio():
+    settings = current_settings()
+    if settings.studio_mode == "vst3":
+        _switch_bridge_mode(settings)
+        return
+    for message in _midi.reconnect(settings):
+        print(f"[MIDI] {message}")
+    _publish_midi_state()
+
 
 # ── 跨重启持久缓存:声卡场景 + 静音记录 + 演唱(伴奏)音量 ──────────────
-# Studio One 和播放器在服务重启期间状态不变,所以把"场景/静音记录"原样存盘、启动时恢复记录
-# (**不发 MIDI**,记录=现实即可继续准确切换);k_vol 恢复后在拉起播放器时下发一次。
+# 只缓存 MIDI 的静音记录及归位要求。VST3 在启动时重新从 Studio One 读取。
 PERSIST_PATH = os.path.join(BASE_DIR, "state_cache.json")
 _persist_lock = threading.Lock()
 # 只有走过启动 _restore_persist(把真实状态载入 STATE)之后才允许写盘。防"某进程 import server 后
@@ -429,23 +514,32 @@ def _restore_persist():
                 pass
     if isinstance(data.get("performer"), str) and data["performer"].strip():
         STATE["performer"] = data["performer"].strip()
-    print(f"[PERSIST] 已恢复: scene={STATE['scene']} k_vol={STATE['k_vol']} "
+    print(f"[PERSIST] 已恢复: midi_scene={_midi.snapshot().get('scene')} k_vol={STATE['k_vol']} "
           f"studio_visible={STATE['studio_visible']} pitch_visible={STATE['pitch_visible']} "
           f"mute={_midi.snapshot()['mute_state']}")
 
 
 def reset_mute_state():
     """归位:把记录重置为"全不静音"。配合"把 4 条 M 都关掉"使用,恢复同步。"""
+    if current_settings().studio_mode != "midi":
+        return
     _midi.reset()
+    _publish_midi_state()
     _save_persist()
+    # 显式归位即使未改变场景，也需要给请求方发回确认。
     _threadsafe_broadcast()
 
 
 def reconnect_midi():
     """设置窗口保存后在工作线程调用，也可用同一份设置重连。"""
-    messages = _midi.reconnect(current_settings())
+    settings = current_settings()
+    if settings.studio_mode != "midi":
+        return []
+    messages = _midi.reconnect(settings)
+    changed = _publish_midi_state()
     _save_persist()
-    _threadsafe_broadcast()
+    if changed:
+        _threadsafe_broadcast()
     return messages
 
 
@@ -810,6 +904,19 @@ _now_mid = None         # 正在唱的 mid(None=空闲)
 async def _capture_loop():
     global _loop
     _loop = asyncio.get_running_loop()
+    if current_settings().studio_mode == "vst3":
+        _poll_bridge()
+
+
+@app.on_event("shutdown")
+async def _release_bridge():
+    global _loop, _bridge_timer, _bridge_snapshot
+    _loop = None
+    if _bridge_timer is not None:
+        _bridge_timer.cancel()
+        _bridge_timer = None
+    _bridge_snapshot = BridgeSnapshot()
+    _bridge.close()
 
 
 def start_smtc_reader():
@@ -1031,11 +1138,30 @@ async def _drive_bgm(direction=None):
 def _handle_cmd(data):
     cmd = data.get("cmd")
     if cmd == "scene":
-        sid = int(data.get("id"))
-        if STATE["studio_connected"] and sid in config.SCENES and STATE["scene"] != sid:
-            _midi.send(current_settings(), sid)
-            # 发送中途断开时也要记住已成功切换的音轨。
-            _save_persist()
+        sid = data.get("id")
+        # 兼容早期客户端的单个数字字符串，避免把 true 或 1.9 误当成开麦。
+        if isinstance(sid, str) and len(sid) == 1 and sid in "12345":
+            sid = int(sid)
+        if type(sid) is not int or sid not in config.SCENES:
+            return
+        settings = current_settings()
+        if not STATE["studio_connected"] or settings.studio_mode != STATE["studio_mode"]:
+            return
+        if settings.studio_mode == "vst3":
+            # 例如从闭麦切湿唱又立即闭麦，最后一次点击必须覆盖尚未处理的指令。
+            with _bridge_send_lock:
+                if current_settings().studio_mode != "vst3" or _quitting.is_set():
+                    return
+                sent = _bridge.send(sid)
+            _poll_bridge(sent=sent)
+            return
+        if STATE["scene"] == sid:
+            _broadcast()
+            return
+        _midi.send(settings, sid)
+        _publish_midi_state()
+        # 发送中途断开时也要记住已成功切换的音轨。
+        _save_persist()
     elif cmd == "bgm":
         action = data.get("action")
         if action == "next":
@@ -1052,6 +1178,8 @@ def _handle_cmd(data):
             # 有方向的播放(联动恢复用),同上。
             asyncio.create_task(_bgm_apply(True))
     elif cmd == "reset_scene":
+        if _midi.needs_reset:
+            return  # 从插件切回时，必须先在电脑端核对混音台，旧客户端不能绕过。
         reset_mute_state()   # 归位:记录重置为全不静音(需你先把 4 条 M 都关掉)
         return
     elif cmd == "studio_toggle":
@@ -1491,7 +1619,8 @@ _DESKTOP_LIVE_COMMANDS = {
     **{f"scene:{sid}": {"cmd": "scene", "id": sid} for sid in config.SCENES},
 }
 
-_PANEL_FIELDS = ("scene", "studio_connected", "player_visible", "studio_visible", "gifts_visible", "lib_count")
+_PANEL_FIELDS = ("scene", "studio_mode", "studio_connected", "studio_pending", "studio_error",
+                 "player_visible", "studio_visible", "gifts_visible", "lib_count")
 _panel_last_values = None
 _panel_refresh_pending = False
 
@@ -3333,10 +3462,19 @@ def _apply_settings(settings):
         messages.append("下次载歌使用新输出。")
     if settings.qq != previous.qq or settings == previous:
         _pycaw_exec.submit(_apply_qq_route)
-    if (not STATE["studio_connected"] or settings == previous or
+    switched = settings.studio_mode != previous.studio_mode
+    if switched:
+        _switch_bridge_mode(settings)
+    if settings.studio_mode == "midi" and (
+            switched or not STATE["studio_connected"] or settings == previous or
             (settings.midi_in and not _midi.feedback_connected) or
             any(getattr(settings, k) != getattr(previous, k)
                 for k in ("midi_out", "midi_in", "midi_channel", "tracks"))):
+        if switched:
+            # VST3 角色与 Mackie 轨道不一定相同，不能把插件状态套用到 MIDI。
+            _midi.reset(require_confirmation=True)
+            if settings.midi_out:
+                messages.append("已切回 MIDI。请在非直播状态下解除四条人声轨静音，再点「静音记录归位」。")
         messages.extend(reconnect_midi())
     return messages
 
@@ -3359,7 +3497,9 @@ def _open_settings(tab=None):
     _settings_window = SettingsWindow(
         _ui_root, background=_window_background, apply=_apply_settings,
         reset_midi=reset_mute_state, connected=lambda: STATE["studio_connected"],
-        feedback_connected=lambda: _midi.feedback_connected)
+        feedback_connected=lambda: _midi.feedback_connected,
+        midi_needs_reset=lambda: _midi.needs_reset,
+        bridge_status=lambda: _bridge_snapshot)
     if tab is not None:
         _settings_window.select_tab(tab)
     _tk_win_close_guard(_settings_window, closed)
@@ -3369,6 +3509,8 @@ def _open_settings(tab=None):
 def _finish_audio_before_exit():
     """让正在切歌或恢复播放的工作线程完成 finally，避免退出后 QQ 会话仍被静音。"""
     _quitting.set()
+    with _bridge_send_lock:
+        _bridge.close()
     if _fading:
         try:
             _pycaw_exec.submit(lambda: None).result(timeout=config.FADE_SECONDS + 5)
@@ -3553,8 +3695,7 @@ def main():
         return
 
     _restore_persist()   # 先恢复上次的场景/静音记录/演唱音量,再起各子系统
-    for message in _midi.reconnect(current_settings()):
-        print(f"[MIDI] {message}")
+    _start_studio()
     # 注意:不要在主线程调 get_qq_volume()——pycaw 的 COM 会和主线程托盘冲突导致崩溃。
     # bgm_vol 改由 _start_bgm_vol_poller() 后台线程周期回读(走 pycaw 专线程,不碰主线程 COM),
     # 首次连接也会异步读一次(见 ws_endpoint)。
@@ -3576,7 +3717,8 @@ def main():
     print("=" * 50)
     print("  直播遥控 · 电脑后台服务已启动")
     print(f"  手机 App / 网页填:   {ip}:{config.PORT}")
-    print(f"  Studio One MIDI:     {'已连接' if STATE['studio_connected'] else '未连接或已禁用，可在托盘设置中重连'}")
+    print(f"  Studio One {STATE['studio_mode'].upper()}:     "
+          f"{'已连接' if STATE['studio_connected'] else '未连接或已禁用，请检查托盘设置'}")
     print("  单击右下角托盘图标打开主窗口，右键可设置音频、显隐控制台或退出。")
     print("=" * 50)
 

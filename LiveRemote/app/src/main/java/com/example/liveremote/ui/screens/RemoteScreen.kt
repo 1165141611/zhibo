@@ -95,9 +95,23 @@ fun RemoteScreen(
 
       Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())
           .padding(start = 16.dp, end = 16.dp, bottom = 22.dp)) {
-        // 声卡场景:只留归位(场景切换在演唱页)
-        SectionLabel("声卡场景", Modifier.padding(bottom = 12.dp))
-        HoldToConfirmButton(label = "归位", hint = "(长按 2 秒归位)", onConfirm = onReset)
+        SectionLabel(if (st.studioMode == "vst3") "声卡场景 · VST3" else "声卡场景", Modifier.padding(bottom = 12.dp))
+        when {
+            st.studioProblem.isNotBlank() -> Text(st.studioProblem, color = C.Warn, fontSize = F.sub)
+            st.studioMode == "midi" -> HoldToConfirmButton(label = "归位", hint = "(长按 2 秒归位)", onConfirm = onReset)
+            st.studioPending -> Text("等待 Studio One 确认，可在演唱页改选", color = C.Accent, fontSize = F.sub)
+            else -> {
+                val channels = st.studioOpenChannels
+                val summary = when {
+                    channels == null -> SCENES.firstOrNull { it.first == st.scene }?.second ?: "未选场景"
+                    channels.isEmpty() -> "四路已闭麦"
+                    else -> SCENES.filter { it.first in channels }.joinToString("、") { it.second } + "已开启"
+                }
+                val prefix = if (st.studioMultiOpen) "多开 · " else "已连接 · "
+                Text(prefix + summary, color = if (st.studioMultiOpen) C.Warn else C.Accent,
+                    fontSize = F.sub, modifier = Modifier.fillMaxWidth())
+            }
+        }
 
         SectionLabel("窗口开关", Modifier.padding(top = 22.dp, bottom = 12.dp))
         Column(

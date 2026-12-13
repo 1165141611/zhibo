@@ -28,7 +28,8 @@ _BLUE, _GREEN, _WARN = ui.ACCENT, ui.OK, ui.WARN
 _TABS = ("声音输出", "Studio One", "本机路径")
 _PATHS = ("library_dir", "res_dir", "adb_path")
 _MIDI = ("midi_out", "midi_in", "midi_channel", "tracks")
-_FIELDS = (("player", "preview", "preview_volume", "qq"), _MIDI, _PATHS)
+_FIELDS = (("player", "preview", "preview_volume", "qq"), ("studio_mode", *_MIDI), _PATHS)
+_ROLES = (("聊天", "Chat"), ("湿唱", "Wet"), ("干唱", "Dry"), ("喇叭", "Horn"))
 _scan = None  # 仅在 Tk 线程读写，快速关窗再打开时复用进行中的扫描
 
 
@@ -80,7 +81,8 @@ def _path_variable(master, automatic, key):
 
 
 class SettingsWindow(tk.Toplevel):
-    def __init__(self, master, *, background, apply, reset_midi, connected, feedback_connected=lambda: False):
+    def __init__(self, master, *, background, apply, reset_midi, connected, feedback_connected=lambda: False,
+                 bridge_status=None, midi_needs_reset=lambda: False):
         super().__init__(master, bg=_BG)
         self.withdraw()
         ui.install(self)
@@ -88,6 +90,11 @@ class SettingsWindow(tk.Toplevel):
         self.background, self.apply = background, apply
         self.reset_midi, self.connected = reset_midi, connected
         self.feedback_connected = feedback_connected
+        self.midi_needs_reset = midi_needs_reset
+        self.bridge_status = bridge_status
+        self._bridge_timer = self._bridge_view = None
+        self.bind("<Unmap>", lambda e: self._stop_bridge() if e.widget is self else None, add="+")
+        self.bind("<Map>", lambda e: self._sync_bridge() if e.widget is self else None, add="+")
         self.saved = audio_settings.current_settings()
         self.pending = None
         self._timer = None
@@ -100,7 +107,7 @@ class SettingsWindow(tk.Toplevel):
         self.px = p = lambda value: round(value * scale)
         self.font, self.small = ui.font(self), ui.font(self, 12)
         set_editor_geometry(self, 584, 516, minimum=(512, 490))
-        head = ui.header(self, "设置", "管理本机的声音输出、MIDI 与曲库路径", icon="settings")
+        head = ui.header(self, "设置", "管理声音输出、Studio One 与曲库路径", icon="settings")
         head.pack(fill="x")
         self.refresh_button = ui.button(head, "刷新设备", self.refresh, icon="refresh", kind="quiet")
         self.refresh_button.pack(side="right")
@@ -181,6 +188,25 @@ class SettingsWindow(tk.Toplevel):
 
     def _studio(self, page):
         p = self.px
+        modes = tk.Frame(page, bg=_CARD)
+        modes.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, p(5)))
+        tk.Label(modes, text="控制模式", font=self.font, bg=_CARD).pack(side="left", padx=(0, p(12)))
+        self.mode_buttons = {}
+        for mode, text in (("midi", "MIDI"), ("vst3", "VST3 插件")):
+            button = ui.button(modes, text, partial(self._choose_mode, mode),
+                               font=ui.font(self, 12, True), pady=p(4), padx=p(14))
+            button.pack(side="left", padx=(0, p(4)))
+            self.mode_buttons[mode] = button
+        self.bridge_label = tk.Label(modes, bg=_CARD, font=ui.font(self, 12, True))
+        self.bridge_label.pack(side="right")
+        self.midi_page = tk.Frame(page, bg=_CARD)
+        self.midi_page.columnconfigure(1, weight=1)
+        self._midi_controls(self.midi_page)
+        self.bridge_page = tk.Frame(page, bg=_CARD)
+        self._bridge_controls(self.bridge_page)
+
+    def _midi_controls(self, page):
+        p = self.px
         self._device(page, "midi_out", "MIDI 发送", 0)
         self._device(page, "midi_in", "MIDI 回传", 1)
         self._label(page, "MIDI 通道", 2)
@@ -191,15 +217,112 @@ class SettingsWindow(tk.Toplevel):
         tracks = tk.Frame(page, bg=_CARD)
         tracks.grid(row=3, columnspan=3, sticky="ew", pady=p(7))
         self.tracks = []
-        for index, name in enumerate(("聊天", "湿唱", "干唱", "喇叭")):
+        for index, (name, _) in enumerate(_ROLES):
             tracks.columnconfigure(index * 2 + 1, weight=1)
             tk.Label(tracks, text=name, bg=_CARD, fg=_TEXT, font=self.font).grid(
                 row=0, column=index * 2, padx=(0, p(4)))
             box = self._combo(tracks, tuple(range(1, 9)), width=2)
             box.grid(row=0, column=index * 2 + 1, sticky="ew", padx=(0, p(9) if index < 3 else 0))
             self.tracks.append(box)
-        self._label(page, "轨道对应 Mackie 当前的 1–8 轨，闭麦会静音所选的四轨。", 4, hint=True)
-        self._label(page, "首次使用或更换映射前，请先在 Studio One 关闭这四轨的 M。", 5, hint=True)
+        self._label(page, "对应 Mackie 当前的 1–8 轨。首次使用或更换映射前请关闭四轨的 M。", 4, hint=True)
+
+    def _bridge_controls(self, page):
+        p = self.px
+        tk.Label(page, text="在 Studio One 的四条人声通道分别插入对应插件，各一份并保持启用。",
+                 bg=_CARD, fg=_DIM, font=self.small).pack(anchor="w", pady=(p(2), p(4)))
+        table = tk.Frame(page, bg=_FIELD, padx=p(8), pady=p(3))
+        table.pack(fill="x", pady=(p(4), 0))
+        table.columnconfigure(2, weight=1)
+
+        def cell(row, column, text, color=_TEXT):
+            label = tk.Label(table, text=text, fg=color, font=self.small, bg=_FIELD,
+                             anchor="e" if column == 3 else "w", width=1 if column == 2 else 0)
+            label.grid(row=row, column=column, sticky="ew", padx=p(6), pady=p(4))
+            return label
+
+        for i, title in enumerate(("场景", "插入插件", "Studio One 通道", "通道状态")):
+            cell(0, i, title, _DIM)
+        self.bridge_rows = []
+        for row, (name, role) in enumerate(_ROLES, 1):
+            cell(row, 0, name)
+            cell(row, 1, "LiveRemote " + role)
+            self.bridge_rows.append((cell(row, 2, "—", _DIM), cell(row, 3, "—", _DIM)))
+        self.bridge_hint = tk.Label(page, bg=_CARD, font=self.small, anchor="w",
+                                    justify="left", wraplength=p(428))
+        self.bridge_hint.pack(fill="x", pady=(p(5), 0))
+
+    def _choose_mode(self, mode):
+        if self.saving or mode == self.studio_mode:
+            return
+        self.studio_mode = mode
+        self._show_mode()
+        self._changed()
+
+    def _show_mode(self):
+        for key, button in self.mode_buttons.items():
+            selected = key == self.studio_mode
+            bg = ui.ACTIVE if selected else ui.BUTTON
+            button.configure(bg=bg, highlightbackground=bg, fg=_BLUE if selected else _DIM)
+        vst = self.studio_mode == "vst3"
+        show, hide = (self.bridge_page, self.midi_page) if vst else (self.midi_page, self.bridge_page)
+        hide.grid_remove()
+        show.grid(row=1, column=0, columnspan=3, sticky="ew")
+        self.reset_button.configure(state="normal" if self.saved.studio_mode == "midi" else "disabled")
+        self._sync_bridge()
+
+    def _stop_bridge(self):
+        if self._bridge_timer is not None:
+            self.after_cancel(self._bridge_timer)
+            self._bridge_timer = None
+
+    def _sync_bridge(self):
+        """只在当前页显示已启用的 VST3 时轮询，只读服务快照，不向宿主发指令。"""
+        self._stop_bridge()
+        if self.studio_mode != "vst3":
+            self.bridge_label.configure(text="")
+            self._bridge_view = None
+        elif self.tab_index == 1:
+            if self.saved.studio_mode != "vst3":
+                self._render_bridge("尚未启用", "单击「保存设置」启用 VST3 控制。", _DIM)
+            else:
+                self._poll_bridge()
+
+    def _poll_bridge(self):
+        self._bridge_timer = None
+        try:
+            snapshot = self.bridge_status() if self.bridge_status else None
+        except OSError:
+            snapshot = None
+        if snapshot is None or not snapshot.connected:
+            reason = snapshot.error if snapshot else ""
+            self._render_bridge("未连接", reason or "未收到插件状态。请检查 Studio One 是否已加载四个插件。", _WARN)
+        elif snapshot.pending:
+            self._render_bridge("等待确认", snapshot.error or "等待 Studio One 确认，表格显示最近一次实际回读。",
+                                _WARN, snapshot.names, snapshot.muted)
+        else:
+            scene = snapshot.scene
+            current = "闭麦" if scene == 5 else (_ROLES[scene - 1][0] if scene in (1, 2, 3, 4) else "")
+            title = f"{current} · 已连接" if current else "已连接"
+            self._render_bridge(title, snapshot.error or "显示 Studio One 的实际静音状态。闭麦会静音这四个通道。",
+                                _WARN if snapshot.error else _GREEN, snapshot.names, snapshot.muted)
+        if self.bridge_status:
+            self._bridge_timer = self.after(450, self._poll_bridge)
+
+    def _render_bridge(self, title, hint, color, names=(), muted=()):
+        view = (title, hint, color, names, muted)
+        if view == self._bridge_view:
+            return
+        self._bridge_view = view
+        self.bridge_label.configure(text=title, fg=color)
+        self.bridge_hint.configure(text=hint, fg=color if color == _WARN else _DIM)
+        for i, (track, status) in enumerate(self.bridge_rows):
+            track.configure(text=names[i] if i < len(names) and names[i] else "—")
+            if i >= len(muted):
+                status.configure(text="—", fg=_DIM)
+            elif muted[i]:
+                status.configure(text="静音", fg=_DIM)
+            else:
+                status.configure(text="未静音", fg=_GREEN)
 
     def _paths(self, page):
         self.path_values = {}
@@ -241,6 +364,8 @@ class SettingsWindow(tk.Toplevel):
         self.channel.set(data.midi_channel)
         for box, number in zip(self.tracks, data.tracks):
             box.set(number)
+        self.studio_mode = data.studio_mode
+        self._show_mode()
         for key, default in zip(_PATHS, config.DEFAULT_PATHS):
             path = getattr(data, key)
             self.path_values[key].set(path or default)
@@ -251,7 +376,7 @@ class SettingsWindow(tk.Toplevel):
         values = {key: self.values[key][box.current()] for key, box in self.boxes.items()}
         for key, field in self.path_values.items():
             values[key] = "" if key in self.automatic_paths else field.get().strip()
-        return audio_settings.Settings(**values, preview_volume=self.level.get(),
+        return audio_settings.Settings(**values, preview_volume=self.level.get(), studio_mode=self.studio_mode,
                                        midi_channel=int(self.channel.get()),
                                        tracks=tuple(int(box.get()) for box in self.tracks))
 
@@ -263,6 +388,12 @@ class SettingsWindow(tk.Toplevel):
         if self.saving or self.pending is not None:
             return
         data = self._read()
+        if self.tab_index == 1 and data.studio_mode == "vst3":
+            return self._message("VST3 模式无需 MIDI 回传或静音记录归位。切换模式会保留 MIDI 配置。")
+        if self.tab_index == 1 and self.saved.studio_mode != data.studio_mode:
+            return self._message("保存后切换至 MIDI 控制。请先检查发送端口、通道和轨道。")
+        if self.tab_index == 1 and data.midi_out and self.midi_needs_reset():
+            return self._message("场景切换已暂停。请在非直播状态下解除四条人声轨静音，再点「静音记录归位」。", _WARN)
         if self.tab_index == 1 and data.midi_in == self.saved.midi_in and data.midi_in:
             if self.connected() and not self.feedback_connected():
                 return self._message("MIDI 回传未连接，暂用本地静音记录。接好设备后刷新并保存即可重试。", _WARN)
@@ -302,12 +433,15 @@ class SettingsWindow(tk.Toplevel):
             if i != index:
                 self.pages[i].grid_remove()
         self.pages[index].grid()
+        self._sync_bridge()
         self._changed()
 
     def _cancel_timer(self, event):
-        if event.widget is self and self._timer is not None:
-            self.after_cancel(self._timer)
-            self._timer = None
+        if event.widget is self:
+            self._stop_bridge()
+            if self._timer is not None:
+                self.after_cancel(self._timer)
+                self._timer = None
 
     def _wait(self, future, done):
         self.pending = future
@@ -342,7 +476,7 @@ class SettingsWindow(tk.Toplevel):
             self.devices, self.default, self.errors = result
             self._set_devices(self._read())
             self._changed()
-            if self.errors:
+            if self.errors and not (self.tab_index == 1 and self.studio_mode == "vst3"):
                 self._message(" ".join(self.errors), _WARN)
             elif audio_settings.load_error:
                 self._message(audio_settings.load_error, _WARN)
@@ -352,8 +486,11 @@ class SettingsWindow(tk.Toplevel):
         self._wait(_scan, show)
 
     def _reset(self):
-        if self.saving:
+        if self.saving or self.saved.studio_mode != "midi" or self.studio_mode != "midi":
             return
+        draft = self._read()
+        if any(getattr(draft, k) != getattr(self.saved, k) for k in _MIDI):
+            return self._message("请先保存 MIDI 映射，再确认静音记录归位。", _WARN)
         if messagebox.askyesno("静音记录归位", "请确认 Studio One 当前四条人声轨的 M 均已关闭。\n"
                                "将已保存映射的记录重置为全部未静音？", parent=self, default="no"):
             self.reset_midi()
@@ -372,6 +509,9 @@ class SettingsWindow(tk.Toplevel):
         if self.pending is not None:
             return
         data = self._read()
+        if data.studio_mode == "vst3":
+            # 保存插件模式时不把已隐藏、可能只编辑了一半的 MIDI 映射写入配置。
+            data = replace(data, **{k: getattr(self.saved, k) for k in _MIDI})
         try:
             data.validate()
         except ValueError as exc:
@@ -388,6 +528,12 @@ class SettingsWindow(tk.Toplevel):
 
         def done(warnings):
             self.saved = data
+            if data.studio_mode == "vst3":
+                self._set_devices(replace(self._read(), midi_out=data.midi_out, midi_in=data.midi_in))
+                self.channel.set(data.midi_channel)
+                for box, number in zip(self.tracks, data.tracks):
+                    box.set(number)
+            self._show_mode()
             if warnings:
                 self._message("已保存。" + " ".join(warnings), _WARN)
             else:

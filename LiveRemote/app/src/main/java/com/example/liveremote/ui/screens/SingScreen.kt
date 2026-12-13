@@ -165,17 +165,30 @@ private fun ControlBar(
                 }
             }
         }
-        // 声卡场景快切行(电脑直播模式;手机模式没有声卡 MIDI)
+        // 电脑端回传确认后才高亮场景，等待宿主时仍可改选。
+        if (st.hasScenes && st.connected && st.studioProblem.isNotBlank()) {
+            Text(st.studioProblem, color = C.Warn, fontSize = F.pill, maxLines = 1,
+                overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(bottom = 4.dp))
+        }
         if (st.hasScenes) Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 5.dp)) {
-            Text("声卡", color = C.TextFaint, fontSize = F.micro, fontWeight = FontWeight.Bold)
-            Row(Modifier.padding(start = 6.dp).weight(1f), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            val (label, color) = when {
+                st.studioPending -> "待确认" to C.Accent
+                st.studioMultiOpen -> "多开" to C.Warn
+                st.studioMode == "vst3" -> "VST3" to C.TextFaint
+                else -> "声卡" to C.TextFaint
+            }
+            Text(label, color = color, fontSize = F.micro,
+                fontWeight = FontWeight.Bold, modifier = Modifier.width(38.dp))
+            val showPreset = st.studioProblem.isBlank() && !st.studioPending && !st.studioMultiOpen
+            Row(Modifier.padding(start = 6.dp).weight(1f).alpha(if (st.canSwitchScene) 1f else 0.4f),
+                horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 SCENES.forEach { (id, name) ->
-                    val active = id == st.scene
+                    val active = showPreset && id == st.scene
                     Box(
                         Modifier.weight(1f).height(34.dp).clip(RoundedCornerShape(10.dp))
                             .background(if (active) C.Accent else Color(0xFF1A1D25))
                             .border(1.dp, if (active) Color.Transparent else C.Stroke2, RoundedCornerShape(10.dp))
-                            .noRippleClick { onScene(id) },
+                            .noRippleClick(enabled = st.canSwitchScene) { onScene(id) },
                         contentAlignment = Alignment.Center,
                     ) { Text(name, color = if (active) C.OnAccent else Color(0xFF9AA0B0), fontSize = F.sub, fontWeight = FontWeight.Bold) }
                 }

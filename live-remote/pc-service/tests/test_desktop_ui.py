@@ -143,6 +143,35 @@ class WidgetTests(unittest.TestCase):
         self.assertEqual(view._remote_address.cget("text"), "192.168.10.7:8765")
         self.assertTrue(view._refresh_ip.instate(["disabled"]))
 
+    def test_vst3_scene_waits_for_confirmation_and_allows_override(self):
+        invoke = Mock()
+        view = DesktopPanelView(self.root, url="", invoke=invoke, on_toggle_pin=Mock())
+        state = dict(service_ready=True, studio_mode="vst3", studio_connected=True, scene=2)
+        view.render(state)
+        self.assertIn("VST3 已连接", view._midi.cget("text"))
+        self.assertEqual(view._scenes[2]._presentation[1], "active")
+        view.render(dict(state, studio_error="静音回读与目标场景不一致"))
+        self.assertIn("切换失败", view._midi.cget("text"))
+        self.assertEqual(view._scenes[2]._presentation[1], "regular")
+        view.render(dict(state, scene=None))
+        self.assertIn("多轨开启", view._midi.cget("text"))
+        state["studio_pending"] = True
+        view.render(state)
+        self.assertIn("待确认", view._midi.cget("text"))
+        self.assertEqual(view._scenes[2]._presentation[1], "regular")
+        view._scenes[5].invoke()
+        invoke.assert_called_once_with("scene:5")
+        state["studio_connected"] = False
+        view.render(state)
+        self.assertIn("连接 VST3", view._midi.cget("text"))
+        self.assertTrue(view._scenes[5].instate(["disabled"]))
+        view.render(dict(state, studio_mode="midi", studio_error="请先在电脑端确认静音记录归位"))
+        self.assertIn("待归位", view._midi.cget("text"))
+        self.assertTrue(view._scenes[5].instate(["disabled"]))
+        state.update(studio_mode="midi", studio_connected=True)
+        view.render(state)
+        self.assertIn("MIDI 已连接", view._midi.cget("text"))
+
     def test_theme_install_does_not_reset_styles_or_leak_images(self):
         icons = [ui.icon(self.root, "music")]
         for _ in range(3):

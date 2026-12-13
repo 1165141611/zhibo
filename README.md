@@ -8,7 +8,7 @@
 │  直播遥控系统                                                  │
 │  [安卓 App: LiveRemote] --WiFi/WebSocket--> [PC服务: live-remote]      │
 │   (电脑直播模式;另有手机直播模式:曲库同步到手机后本机放伴奏)       │
-│                                                  ├─ MIDI → Studio One 声卡场景 │
+│                                                  ├─ MIDI / VST3 ↔ Studio One 声卡场景 │
 │                                                  └─ SMTC(winrt)/pycaw → QQ音乐 BGM │
 ├─────────────────────────────────────────────────────────────┤
 │  自制K歌播放器                                                 │
@@ -20,7 +20,7 @@
 
 | 目录 | 是什么 | 技术栈 | 文档 |
 |---|---|---|---|
-| [`live-remote/`](live-remote/) | Windows 控制台、曲库管理、网页遥控和直播后台服务 | Python / Tk / FastAPI + WebSocket | [README](live-remote/README.md) · [DEV_LOG](live-remote/DEV_LOG.md) |
+| [`live-remote/`](live-remote/) | Windows 控制台、曲库管理、网页遥控、直播后台服务和可选的 Studio One 插件 | Python / Tk / FastAPI + WebSocket / C++ | [README](live-remote/README.md) · [VST3 桥接](live-remote/studio-bridge/README.md) · [DEV_LOG](live-remote/DEV_LOG.md) |
 | [`LiveRemote/`](LiveRemote/) | 安卓 App:电脑直播=全屏遥控/点歌/看词;手机直播=本机播伴奏(曲库从电脑同步,离线可用) | Kotlin / Compose | [README](LiveRemote/README.md) |
 | [`karaoke-player/`](karaoke-player/) | 自制干净歌词/音高/伴奏播放器 | Python / PySide6 + sounddevice | [README](karaoke-player/README.md) |
 
@@ -28,7 +28,8 @@
 
 ## 两套系统的关系
 
-- **直播遥控系统**支持电脑和手机切换声卡场景、控制直播窗口。Windows 控制台可收成贴边悬浮球，托盘右键可显隐控制台、打开设置或退出。在「设置」中可选择伴奏和试听输出、QQ 音乐音量控制设备、Studio One 端口与轨道，并配置换机后的曲库路径。
+- **直播遥控系统**支持电脑和手机切换声卡场景、控制直播窗口。Windows 控制台可收成贴边悬浮球，托盘右键可显隐控制台、打开设置或退出。在「设置」中可选择伴奏和试听输出、QQ 音乐音量控制设备，并配置换机后的曲库路径。
+  Studio One 默认沿用 MIDI 端口与轨道映射。要直接同步混音台静音状态，可在聊天、湿唱、干唱、喇叭四条通道分别加载对应插件，再到「设置 → Studio One」选择「VST3 插件」并保存。该模式无需 loopMIDI。
   控制台「管理」可直接打开曲库、扫描导入、绿幕样式、礼物配置、演唱者和设置。桌面工具和独立试听窗统一采用深色界面，常用快捷键见 [电脑端操作说明](live-remote/README.md#5-使用-windows-主窗口)。
   安卓 App 提供演唱、队列和遥控三个页签。手机直播模式在手机本机播放伴奏(整库明文 PCM 同步到手机,
   pc-service 边读边解密下发),歌词/音准线给主播自己看,QQ音乐 联动走音频焦点;电脑直播模式原样保留。

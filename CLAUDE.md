@@ -8,6 +8,7 @@
 三个正式子项目,详见 [README.md](README.md)。一句话:
 - `live-remote/` = PC 遥控服务(Python/FastAPI)和可贴边停靠的 Windows 主窗口。托盘负责唤出、收起、设置和退出。
   PC 界面与试听窗复用 `pc-service/desktop_theme.py`、`desktop_slider.py` 和 `desktop_dpi.py`。Tk 图像按解释器和 DPI 缓存，只在创建它的界面线程访问。托盘通过 `_ui_post` 调出菜单。
+  [`studio-bridge/`](live-remote/studio-bridge/README.md) 是可选的原生 C++ VST3 桥接插件。插件音频线程只做直通，宿主控制和回读在界面线程执行。
 - `LiveRemote/` = 安卓遥控 App(Kotlin),开发中。**双模式**(2026-10-11):电脑直播(遥控 pc-service)/ 手机直播
   (本机 `audio/LocalEngine` 放伴奏,曲库从 pc-service `phone_sync.py` 同步到手机私有目录,离线可用)。
 - `karaoke-player/` = PC 服务托管的多曲 K 歌播放器（Python/PySide6）。`audio_output.py` 负责伴奏和试听的 WASAPI 选择，`app_icon.py` 提供托盘、Tk 和 Qt 共用的图标与任务栏标识。
@@ -41,7 +42,10 @@
 - **adb**:`D:\scrcpy-win64-v3.3.1\adb.exe`(随 scrcpy 附带)。安卓手机常连在 `192.168.1.6:5555`。
 - **声卡**:ROUTIST R2(虚拟路由多通道)+ Studio One。
   - 本机伴奏默认走 `PLAYBACK 1/2 (ROUTIST R2)`。托盘设置可指定完整输出名，播放进程在 WASAPI 中解析，禁止固定索引回退。
-    设备、MIDI、曲库与工具路径存于本机 `%LOCALAPPDATA%\LiveRemote\settings.json`。服务启动时把目录传给播放器，载歌时传入当次选择。
+    设备、Studio One 控制模式、MIDI 映射、曲库与工具路径存于本机 `%LOCALAPPDATA%\LiveRemote\settings.json`。服务启动时把目录传给播放器，载歌时传入当次选择。
+  - Studio One 的 `studio_mode` 默认 `midi`（含旧配置）。手动选 `vst3` 并保存后，`pc-service/studio_bridge.py` 通过本机共享内存连接当前乐曲的 Chat、Wet、Dry、Horn 四个角色。两种控制方式互斥，VST3 断线不自动改发 MIDI。
+    场景以宿主回读为准，`studio_pending` 期间仍可改选。切回 MIDI 后需在电脑确认归位，`midi_needs_reset` 随本机记录保存。真机联调先用独立空白乐曲，再用工程副本，保留原文件。
+    本机已使用 VST3 乐曲副本，loopMIDI 已退出并取消自启。默认回归使用 `studio-bridge/build.py --test` 的独立会话，不向真实混音台发送测试指令。
   - **别往 `PLAYBACK 3/4` 灌音频**(麦克风监听通道,会回授炸麦)。
   - 推流采集链路:音乐→`PLAYBACK 1/2`→Studio One「他人听」总线→ASIO `PLAYBACK 3/4`→
     `VIRTUAL REC 3/4`→直播伴侣主麦克风。**直播间没声先查 Windows 里 `VIRTUAL REC 3/4`
@@ -88,7 +92,7 @@
   `live-remote/DEV_LOG.md` 二·补。**K歌整合已全面接入并持续打磨**:手动曲库
   导入器 + 托管 K歌播放器子进程 + 点歌队列/播放控制 WS API + **主窗口曲库管理页(勾选加歌单/编辑歌名/播放切歌/
   搜索防抖/Live筛选/勾选排序/可见行复用)**;
-  跨重启缓存(场景/音量/Studio显隐/音准线显隐/字体/歌单)存 `state_cache.json`。
+  跨重启缓存(MIDI 场景/音量/Studio显隐/音准线显隐/字体/歌单)存 `state_cache.json`。
   **点歌逻辑打磨(2026-07-15)**:空队列点第一首也不自动开唱(`k_enqueue` 空闲时只 `load` 载入开头暂停),
   与"唱完切下首暂停"一致,首歌待唱期间 BGM 顶着、主播手动按播放开唱。
   **曲库导入**通过主窗口「管理 → 扫描导入」手动发起，从两端读取缓存

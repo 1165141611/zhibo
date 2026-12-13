@@ -84,6 +84,7 @@ function request(element, command, message, confirm) {
 
 function setConnection(next, message) {
   connection = next;
+  if (next !== "online") setFeedback(ui.sceneFeedback, "");
   ui.connection.dataset.state = next;
   setText(ui.connectionStatus, message);
   ui.retry.hidden = next !== "offline";
@@ -173,12 +174,46 @@ function toggleReset(open, moveFocus = false) {
   if (moveFocus) (open ? ui.resetCancel : ui.reset).focus();
 }
 
+function studioReady() {
+  // 旧版 MIDI 服务没有连接字段。VST3 必须明确返回就绪。
+  return state.studio_connected === true ||
+    (state.studio_mode !== "vst3" && state.studio_connected === undefined);
+}
+
+function renderScenes(online) {
+  const usesBridge = state.studio_mode === "vst3";
+  const ready = online && studioReady();
+  if ((!ready || usesBridge) && !ui.resetConfirm.hidden) toggleReset(false);
+  ui.reset.hidden = usesBridge;
+  setDisabled(ui.reset, !ready || usesBridge);
+
+  let label = "未选择";
+  for (const button of ui.scenes) {
+    setDisabled(button, !ready);
+    const active = ready && !state.studio_pending && !state.studio_error && Number(button.dataset.scene) === state.scene;
+    const pressed = String(active);
+    if (button.getAttribute("aria-pressed") !== pressed) button.setAttribute("aria-pressed", pressed);
+    if (active) label = button.textContent;
+  }
+  if (ready && usesBridge && state.scene == null && state.studio_muted?.length === 4) {
+    const open = ["聊天", "湿唱", "干唱", "喇叭"].filter((_, i) => state.studio_muted[i] === false);
+    if (open.length > 1) label = open.join("、");
+  }
+  const warning = String(!ready || Boolean(state.studio_error));
+  if (ui.sceneStatus.dataset.warning !== warning) ui.sceneStatus.dataset.warning = warning;
+  let status = "当前 · " + label;
+  if (!online) status = "声卡状态未知";
+  else if (state.studio_error) status = state.studio_error;
+  else if (!ready) status = usesBridge ? "VST3 未连接" : "MIDI 未连接";
+  else if (state.studio_pending) status = "等待 Studio One 确认…";
+  setText(ui.sceneStatus, status);
+}
+
 function renderControls() {
   const online = connection === "online";
   const queueSize = state.queue?.length ?? 0;
-  const midiAvailable = state.studio_connected !== false;
+  renderScenes(online);
   setDisabled(ui.studio, !online);
-  setDisabled(ui.reset, !online);
   setDisabled(ui.karaokePlay, !online || !state.now);
   setDisabled(ui.karaokeNext, !online || !queueSize);
   setDisabled(ui.player, !online || typeof state.player_visible !== "boolean");
@@ -186,7 +221,6 @@ function renderControls() {
   setDisabled(ui.bgmPrev, !online);
   setDisabled(ui.bgmNext, !online);
   setDisabled(ui.volume, !online);
-  for (const button of ui.scenes) setDisabled(button, !online || !midiAvailable);
 }
 
 function renderVolume() {
@@ -257,19 +291,14 @@ function updateClocks() {
 }
 
 function updateState(message) {
+  const wasBridge = state.studio_mode === "vst3";
   state = { ...state, ...message };
-
-  let sceneLabel = "未选择";
-  for (const button of ui.scenes) {
-    const active = Number(button.dataset.scene) === state.scene;
-    const pressed = String(active);
-    if (button.getAttribute("aria-pressed") !== pressed) button.setAttribute("aria-pressed", pressed);
-    if (active) sceneLabel = button.textContent;
+  // 切换控制方式或断开时，新状态不能确认旧场景指令（尤其是 scene=null 的归位）。
+  const previous = feedback.get(ui.sceneFeedback);
+  if (previous && previous.command !== "studio_toggle" &&
+      (wasBridge !== (state.studio_mode === "vst3") || !studioReady() || state.studio_error)) {
+    setFeedback(ui.sceneFeedback, "");
   }
-  const midiUnavailable = state.studio_connected === false;
-  const midiWarning = String(midiUnavailable);
-  if (ui.sceneStatus.dataset.warning !== midiWarning) ui.sceneStatus.dataset.warning = midiWarning;
-  setText(ui.sceneStatus, midiUnavailable ? "MIDI 未连接" : "当前 · " + sceneLabel);
   setText(ui.studio, state.studio_visible ? "隐藏 Studio One" : "显示 Studio One");
 
   const track = state.now;
@@ -307,7 +336,8 @@ function updateState(message) {
 for (const button of ui.scenes) {
   button.addEventListener("click", () => {
     const id = Number(button.dataset.scene);
-    request(ui.sceneFeedback, { cmd: "scene", id }, "正在切换场景…", snapshot => snapshot.scene === id);
+    request(ui.sceneFeedback, { cmd: "scene", id }, "正在切换场景…",
+      snapshot => !snapshot.studio_pending && !snapshot.studio_error && snapshot.scene === id);
   });
 }
 
