@@ -1,13 +1,23 @@
 """只用 Tcl 变量验证设置草稿，不创建窗口或枚举硬件。"""
+import subprocess
 import tkinter as tk
 import unittest
 from unittest.mock import Mock, patch
 
 from audio_settings import Settings
-from settings_window import SettingsWindow, _PATHS, _path_variable
+from settings_window import SettingsWindow, _PATHS, _path_variable, discover_devices
 
 
 class SettingsWindowTests(unittest.TestCase):
+    def test_scan_does_not_inherit_detached_console(self):
+        with patch("settings_window.subprocess.run") as run, \
+                patch("settings_window.winmm_midi.list_output_names", return_value=[]), \
+                patch("settings_window.winmm_midi.list_input_names", return_value=[]):
+            run.return_value.stdout = '[["耳机"],"耳机"]'
+            devices, default, errors = discover_devices()
+            self.assertEqual((devices["player"], default, errors), (["耳机"], "耳机", []))
+            self.assertEqual(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+
     def test_explicit_default_path_survives_refresh_and_new_defaults(self):
         tk_root = tk.Tcl()
         window = SettingsWindow.__new__(SettingsWindow)

@@ -12,6 +12,8 @@ from tkinter import filedialog, messagebox, ttk
 import audio_settings
 import config
 import winmm_midi
+import desktop_theme as ui
+from desktop_slider import Slider
 from desktop_dpi import desktop_dpi_scale, set_editor_geometry
 
 # 与服务及播放器共享输出策略，不在此进程加载 PortAudio。
@@ -20,9 +22,9 @@ if config.KARAOKE_DIR not in sys.path:
 from audio_output import LEGACY_OUTPUT, is_monitor_output
 
 
-_BG, _CARD, _FIELD = "#10141C", "#191F2B", "#243042"
-_TEXT, _DIM, _LINE = "#F1F5FB", "#ADBCD0", "#35455B"
-_BLUE, _GREEN, _WARN = "#67D8F7", "#79DCAF", "#FFD194"
+_BG, _CARD, _FIELD = ui.BG, ui.CARD, ui.FIELD
+_TEXT, _DIM, _LINE = ui.TEXT, ui.MUTED, ui.LINE
+_BLUE, _GREEN, _WARN = ui.ACCENT, ui.OK, ui.WARN
 _TABS = ("声音输出", "Studio One", "本机路径")
 _PATHS = ("library_dir", "res_dir", "adb_path")
 _MIDI = ("midi_out", "midi_in", "midi_channel", "tracks")
@@ -36,7 +38,7 @@ def discover_devices():
     try:
         result = subprocess.run(
             [sys.executable, os.path.join(config.KARAOKE_DIR, "audio_output.py")],
-            capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=8,
+            stdin=subprocess.DEVNULL, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=8,
             text=True, encoding="utf-8", errors="replace", check=True)
         names, default = json.loads(result.stdout)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -81,6 +83,7 @@ class SettingsWindow(tk.Toplevel):
     def __init__(self, master, *, background, apply, reset_midi, connected, feedback_connected=lambda: False):
         super().__init__(master, bg=_BG)
         self.withdraw()
+        ui.install(self)
         self.title("设置 · 直播遥控")
         self.background, self.apply = background, apply
         self.reset_midi, self.connected = reset_midi, connected
@@ -95,30 +98,31 @@ class SettingsWindow(tk.Toplevel):
         self.tab_index = 0
         scale = desktop_dpi_scale(self)
         self.px = p = lambda value: round(value * scale)
-        self.font = ("Microsoft YaHei UI", -p(13))
-        self.small = ("Microsoft YaHei UI", -p(12))
-        self._combo_style()
-        set_editor_geometry(self, 536, 448, minimum=(490, 432))
-
-        top = tk.Frame(self, bg=_BG)
-        top.pack(fill="x", padx=p(18), pady=(p(16), p(12)))
+        self.font, self.small = ui.font(self), ui.font(self, 12)
+        set_editor_geometry(self, 584, 516, minimum=(512, 490))
+        head = ui.header(self, "设置", "管理本机的声音输出、MIDI 与曲库路径", icon="settings")
+        head.pack(fill="x")
+        self.refresh_button = ui.button(head, "刷新设备", self.refresh, icon="refresh", kind="quiet")
+        self.refresh_button.pack(side="right")
         self.tabs = []
+        top = tk.Frame(self, bg=_BG)
+        top.pack(fill="x", padx=p(18), pady=(0, p(10)))
         for i, title in enumerate(_TABS):
-            btn = self._button(top, title, partial(self.select_tab, i))
+            btn = ui.button(top, title, partial(self.select_tab, i), font=ui.font(self, 13, True))
             btn.pack(side="left", padx=(0, p(4)))
             self.tabs.append(btn)
-        self.refresh_button = self._button(top, "刷新设备", self.refresh)
-        self.refresh_button.pack(side="right")
+            self.bind(f"<Control-Key-{i+1}>", lambda e, idx=i: self.select_tab(idx))
+        self.bind("<F5>", lambda e: self.refresh())
 
         bottom = tk.Frame(self, bg=_BG)
         bottom.pack(side="bottom", fill="x", padx=p(18), pady=(0, p(15)))
-        self.defaults = self._button(bottom, "恢复本页默认", self.restore)
+        self.defaults = ui.button(bottom, "恢复本页默认", self.restore, icon="reset", kind="quiet")
         self.defaults.pack(side="left")
-        self.save_button = self._button(bottom, "保存设置", self.save, primary=True)
+        self.save_button = ui.button(bottom, "保存设置", self.save, icon="check", kind="primary")
         self.save_button.pack(side="right")
-        self._button(bottom, "关闭", self.close).pack(side="right", padx=p(8))
+        ui.button(bottom, "关闭", self.close).pack(side="right", padx=p(8))
         self.status = tk.Label(self, bg=_BG, fg=_DIM, anchor="w", font=self.small, height=2,
-                               wraplength=p(450), justify="left")
+                               wraplength=p(468), justify="left")
         self.status.pack(side="bottom", fill="x", padx=p(20), pady=p(5))
 
         body = tk.Frame(self, bg=_CARD, highlightthickness=1, highlightbackground=_LINE)
@@ -141,36 +145,6 @@ class SettingsWindow(tk.Toplevel):
         self.refresh()
         self.deiconify()
 
-    def _combo_style(self):
-        style = ttk.Style(self)
-        if "Live.field" not in style.element_names():
-            for part in ("field", "downarrow"):
-                style.element_create("Live." + part, "from", "clam", "Combobox." + part)
-        style.layout("Live.TCombobox", [
-            ("Live.field", {"sticky": "nswe", "children": [
-                ("Live.downarrow", {"side": "right", "sticky": "ns"}),
-                ("Combobox.padding", {"sticky": "nswe", "children": [
-                    ("Combobox.textarea", {"sticky": "nswe"})]})]})])
-        style.configure("Live.TCombobox", padding=self.px(5), arrowsize=self.px(15),
-                        background=_FIELD, fieldbackground=_FIELD, arrowcolor=_BLUE,
-                        bordercolor=_LINE, lightcolor=_FIELD, darkcolor=_FIELD)
-        style.map("Live.TCombobox", fieldbackground=[("readonly", _FIELD)],
-                  foreground=[("readonly", _TEXT)], selectforeground=[("readonly", _TEXT)],
-                  selectbackground=[("readonly", _FIELD)], bordercolor=[("focus", _BLUE)])
-        for opt, value in (("background", _FIELD), ("foreground", _TEXT),
-                           ("selectBackground", _BLUE), ("selectForeground", _BG),
-                           ("font", self.font)):
-            self.option_add(f"{self}*TCombobox*Listbox.{opt}", value)
-
-    def _button(self, parent, title, command, primary=False):
-        button = tk.Button(parent, text=title, font=self.font, command=command, cursor="hand2",
-                           fg=_BG if primary else _TEXT, bg=_BLUE if primary else _FIELD,
-                           activebackground="#86E3FB" if primary else _LINE,
-                           activeforeground=_BG if primary else _TEXT, relief="flat", bd=0,
-                           padx=self.px(13), pady=self.px(6), takefocus=True)
-        button.bind("<Return>", lambda _: button.invoke())
-        return button
-
     def _label(self, page, text, row, *, hint=False):
         label = tk.Label(page, bg=_CARD, text=text, font=self.small if hint else self.font,
                          fg=_DIM if hint else _TEXT, anchor="w", justify="left")
@@ -180,7 +154,7 @@ class SettingsWindow(tk.Toplevel):
 
     def _combo(self, parent, values=(), width=1):
         box = ttk.Combobox(parent, state="readonly", values=values, font=self.font,
-                           style="Live.TCombobox", width=width, height=10)
+                           width=width, height=10)
         box.bind("<MouseWheel>", lambda _: "break")  # 避免滚动时误换输出
         box.bind("<<ComboboxSelected>>", self._changed)
         return box
@@ -196,10 +170,7 @@ class SettingsWindow(tk.Toplevel):
         self._device(page, "preview", "导入试听", 1)
         self._label(page, "试听音量", 2)
         self.level = tk.IntVar(self)
-        slider = tk.Scale(page, orient="horizontal", from_=0, to=100, variable=self.level,
-                          bg=_BLUE, troughcolor=_LINE, activebackground="#A4E8FA", highlightthickness=0,
-                          bd=0, width=p(10), sliderlength=p(17), sliderrelief="flat", showvalue=False,
-                          command=self._changed)
+        slider = Slider(page, from_=0, to=100, variable=self.level, command=self._changed)
         slider.grid(row=2, column=1, sticky="ew", pady=p(6))
         self.volume = tk.Label(page, bg=_CARD, fg=_BLUE, font=self.font, width=5)
         self.volume.grid(row=2, column=2, sticky="e")
@@ -215,7 +186,7 @@ class SettingsWindow(tk.Toplevel):
         self._label(page, "MIDI 通道", 2)
         self.channel = self._combo(page, tuple(range(1, 17)), width=5)
         self.channel.grid(row=2, column=1, sticky="w", pady=p(5))
-        self.reset_button = self._button(page, "静音记录归位", self._reset)
+        self.reset_button = ui.button(page, "静音记录归位", self._reset)
         self.reset_button.grid(row=2, column=2, sticky="e")
         tracks = tk.Frame(page, bg=_CARD)
         tracks.grid(row=3, columnspan=3, sticky="ew", pady=p(7))
@@ -241,7 +212,7 @@ class SettingsWindow(tk.Toplevel):
                              insertbackground=_TEXT, bd=0, highlightbackground=_LINE,
                              highlightcolor=_BLUE, highlightthickness=1)
             entry.grid(row=idx * 2 + 1, columnspan=2, sticky="ew", ipady=self.px(6))
-            self._button(page, "浏览", partial(self._browse, idx)).grid(
+            ui.button(page, "浏览", partial(self._browse, idx), icon="folder").grid(
                 row=idx * 2 + 1, column=2, padx=(self.px(8), 0))
         self._label(page, "路径修改重启后生效。选择曲库只会切换目录，不会搬移歌曲。", 6, hint=True)
 
@@ -321,12 +292,13 @@ class SettingsWindow(tk.Toplevel):
             return self._message("MIDI 发送与回传端口已连接" if data.midi_in else "MIDI 发送端口已连接", _GREEN)
         if self.saved.paths != config.STARTUP_PATHS:
             return self._message("有待生效的路径修改，请重启电脑端服务。", _WARN)
-        self._message("请选曲库根目录。现有曲库的根目录中包含 library.json。")
+        self._message("已有曲库请选包含 library.json 的文件夹。")
 
     def select_tab(self, index):
         self.tab_index = index
         for i, btn in enumerate(self.tabs):
-            btn.configure(bg="#163441" if i == index else _BG, fg=_BLUE if i == index else _DIM)
+            bg = ui.ACTIVE if i == index else ui.CARD
+            btn.configure(bg=bg, highlightbackground=bg, fg=_BLUE if i == index else _DIM)
             if i != index:
                 self.pages[i].grid_remove()
         self.pages[index].grid()

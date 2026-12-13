@@ -87,8 +87,8 @@ brief([`LiveRemote/UI_DESIGN.md`](LiveRemote/UI_DESIGN.md),已作历史 brief �
 - **pc-service(中枢,`live-remote/pc-service`)**:曲库(手动扫描导入)+ 队列 + 控制API + WS推送 + 网页与 Windows 界面;
   原有声卡场景/QQ音乐BGM 保留。**不含音频引擎**——它通过**进程管道 IPC**(stdin 发指令/stdout 读状态)
   托管并控制独立的播放器子进程。Windows 主窗口的直播控制复用 WebSocket 指令，工具窗在同一个 Tk 线程运行。
-  曲库导入走**主窗口「管理 → 扫描导入」**:双端扫描(PC 缓存 + 手机全民K歌,
-  `library.scan_pc` + `mobile_import.scan_phone`)→ 去重 → 多选编辑(改名/换伴奏原唱)→ 勾选入库。
+  「管理 → 曲库管理」按视口复用曲目行，操作前核对选中行和绘制状态。「管理 → 扫描导入」可读取电脑或手机全民 K 歌缓存，也可登录 QQ 音乐在线搜索。
+  导入表格分批显示结果，电脑和各手机分别保留勾选和改名草稿。试听由独立的 `preview_play.py` 进程播放。试听准备与入库互斥，清单写入串行执行。
 - **K歌播放器(`karaoke-player/player.py`,独立子进程)**:音频引擎(载歌/解密/WSOLA变调/原唱切换/
   输出声卡)+ 绿底黑描边逐字歌词/音高条/KTV圆点渲染,供直播伴侣窗口捕获+绿幕。由 pc-service 拉起、
   经 IPC 控制(现已实现:显隐/清空全绿/禁关;待扩展:载任意歌/播停/升降调/seek/上报进度)。
@@ -177,7 +177,7 @@ brief([`LiveRemote/UI_DESIGN.md`](LiveRemote/UI_DESIGN.md),已作历史 brief �
     密钥表与 PC 伴奏 PCM 的 XOR 密钥同一张);新增 `karaoke-player/mobile_convert.py`(tkm→m4a→XOR-PCM、
     oke→note、伴奏/原唱按中置能量自动判)+ `live-remote/pc-service/mobile_import.py`(adb 拉取 + mtime 就近
     配对 song↔tkm)。曲库导入改为手动发起，当前从 Windows 主窗口「管理 → 扫描导入」打开。双端(PC+手机)扫描后
-    去重 → 多选可编辑表格(改名/交换伴奏原唱)→ 勾选入库(`library.scan_pc`/`import_candidate`)。
+    去重，在表格中编辑歌名和歌手，再将勾选项入库（`library.scan_pc` / `library.import_candidate`）。
     手机歌转成与 PC 一致的四件套,播放器/点歌/升降调全链路零改动。补 PC 下不到的用户自传歌。
   - **QQ音乐 源接入(2026-07-26)**:补"特殊版只在 QQ音乐 有"的歌。**第三个曲库来源**,与全民K歌 PC/手机并列——
     走**登录态 API**(`qqmusic-api-python`),关键发现是**有会员权限时非加密音质直接返回明文文件、不需要 ekey/QMCv2 解密**:
@@ -185,7 +185,7 @@ brief([`LiveRemote/UI_DESIGN.md`](LiveRemote/UI_DESIGN.md),已作历史 brief �
     (2026-07-28 弃用:实测它对 **Live/特殊版常返回另一版原唱**、仍带人声非伴奏,不可靠;QQ音乐 本就不带真伴奏),
     统一**保留高质量 FLAC 无损原唱 + Demucs 从原唱人声分离出伴奏**(未装 demucs 才降级两轨都用原唱占位)。
     产出四件套但**减 `.note`**(QQ音乐 无音高→无音准线,故页签名标「无音准」)。扫描窗改 `ttk.Notebook`
-    双页签「K歌(带音准)/QQ(无音准)」;QQ 页签=扫码登录+在线搜索+勾选,确认入库时才下载解码。编排 `pc-service/qqmusic_import.py`,
+    双页签「全民 K 歌 · 带音准」和「QQ 音乐 · 无音准」。后者由 `pc-service/qqmusic_import.py` 编排扫码登录、在线搜索及入库，
     详见 [live-remote/DEV_LOG.md](live-remote/DEV_LOG.md) 第十八节。
 - **待做**:第④步进一步端到端联调 + 直播绿幕接入细化;手机端持续打磨(新增的音准线开关等改动需重打 APK)。
   **第①②③步(曲库导入器 + 播放器托管 + 音频控制/队列 WS API + 原生 App)均已完成。**

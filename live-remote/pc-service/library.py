@@ -209,11 +209,18 @@ def _load_manifest():
         return {}   # {mid: {"title","artist","added"}}
 
 
+_manifest_save_lock = threading.Lock()
+
+
 def _save_manifest(man):
-    os.makedirs(config.KARAOKE_LIBRARY_DIR, exist_ok=True)
-    tmp = config.LIBRARY_JSON + ".tmp"
-    json.dump(man, open(tmp, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
-    os.replace(tmp, config.LIBRARY_JSON)   # 原子替换,防写一半
+    # 导入、曲库窗口编辑和遥控点歌可同时发生。按落盘顺序取快照，避免争用同一临时文件。
+    with _manifest_save_lock:
+        snapshot = {mid: entry.copy() for mid, entry in man.copy().items()}
+        os.makedirs(config.KARAOKE_LIBRARY_DIR, exist_ok=True)
+        tmp = config.LIBRARY_JSON + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as output:
+            output.write(json.dumps(snapshot, ensure_ascii=False, indent=2))
+        os.replace(tmp, config.LIBRARY_JSON)
 
 
 def _already(man, mid):

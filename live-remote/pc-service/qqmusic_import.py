@@ -374,7 +374,7 @@ def _audio_to_pcm_int16(raw, ext):
         p = subprocess.run(
             [ff, "-v", "error", "-i", tmp, "-f", "s16le",
              "-ac", str(CHANNELS), "-ar", str(SAMPLE_RATE), "pipe:1"],
-            capture_output=True)
+            stdin=subprocess.DEVNULL, capture_output=True, creationflags=_NO_WINDOW)
     finally:
         try:
             os.remove(tmp)
@@ -420,7 +420,7 @@ def separate_accompaniment(pcm_int16, progress_cb=None, pct_cb=None):
         proc = subprocess.Popen(
             [config.PLAYER_PYTHON, "-m", "demucs", "--two-stems", "vocals",
              "-n", "htdemucs", "-o", outdir, in_wav],
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             creationflags=_NO_WINDOW, env=env)
         # demucs 用 tqdm 往 stderr 打进度条(\r 刷新);实时解析 `NN%` 报给进度条
         pat = re.compile(rb"(\d+)%")

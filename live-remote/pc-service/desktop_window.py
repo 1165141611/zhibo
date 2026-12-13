@@ -8,6 +8,8 @@ from ctypes import wintypes
 from dataclasses import dataclass
 from time import monotonic
 
+import desktop_theme as ui
+
 
 _LOG = logging.getLogger(__name__)
 _PANEL_WIDTH, _PANEL_HEIGHT = 296, 267
@@ -15,7 +17,7 @@ _POLL_MS, _SETTLE_MS = 250, 220
 _HOVER_MS, _LEAVE_MS = 175, 360
 _FADE_IN_MS, _FADE_OUT_MS, _FRAME_MS = 120, 100, 15
 _HANDLE_SIZE, _HANDLE_GAP, _LAYOUT_VERSION = 44, 3, 2
-_BALL_BG = "#102841"
+_BALL_BG = ui.BG
 _EDGES = ("left", "right", "top", "bottom")
 
 
@@ -254,6 +256,151 @@ class _WindowsPlacement:
             gdi.DeleteObject(region)
 
 
+def _menu_bounds(x, y, width, height, work, gap):
+    """尽量在光标下方打开，任务栏在下方时向上展开。"""
+    left = x + gap if x + gap + width <= work.right else x - width - gap
+    top = y + gap if y + gap + height <= work.bottom else y - height - gap
+    return _fit_to_work_area(_Bounds(left, top, width, height), work)
+
+
+def _focused_widget(window):
+    """原生弹出框或已经销毁的控件可能没有对应的 Tkinter 对象。"""
+    try:
+        return window.focus_displayof()
+    except (KeyError, tk.TclError):
+        return None
+
+
+class DesktopMenu(tk.Toplevel):
+    """托盘和悬浮球的鼠标/键盘菜单。隐藏后复用，不抓取系统鼠标或阻塞托盘线程。"""
+
+    def __init__(self, master):
+        ui.install(master)
+        super().__init__(master, bg=ui.CARD, highlightthickness=1, highlightbackground=ui.HOVER,
+                         highlightcolor=ui.HOVER)
+        self.withdraw()
+        self.overrideredirect(True)
+        self.attributes("-topmost", True)
+        self._native = _WindowsPlacement(self) if sys.platform == "win32" else None
+        self._rows = []
+        self._items = ()
+        self._index = -1
+        self._check = None
+        self._previous_focus = None
+        self._line = tk.Frame(self, bg=ui.LINE)
+        self.protocol("WM_DELETE_WINDOW", self.dismiss)
+        self.bind("<Escape>", self.dismiss)
+        self.bind("<FocusOut>", self._blur)
+        for key, offset in (("Up", -1), ("Down", 1), ("Tab", 1), ("Shift-Tab", -1)):
+            self.bind("<" + key + ">", lambda e, d=offset: self._move(d))
+        self.bind("<Home>", lambda e: self._select(0))
+        self.bind("<End>", lambda e: self._select(len(self._items)-1))
+        for key in ("Return", "KP_Enter", "space"):
+            self.bind("<" + key + ">", lambda e: self._choose(max(0, self._index)))
+
+    def _move(self, offset):
+        # Windows 有时在 withdraw 后仍把最后几个按键送给原来的焦点控件。
+        if not self._items:
+            return "break"
+        index = self._index if self._index >= 0 or offset > 0 else 0
+        return self._select((index + offset) % len(self._items))
+
+    def _select(self, index):
+        if self._index != index and -1 <= index < len(self._items):
+            self._index = index
+            for i, row in enumerate(self._rows):
+                row.configure(bg=ui.HOVER if i == index else ui.CARD)
+        return "break"
+
+    def _choose(self, index):
+        if 0 <= index < len(self._items):
+            command = self._items[index][2]
+            self.dismiss()
+            command()
+        return "break"
+
+    def _blur(self, event):
+        if event.widget is self and _focused_widget(self) is not self:
+            self.dismiss(restore=False)
+
+    def dismiss(self, _event=None, *, restore=True):
+        if self._check is not None:
+            self.after_cancel(self._check)
+            self._check = None
+        previous, self._previous_focus = self._previous_focus, None
+        self._items = ()
+        self._index = -1
+        # 用户已点到其他窗口时不抢焦点。主动收起时只恢复原本可见的本程序控件。
+        if (restore and previous is not None and _focused_widget(self) is self
+                and previous.winfo_exists() and previous.winfo_viewable()):
+            previous.focus_set()
+        self.withdraw()
+        return "break"
+
+    def show(self, items, point=None):
+        previous = self._previous_focus if self._items else _focused_widget(self)
+        self.dismiss(restore=False)
+        self._items = tuple(items)
+        if not self._items:
+            return
+        self._previous_focus = previous if previous is not self else None
+        p = lambda n: ui.px(self, n)
+        x, y = point or self.winfo_pointerxy()
+        width = p(172)
+        cursor = p(6)
+        for row in self._rows:
+            row.place_forget()
+        self._line.place_forget()
+        for i, (label, icon, _) in enumerate(self._items):
+            danger = icon == "exit"
+            if danger:
+                self._line.place(x=p(12), y=cursor+p(4), width=width-p(24), height=1)
+                cursor += p(9)
+            if i >= len(self._rows):
+                row = tk.Label(self, font=ui.font(self), anchor="w", padx=p(10), compound="left",
+                               cursor="hand2", bd=0)
+                row.bind("<Enter>", lambda e, j=i: self._select(j))
+                row.bind("<Leave>", lambda e: self._select(-1))
+                row.bind("<ButtonRelease-1>", lambda e, j=i: self._choose(j) if
+                         0 <= e.x < e.widget.winfo_width() and 0 <= e.y < e.widget.winfo_height() else None)
+                self._rows.append(row)
+            row = self._rows[i]
+            row.configure(text="   " + label, image=ui.icon(self, icon, 17, ui.DANGER if danger else ui.ACCENT),
+                          bg=ui.CARD, fg=ui.DANGER if danger else ui.TEXT)
+            row.place(x=p(6), y=cursor, width=width-p(12), height=p(35))
+            cursor += p(35)
+        work = self._native.work_area(_Bounds(x, y, 1, 1)) if self._native else None
+        if work is None:
+            work = _Bounds(0, 0, self.winfo_screenwidth(), self.winfo_screenheight())
+        bounds = _menu_bounds(x, y, width, cursor+p(6), work, p(3))
+        self.attributes("-alpha", 0)
+        self.geometry(f"{bounds.width}x{bounds.height}+{bounds.x}+{bounds.y}")
+        self.deiconify()
+        self.update_idletasks()
+        if self._native:
+            self._native.place(bounds)
+            self._native.redraw()
+        self.attributes("-alpha", 1)
+        self.lift()
+        self.focus_force()
+        self._check = self.after(160, self._check_focus)
+
+    def _check_focus(self):
+        # Windows 若拒绝抢前台，仍允许鼠标选择，点击外部即消失。
+        self._check = None
+        if self._items and _focused_widget(self) is not self:
+            if self._native and self._native.dragging() and self.winfo_containing(*self.winfo_pointerxy()) not in self._rows:
+                self.dismiss()
+            else:
+                self._check = self.after(100, self._check_focus)
+
+
+def show_menu(master, items, point=None):
+    if not hasattr(master, "_desktop_menu"):
+        master._desktop_menu = DesktopMenu(master)
+    master._desktop_menu.show(items, point)
+
+
 class DesktopPanelWindow:
     """常驻 Tk 窗口，所有操作由现有 UI 线程执行。"""
 
@@ -311,7 +458,8 @@ class DesktopPanelWindow:
                 self._native = _WindowsPlacement(self._window)
             except (OSError, AttributeError):
                 _LOG.debug("原生窗口定位不可用", exc_info=True)
-        self._view = DesktopPanelView(self._window, url=url, invoke=invoke,
+        self._invoke = invoke
+        self._view = DesktopPanelView(self._window, url=url, invoke=self._dispatch,
                                       on_toggle_pin=self._toggle_pin, scale=self._scale)
         self._window.configure(background=self._view.cget("background"))
         self._view.pack(fill="both", expand=True)
@@ -377,7 +525,13 @@ class DesktopPanelWindow:
         self._request_bounds(bounds)
         self._restore_job = self._window.after_idle(self._restore_placement)
         if not mapped:
-            self._window.deiconify()
+            if by_hover and not activate:
+                # Windows 上 deiconify 会激活窗口，打断曲库等输入框的编辑。
+                # 悬停仅显示并抬高层级，主动点击才转交键盘焦点。
+                self._window.state("normal")
+                self._window.lift()
+            else:
+                self._window.deiconify()
         if activate:
             self._schedule_focus()
 
@@ -390,7 +544,7 @@ class DesktopPanelWindow:
         self._fade_to(0.0)
 
     def _dismiss(self):
-        if not self._visible:
+        if not self._visible or not self._expanded:
             return
         if not self._preferences["floating"]:
             panel = self._current_bounds()
@@ -420,6 +574,10 @@ class DesktopPanelWindow:
     def _fade_to(self, target):
         self._cancel("_fade_job")
         origin = self._opacity
+        if target == 0.0:
+            focused = _focused_widget(self._window)
+            if focused is not None and focused.winfo_toplevel() is self._window:
+                self._window.focus_set()
 
         def finish():
             self._set_opacity(target)
@@ -485,7 +643,17 @@ class DesktopPanelWindow:
     def _update_chrome(self):
         self._view.update_chrome(self._preferences["pinned"])
 
+    def _accept_input(self):
+        # 淡出期间窗口仍已映射，隐藏后也可能收到先前排队的按键。
+        return self._visible and self._expanded and self._window.winfo_viewable()
+
+    def _dispatch(self, action):
+        if self._accept_input():
+            self._invoke(action)
+
     def _toggle_pin(self):
+        if not self._accept_input():
+            return
         pinned = not self._preferences["pinned"]
         self._window.attributes("-topmost", pinned)
         self._persist(pinned=pinned)
@@ -500,7 +668,7 @@ class DesktopPanelWindow:
                                       takefocus=True, cursor="hand2")
         self._ball_canvas.pack(fill="both", expand=True)
         self._ball_item = self._ball_canvas.create_image(0, 0, anchor="nw")
-        self._ball_label = self._ball_canvas.create_text(0, 0, text="控", fill="#f1fdff")
+        self._ball_label = self._ball_canvas.create_text(0, 0, text="控", fill=ui.TEXT)
         if self._native is not None:
             self._ball_native = _WindowsPlacement(self._ball)
         self._ball.bind("<Enter>", self._ball_enter)
@@ -512,26 +680,36 @@ class DesktopPanelWindow:
         self._ball.bind("<Button-3>", self._ball_context)
         for sequence in ("<Return>", "<KP_Enter>", "<space>"):
             self._ball.bind(sequence, self._ball_activate)
-        self._ball_menu = tk.Menu(self._ball, tearoff=False)
-        self._ball_menu.add_command(label="退出悬浮", command=self._exit_floating)
         self._ball.bind("<Escape>", lambda _event: self.hide())
 
     def _draw_ball(self, size):
         from PIL import Image, ImageDraw, ImageTk
 
         n = size * 4
-        image = Image.new("RGB", (n, n), _BALL_BG)
-        draw = ImageDraw.Draw(image)
-        draw.ellipse((0, 0, n - 1, n - 1), fill="#62dded")
-        inset = max(1, round(n * .05))
-        draw.ellipse((inset, inset, n - 1 - inset, n - 1 - inset), fill="#153b56")
-        image = image.resize((size, size), Image.Resampling.LANCZOS)
-        self._ball_image = ImageTk.PhotoImage(image, master=self._ball)
+        self._ball_faces = []
+        for active in (False, True):
+            image = Image.new("RGB", (n, n), _BALL_BG)
+            draw = ImageDraw.Draw(image)
+            for i in range(n // 2):
+                t = (1 - i / (n // 2)) ** 2
+                rgb = tuple(round(a + (b-a)*t) for a, b in zip(
+                    (22, 49, 65) if not active else (23, 69, 78), (16, 21, 33)))
+                draw.ellipse((i, i, n-1-i, n-1-i), fill=rgb)
+            ring = (4, 4, n-5, n-5)
+            draw.ellipse(ring, outline="#407B85", width=4)
+            for start, end, color in ((-45, 60, ui.ACCENT), (71, 160, ui.BLUE), (172, 299, ui.ACCENT)):
+                draw.arc(ring, start, end, fill=color, width=9 if active else 6)
+            bitmap = image.resize((size, size), Image.Resampling.LANCZOS)
+            self._ball_faces.append(ImageTk.PhotoImage(bitmap, master=self._ball))
+        self._ball_image = self._ball_faces[0]
         self._ball_canvas.itemconfigure(self._ball_item, image=self._ball_image)
-        self._ball_canvas.coords(self._ball_label, size / 2, size / 2)
+        self._ball_canvas.coords(self._ball_label, size / 2, size * .49)
         self._ball_canvas.itemconfigure(
-            self._ball_label, font=("Microsoft YaHei UI", -max(1, round(size * .52)), "bold"),
+            self._ball_label, font=("Microsoft YaHei UI", -max(1, round(size * .49)), "bold"),
         )
+        for event, index in (("<Enter>", 1), ("<Leave>", 0)):
+            self._ball_canvas.bind(event, lambda e, i=index: self._ball_canvas.itemconfigure(
+                self._ball_item, image=self._ball_faces[i]))
 
     def _show_ball(self):
         if not self._visible or not self._preferences["floating"]:
@@ -644,10 +822,7 @@ class DesktopPanelWindow:
     def _ball_context(self, event):
         self._cancel("_hover_job")
         self._hover_blocked = True
-        try:
-            self._ball_menu.tk_popup(event.x_root, event.y_root)
-        finally:
-            self._ball_menu.grab_release()
+        show_menu(self._master, [("退出悬浮", "window", self._exit_floating)], (event.x_root, event.y_root))
         return "break"
 
     def _exit_floating(self):
@@ -865,6 +1040,10 @@ class DesktopPanelWindow:
             self._view.render(self._read_state())
         except Exception:
             _LOG.exception("刷新桌面控制台状态失败")
+
+    def refresh(self):
+        if self._visible and self._expanded and self._window.winfo_viewable():
+            self._render()
 
     def _schedule_poll(self):
         if self._poll_job is None:

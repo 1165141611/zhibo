@@ -1,33 +1,37 @@
-# -*- coding: utf-8 -*-
-"""紧凑的桌面直播面板。显示宿主快照，把用户操作交回宿主。"""
+"""直播遥控的固定尺寸面板。内容区和各操作热区均使用 96 DPI 设计坐标。"""
 import tkinter as tk
-from itertools import count
-from tkinter import font as tkfont, ttk
+from tkinter import ttk
+from functools import partial
 
 from PIL import Image, ImageDraw, ImageTk
 
+import desktop_theme as ui
 
-_BG = "#10141C"
-_CARD = "#191F2B"
-_LINE = "#2D394A"
-_TEXT = "#F1F5FB"
-_MUTED = "#AAB8CB"
-_ACCENT = "#67D8F7"
-_ACTIVE = "#163441"
-_BUTTON = "#253040"
-_HOVER = "#303D50"
-_OK = "#79DCAF"
-_WARN = "#FFD194"
-_DANGER = "#FFADB2"
-_DANGER_BG = "#432831"
 
-_PANEL_STYLES = count()
 _SCENES = {1: "聊天", 2: "湿唱", 3: "干唱", 4: "喇叭", 5: "闭麦"}
 _WINDOW_ACTIONS = (
-    ("lyrics", "绿幕歌词", "player_visible"),
-    ("studio", "Studio One", "studio_visible"),
-    ("gifts", "礼物菜单", "gifts_visible"),
+    ("lyrics", "绿幕歌词", "player_visible", "lyrics", ui.ACCENT),
+    ("studio", "Studio One", "studio_visible", "wave", ui.BLUE),
+    ("gifts", "礼物菜单", "gifts_visible", "gift", ui.LILAC),
 )
+_TOOLS = (
+    ("library", "曲库管理", "music", ui.ACCENT), ("scan", "扫描导入", "import", ui.BLUE),
+    ("style", "绿幕样式", "style", ui.LILAC), ("gift_config", "礼物配置", "gift", ui.LILAC),
+    ("performer", "演唱者", "mic", ui.ACCENT), ("settings", "设置", "settings", ui.BLUE),
+)
+# 同一色系内区分当前场景、普通操作和闭麦。键盘焦点由主题绘制。
+_TONES = {
+    "tab": (ui.CARD, ui.BUTTON, ui.MUTED, 13, True),
+    "tabOn": (ui.ACTIVE, "#204849", ui.ACCENT, 13, True),
+    "regular": (ui.BUTTON, ui.HOVER, ui.TEXT, 12, True),
+    "active": (ui.ACCENT, "#8CEBDB", ui.INK, 12, True),
+    "danger": (ui.ROSE, "#623744", ui.DANGER, 12, True),
+    "dangerOn": (ui.DANGER, "#FFB9C2", ui.INK, 12, True),
+    "action": (ui.BUTTON, ui.HOVER, ui.TEXT, 12, False),
+    "warning": (ui.ROSE, "#623744", ui.WARN, 12, False),
+    "link": (ui.CARD, ui.BUTTON, ui.OK, 11, False),
+    "offline": (ui.CARD, ui.BUTTON, ui.WARN, 11, False),
+}
 
 
 def _activate_on_return(event):
@@ -42,55 +46,43 @@ def _text(widget, text, foreground=None):
         widget.configure(foreground=foreground)
 
 
-class _Button(tk.Button):
-    def __init__(self, parent, text, command, font):
-        super().__init__(
-            parent, text=text, command=command, font=font, takefocus=True,
-            relief="flat", overrelief="flat", borderwidth=0,
-            fg=_TEXT, bg=_BUTTON, activebackground=_HOVER, activeforeground=_TEXT,
-            disabledforeground="#7F8CA1", highlightbackground=_LINE, highlightcolor=_ACCENT,
-            highlightthickness=1, cursor="hand2",
-        )
+class _Button(ttk.Button):
+    def __init__(self, parent, text, command, *, icon=None, color=ui.MUTED, vertical=False):
+        super().__init__(parent, text=text, command=command, takefocus=True, cursor="hand2")
+        if icon:
+            self.configure(image=ui.icon(self, icon, 17 if vertical else 14, color),
+                           compound="top" if vertical else "left")
         self._presentation = None
         self.bind("<Return>", _activate_on_return)
 
     def present(self, text, *, tone="regular", enabled=True):
         presentation = (text, tone, enabled)
-        if presentation == self._presentation:
-            return
-        self._presentation = presentation
-        background, color = {
-            "regular": (_BUTTON, _TEXT),
-            "active": (_ACTIVE, _ACCENT),
-            "warning": (_BUTTON, _WARN),
-            "danger": (_BUTTON, _DANGER),
-            "danger-active": (_DANGER_BG, _DANGER),
-        }[tone]
-        self.configure(
-            text=text, background=background if enabled else _BUTTON, foreground=color,
-            highlightbackground=_ACCENT if enabled and tone == "active" else _LINE,
-            state="normal" if enabled else "disabled", takefocus=enabled,
-            cursor="hand2" if enabled else "arrow",
-        )
+        if presentation != self._presentation:
+            self._presentation = presentation
+            self.configure(text=text, cursor="hand2" if enabled else "arrow")
+            self.state(["!disabled" if enabled else "disabled"])
+            self.apply_style()
+
+    def apply_style(self):
+        if self._presentation:
+            tone = self._presentation[1]
+            color, over, fg, size, bold = _TONES[tone]
+            self.configure(style=ui.rounded(self, tone, color, over=over, fg=fg, size=size,
+                                            bold=bold, pressed=over if fg == ui.INK else ui.ACTIVE))
 
 
-class _Switch(tk.Frame):
-    """整行是一个原生复选控件，最终档位以上报状态为准。"""
-
-    def __init__(self, parent, label, command, *, background):
-        super().__init__(parent, background=background, highlightbackground=background, highlightthickness=1)
-        self._background = background
+class _Switch(ttk.Checkbutton):
+    """整个标签和轨道都可点击，选中状态以宿主回报为准。"""
+    def __init__(self, parent, label, command, icon=None, color=None):
         self._command = command
         self._checked = False
         self._enabled = True
-        self.value = tk.BooleanVar(self, False)
-        self.control = ttk.Checkbutton(
-            self, text=label, variable=self.value, command=self._request, takefocus=True, cursor="hand2",
-        )
-        self.control.pack(fill="both", expand=True)
-        self.control.bind("<Return>", _activate_on_return)
-        self.control.bind("<FocusIn>", lambda _event: self.configure(highlightbackground=_ACCENT))
-        self.control.bind("<FocusOut>", lambda _event: self.configure(highlightbackground=self._background))
+        self.value = tk.BooleanVar(parent, False)
+        super().__init__(parent, text=label, variable=self.value, command=self._request, takefocus=True,
+                         cursor="hand2")
+        if icon:
+            self.configure(image=ui.icon(self, icon, 17, color), compound="left", text="  " + label)
+        self.bind("<Return>", _activate_on_return)
 
     def _request(self):
         self.value.set(self._checked)
@@ -102,146 +94,102 @@ class _Switch(tk.Frame):
             self.value.set(checked)
         if enabled != self._enabled:
             self._enabled = enabled
-            self.control.state(["!disabled" if enabled else "disabled"])
-            self.control.configure(takefocus=enabled, cursor="hand2" if enabled else "arrow")
+            self.state(["!disabled" if enabled else "disabled"])
+            self.configure(cursor="hand2" if enabled else "arrow")
 
 
 class DesktopPanelView(tk.Frame):
-    """直播页仅保留声卡场景和窗口显隐，管理项共用现有编辑器。"""
-
     def __init__(self, parent, *, url, invoke, on_toggle_pin, scale=1.0):
-        super().__init__(parent, bg=_BG)
+        ui.install(parent)
+        super().__init__(parent, bg=ui.BG)
         self._url = url
         self._invoke = invoke
-        self._scale = 1.0
-        self._applied_scale = None
+        self._scale = scale
         self._copy_timer = None
         self._layout = []
         self._buttons = []
-        self._switch_styles = {}
         self._managed = []
         self._style = ttk.Style(self)
-        self._style_token = f"DesktopPanel{next(_PANEL_STYLES)}"
-        self._font_sizes = {"heading": 13, "button": 12, "detail": 11, "address": 12}
-        self._fonts = {
-            name: tkfont.Font(
-                root=self,
-                family="Consolas" if name == "address" else "Microsoft YaHei UI",
-                size=-size,
-                weight="bold" if name in ("heading", "button") else "normal",
-            )
-            for name, size in self._font_sizes.items()
-        }
-        self.columnconfigure(0, weight=1)
-        self.rowconfigure(1, weight=1)
-
-        header = tk.Frame(self, bg=_BG)
-        self._place(header.grid, row=0, column=0, sticky="ew", pady=(0, 9))
-        header.columnconfigure(2, weight=1)
-        self._live_tab = self._button(header, "直播", lambda: self._select_page("live"), compact=True)
-        self._live_tab.grid(row=0, column=0)
-        self._manage_tab = self._button(header, "管理", lambda: self._select_page("manage"), compact=True)
-        self._place(self._manage_tab.grid, row=0, column=1, padx=(4, 0))
-        self._service = self._label(header)
-        self._place(self._service.grid, row=0, column=3, padx=(8, 5), sticky="e")
-        self._pin = _Switch(header, "置顶", on_toggle_pin, background=_BG)
-        self._pin.grid(row=0, column=4, sticky="e")
-
+        self._switch_styles = {}
+        self._live_tab = self._button(self, "直播", partial(self._select_page, "live"), 10, 8, 50, 29)
+        self._manage_tab = self._button(self, "管理", partial(self._select_page, "manage"), 62, 8, 50, 29)
+        self._service = self._label(self, "", 117, 8, 96, 29, bg=ui.BG, anchor="e")
+        self._pin = _Switch(self, "置顶", on_toggle_pin)
+        self._place(self._pin, 219, 8, 67, 29)
         self._pages = {"live": self._make_live_page(), "manage": self._make_manage_page()}
-        for page in self._pages.values():
-            page.grid(row=1, column=0, sticky="new")
-        self._select_page("live")
-
+        self._selected = "live"
+        # 两页常驻，切换只改变叠放顺序。隐藏页跳过 Tab 焦点，避免键盘误操作。
+        self._page_controls = {
+            "live": (self._midi, *self._scenes.values(), *self._windows.values()),
+            "manage": (*(button for button, _ in self._managed), self._copy, self._refresh_ip),
+        }
+        for name, controls in self._page_controls.items():
+            for control in controls:
+                control.configure(takefocus=lambda path, key=name: key == self._selected and
+                                  not self.nametowidget(path).instate(["disabled"]))
         self.set_scale(scale)
         self.update_chrome(False)
+        self._last_state = None
         self.render({})
 
-    def _px(self, logical):
-        return round(logical * self._scale)
+    def _px(self, n):
+        return round(n * self._scale)
 
-    def _place(self, arrange, *, padx=0, pady=0, **options):
-        def scaled(value):
-            return tuple(map(self._px, value)) if isinstance(value, tuple) else self._px(value)
+    def _place(self, widget, x, y, width, height):
+        self._layout.append((widget, x, y, width, height))
+        return widget
 
-        def apply():
-            arrange(padx=scaled(padx), pady=scaled(pady), **options)
+    def _label(self, parent, text, x, y, w, h, *, bg=ui.CARD, fg=ui.MUTED, size=11, bold=False,
+               anchor="w", icon=None):
+        label = tk.Label(parent, text=text, font=ui.font(parent, size, bold), bg=bg, fg=fg,
+                         anchor=anchor, padx=0, pady=0, bd=0)
+        if icon:
+            label.configure(text=" " + text, compound="left", image=ui.icon(parent, icon, 16, ui.ACCENT))
+        return self._place(label, x, y, w, h)
 
-        self._layout.append(apply)
-        apply()
+    def _button(self, parent, text, command, x, y, w, h, **kwargs):
+        button = _Button(parent, text, command, **kwargs)
+        self._buttons.append(button)
+        return self._place(button, x, y, w, h)
 
-    def _label(self, parent, text="", kind="detail", *, bg=_BG, fg=_MUTED):
-        return tk.Label(
-            parent, text=text, font=self._fonts[kind], bg=bg, fg=fg, anchor="w",
-            padx=0, pady=0, borderwidth=0,
-        )
-
-    def _button(self, parent, text, command, *, compact=False):
-        button = _Button(parent, text, command, self._fonts["button"])
-        self._buttons.append((button, compact))
-        return button
-
-    def _action(self, parent, text, key, *, manage=False):
-        button = self._button(parent, text, lambda: self._invoke(key))
-        if manage:
-            self._managed.append((button, text))
-        return button
-
-    def _card(self, parent, title, *, dense=False, last=False):
-        card = tk.Frame(parent, bg=_CARD, highlightbackground=_LINE, borderwidth=0, highlightthickness=1)
-        gap = 5 if dense else 7
-        self._place(card.pack, fill="x", pady=(0, 0 if last else gap))
-        heading = tk.Frame(card, bg=_CARD)
-        self._place(heading.pack, fill="x", padx=8, pady=(4, 4) if dense else (6, 5))
-        self._label(heading, title, "heading", bg=_CARD, fg=_TEXT).pack(side="left")
-        content = tk.Frame(card, bg=_CARD)
-        self._place(content.pack, fill="x", padx=7, pady=(0, gap))
-        return heading, content
-
-    def _button_row(self, parent, buttons):
-        for column, button in enumerate(buttons):
-            parent.columnconfigure(column, weight=1, uniform="controls")
-            self._place(button.grid, row=0, column=column, sticky="nsew", padx=(4 if column else 0, 0))
+    def _card(self, page, title, y, height, icon=None):
+        card = ttk.Frame(page, style=ui.rounded(self, "Section", ui.CARD, radius=11, outline=ui.LINE))
+        self._place(card, 10, y, 276, height)
+        self._label(card, title, 11, 6, 100, 21, size=13, bold=True, fg=ui.TEXT, icon=icon)
+        return card
 
     def _make_live_page(self):
-        page = tk.Frame(self, bg=_BG)
-        heading, scenes = self._card(page, "声卡场景")
-        self._midi = self._label(heading, bg=_CARD)
-        self._midi.pack(side="right")
-        self._scenes = {sid: self._action(scenes, label, f"scene:{sid}") for sid, label in _SCENES.items()}
-        self._button_row(scenes, self._scenes.values())
-
-        _, windows = self._card(page, "直播窗口", last=True)
+        page = tk.Frame(self, bg=ui.BG)
+        scenes = self._card(page, "声卡场景", 0, 73, "wave")
+        self._midi = self._button(scenes, "", partial(self._invoke, "midi"), 135, 5, 133, 23)
+        self._scenes = {sid: self._button(scenes, label, partial(self._invoke, f"scene:{sid}"),
+                                          10 + (sid-1)*52, 32, 48, 31)
+                        for sid, label in _SCENES.items()}
+        windows = self._card(page, "直播窗口", 80, 132, "window")
         self._windows = {}
-        for key, label, _ in _WINDOW_ACTIONS:
-            control = _Switch(windows, label, lambda action=key: self._invoke(action), background=_CARD)
-            self._place(control.pack, fill="x", pady=(1, 0))
-            self._windows[key] = control
+        for i, (key, label, _, icon, color) in enumerate(_WINDOW_ACTIONS):
+            control = _Switch(windows, label, partial(self._invoke, key), icon, color)
+            self._windows[key] = self._place(control, 7, 29 + 32*i, 262, 31)
         return page
 
     def _make_manage_page(self):
-        page = tk.Frame(self, bg=_BG)
-        heading, library = self._card(page, "曲库", dense=True)
-        self._library_count = self._label(heading, bg=_CARD)
-        self._library_count.pack(side="right")
-        self._button_row(library, (
-            self._action(library, "曲库管理", "library", manage=True),
-            self._action(library, "扫描导入", "scan", manage=True),
-        ))
-
-        _, settings = self._card(page, "直播设置", dense=True)
-        self._button_row(settings, (
-            self._action(settings, "绿幕样式", "style", manage=True),
-            self._action(settings, "礼物配置", "gift_config", manage=True),
-            self._action(settings, "设置演唱者", "performer", manage=True),
-        ))
-
-        heading, remote = self._card(page, "局域网遥控", dense=True, last=True)
-        address = self._url.partition("://")[2] or self._url
-        self._remote_address = self._label(heading, address, "address", bg=_CARD)
-        self._remote_address.pack(side="right")
-        self._copy = self._button(remote, "复制地址", self._copy_address)
-        self._refresh_ip = self._action(remote, "刷新", "refresh_ip")
-        self._button_row(remote, (self._action(remote, "打开网页", "web", manage=True), self._copy, self._refresh_ip))
+        page = tk.Frame(self, bg=ui.BG)
+        tools = self._card(page, "快捷工具", 0, 130, "grid")
+        self._library_count = self._label(tools, "", 120, 6, 144, 21, anchor="e")
+        for i, (key, label, icon, color) in enumerate(_TOOLS):
+            btn = self._button(tools, label, partial(self._invoke, key),
+                               10 + 87*(i%3), 31 + 47*(i//3), 82, 42, icon=icon, color=color, vertical=True)
+            self._managed.append((btn, label))
+        remote = self._card(page, "局域网遥控", 137, 75, "link")
+        self._remote_address = self._label(remote, self._url.partition("://")[2] or self._url,
+                                           108, 6, 156, 21, anchor="e", size=12, fg=ui.ACCENT)
+        self._remote_address.configure(font=("Consolas", -self._px(12)))
+        web = self._button(remote, "打开网页", partial(self._invoke, "web"), 10, 32, 90, 32, icon="web")
+        self._managed.append((web, "打开网页"))
+        self._copy = self._button(remote, "复制地址", self._copy_address, 105, 32, 90, 32, icon="copy")
+        self._copy.present("复制地址", tone="action")
+        self._refresh_ip = self._button(remote, "刷新", partial(self._invoke, "refresh_ip"),
+                                        200, 32, 66, 32, icon="refresh")
         return page
 
     @staticmethod
@@ -253,7 +201,7 @@ class DesktopPanelView(tk.Frame):
         draw = ImageDraw.Draw(art)
         track, thumb = {
             (False, False): ("#49576A", "#E7EDF5"),
-            (True, False): (_ACCENT, "#153541"),
+            (True, False): (ui.ACCENT, ui.INK),
             (False, True): ("#333C49", "#A3B6BE"),
             (True, True): ("#34515D", "#A3B6BE"),
         }[(checked, disabled)]
@@ -265,57 +213,47 @@ class DesktopPanelView(tk.Frame):
         return art.resize((width + gap, height), Image.Resampling.LANCZOS)
 
     def _switch_style(self, compact):
-        size = (self._px(23 if compact else 31), self._px(13 if compact else 17))
-        gap = self._px(5) if compact else 0
-        padding = (self._px(4 if compact else 7), self._px(4))
-        cache_key = (compact, size, gap, padding)
-        if cache_key not in self._switch_styles:
-            token = f"{self._style_token}_{len(self._switch_styles)}"
+        size = (self._px(26 if compact else 33), self._px(15 if compact else 18))
+        gap = self._px(3) if compact else 0
+        key = (compact, size, gap)
+        if key not in self._switch_styles:
+            token = f"LiveSwitch{size[0]}x{size[1]}_{int(compact)}"
             indicator = token + ".indicator"
             name = token + ".TCheckbutton"
-            images = tuple(
-                ImageTk.PhotoImage(self._switch_bitmap(size, gap, selected, disabled), master=self)
-                for selected, disabled in ((False, False), (True, False), (False, True), (True, True))
-            )
-            self._style.element_create(
-                indicator, "image", images[0],
-                ("disabled", "selected", images[3]), ("disabled", images[2]), ("selected", images[1]),
-            )
-            self._style.layout(name, [("Checkbutton.padding", {"sticky": "nswe", "children": [
-                ("Checkbutton.label", {"side": "left", "sticky": "w"}),
-                (indicator, {"side": "right", "sticky": "e"}),
-            ]})])
-            background = _BG if compact else _CARD
-            active = "#212A37" if compact else _BUTTON
-            self._style.configure(
-                name, font=self._fonts["detail" if compact else "button"],
-                background=background, foreground=_TEXT, padding=padding,
-            )
-            self._style.map(name, background=[("active", active)], foreground=[("disabled", "#8390A2")])
-            self._switch_styles[cache_key] = (name, images)
-        return self._switch_styles[cache_key][0]
+            cache = vars(self._root()).setdefault("_desktop_switches", {})
+            if token not in cache:
+                images = tuple(
+                    ImageTk.PhotoImage(self._switch_bitmap(size, gap, selected, disabled), master=self._root())
+                    for selected, disabled in ((False, False), (True, False), (False, True), (True, True))
+                )
+                cache[token] = images
+                self._style.element_create(indicator, "image", images[0], ("disabled", "selected", images[3]),
+                                           ("disabled", images[2]), ("selected", images[1]))
+                self._style.layout(name, [("Checkbutton.padding", {"sticky": "nswe", "children": [
+                    (indicator, {"side": "right", "sticky": "e"}),
+                    ("Checkbutton.label", {"side": "left", "sticky": "w"}),
+                ]})])
+                self._style.configure(name, font=ui.font(self, 11 if compact else 13),
+                                      background=ui.BG if compact else ui.CARD, foreground=ui.TEXT,
+                                      padding=(self._px(3 if compact else 6), 0))
+                self._style.map(name, background=[("active", ui.BUTTON), ("focus", ui.BUTTON)],
+                                foreground=[("disabled", ui.DIM)])
+            self._switch_styles[key] = name
+        return self._switch_styles[key]
 
     def set_scale(self, scale):
-        """宿主按显示器 DPI 调用，直接重绘该尺寸的开关。"""
-        scale = float(scale or 1.0)
-        if scale == self._applied_scale:
-            return
-        self._scale = self._applied_scale = scale
-        self.configure(padx=self._px(9), pady=self._px(8))
-        for name, size in self._font_sizes.items():
-            self._fonts[name].configure(size=-self._px(size))
-        for layout in self._layout:
-            layout()
-        for button, compact in self._buttons:
-            button.configure(
-                padx=self._px(7 if compact else 5), pady=self._px(3 if compact else 4),
-                highlightthickness=max(1, self._px(1)),
-            )
-        row_style = self._switch_style(False)
-        pin_style = self._switch_style(True)
+        self._scale = float(scale or 1.0)
+        self._root()._desktop_scale = self._scale
+        for widget, x, y, w, h in self._layout:
+            widget.place(x=self._px(x), y=self._px(y), width=self._px(w), height=self._px(h))
+        for button in self._buttons:
+            button.apply_style()
         for switch in self._windows.values():
-            switch.control.configure(style=row_style)
-        self._pin.control.configure(style=pin_style)
+            switch.configure(style=self._switch_style(False))
+        self._pin.configure(style=self._switch_style(True))
+        for page in self._pages.values():
+            page.place(x=0, y=self._px(45), relwidth=1, height=self._px(212))
+        self._select_page(self._selected)
 
     def _copy_address(self):
         try:
@@ -324,14 +262,14 @@ class DesktopPanelView(tk.Frame):
             outcome = "已复制"
         except tk.TclError:
             outcome = "复制失败"
-        self._copy.present(outcome)
+        self._copy.present(outcome, tone="action")
         if self._copy_timer is not None:
             self.after_cancel(self._copy_timer)
         self._copy_timer = self.after(1500, self._reset_copy_label)
 
     def _reset_copy_label(self):
         self._copy_timer = None
-        self._copy.present("复制地址")
+        self._copy.present("复制地址", tone="action")
 
     def destroy(self):
         if self._copy_timer is not None:
@@ -339,34 +277,38 @@ class DesktopPanelView(tk.Frame):
         super().destroy()
 
     def _select_page(self, selected):
-        for name, page in self._pages.items():
-            if name == selected:
-                page.grid()
-            else:
-                page.grid_remove()
-        self._live_tab.present("直播", tone="active" if selected == "live" else "regular")
-        self._manage_tab.present("管理", tone="active" if selected == "manage" else "regular")
+        previous = self._selected
+        self._selected = selected
+        self._pages[selected].tkraise()
+        if previous != selected and self.focus_get() in self._page_controls[previous]:
+            (self._live_tab if selected == "live" else self._manage_tab).focus_set()
+        self._live_tab.present("直播", tone="tabOn" if selected == "live" else "tab")
+        self._manage_tab.present("管理", tone="tabOn" if selected == "manage" else "tab")
 
     def update_chrome(self, pinned):
         self._pin.present(bool(pinned))
 
     def render(self, state):
+        if state == self._last_state:
+            return
+        self._last_state = dict(state)
         ready = bool(state.get("service_ready"))
         midi = bool(state.get("studio_connected"))
         scene = state.get("scene")
         active_scene = _SCENES.get(scene, "未选场景")
-        _text(self._service, "● 服务就绪" if ready else "● 正在启动", _OK if ready else _WARN)
-        _text(self._midi, f"{active_scene} · MIDI 已连接" if midi else "MIDI 未连接", _OK if midi else _WARN)
+        _text(self._service, "● 服务就绪" if ready else "● 正在启动", ui.OK if ready else ui.WARN)
+        self._midi.present(f"{active_scene} · MIDI 已连接  ›" if midi else "连接 MIDI  ›",
+                           tone="link" if midi else "offline")
         for sid, label in _SCENES.items():
             active = midi and scene == sid
-            tone = ("danger-active" if active else "danger") if sid == 5 else ("active" if active else "regular")
+            tone = ("dangerOn" if active else "danger") if sid == 5 else ("active" if active else "regular")
             self._scenes[sid].present(label, tone=tone, enabled=ready and midi)
 
-        for action, _, key in _WINDOW_ACTIONS:
+        for action, _, key, *_ in _WINDOW_ACTIONS:
             self._windows[action].present(bool(state.get(key)), ready)
-        _text(self._library_count, f"{state.get('lib_count', 0)} 首" if ready else "等待服务")
+        _text(self._library_count, f"曲库  {state.get('lib_count', 0)} 首" if ready else "等待服务")
         for button, label in self._managed:
-            button.present(label, enabled=ready)
+            button.present(label, tone="action", enabled=ready)
 
         url = state.get("remote_url")
         if url and url != self._url:
@@ -377,8 +319,8 @@ class DesktopPanelView(tk.Frame):
                 self._reset_copy_label()
         refreshing = bool(state.get("remote_url_refreshing"))
         if refreshing:
-            self._refresh_ip.present("刷新中", enabled=False)
+            self._refresh_ip.present("刷新中", tone="action", enabled=False)
         elif state.get("remote_url_error"):
-            self._refresh_ip.present("失败 · 重试", tone="warning", enabled=ready)
+            self._refresh_ip.present("重试", tone="warning", enabled=ready)
         else:
-            self._refresh_ip.present("刷新", enabled=ready)
+            self._refresh_ip.present("刷新", tone="action", enabled=ready)

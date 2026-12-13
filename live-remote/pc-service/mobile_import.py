@@ -31,7 +31,7 @@ def _adb(args, serial=None, timeout=120):
     if serial:
         cmd += ["-s", serial]
     cmd += args
-    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+    return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
                           errors="replace", creationflags=_NO_WINDOW, timeout=timeout)
 
 

@@ -7,6 +7,7 @@
 
 三个正式子项目,详见 [README.md](README.md)。一句话:
 - `live-remote/` = PC 遥控服务(Python/FastAPI)和可贴边停靠的 Windows 主窗口。托盘负责唤出、收起、设置和退出。
+  PC 界面与试听窗复用 `pc-service/desktop_theme.py`、`desktop_slider.py` 和 `desktop_dpi.py`。Tk 图像按解释器和 DPI 缓存，只在创建它的界面线程访问。托盘通过 `_ui_post` 调出菜单。
 - `LiveRemote/` = 安卓遥控 App(Kotlin),开发中。**双模式**(2026-10-11):电脑直播(遥控 pc-service)/ 手机直播
   (本机 `audio/LocalEngine` 放伴奏,曲库从 pc-service `phone_sync.py` 同步到手机私有目录,离线可用)。
 - `karaoke-player/` = PC 服务托管的多曲 K 歌播放器（Python/PySide6）。`audio_output.py` 负责伴奏和试听的 WASAPI 选择，`app_icon.py` 提供托盘、Tk 和 Qt 共用的图标与任务栏标识。
@@ -67,7 +68,7 @@
   (歌名行 `[0,dur]歌名 (Live版) - 歌手`,首句起点被它顶到 0ms 害开头标题卡不显;+ **前奏/尾奏成块的"角色:人名"式
   制作署名** `词:/曲:/音乐总监/指挥:/吉他:/混音:…`,否则会被当歌词唱出。`_strip_qq_meta`/`_looks_like_credit` 任意位置删,
   历史入库用 `qqmusic_import.py --clean-lyrics` 修)。编排见 `pc-service/qqmusic_import.py`,
-  接在「扫描导入歌曲」窗口的 **QQ(无音准)页签**(登录+搜索+勾选+下载解码入库)。**歌词也扒到了**:PC 本地
+  接在「扫描导入歌曲」窗口的 **「QQ 音乐 · 无音准」页签**(登录+搜索+勾选+下载解码入库)。**歌词也扒到了**:PC 本地
   `QQMusicCache/QQMusicLyricNew/*_qm.qrc` 可离线解(`qmc1_decrypt 整文件XOR PRIVKEY → 跳11字节 → buggy-3DES
   (同 QRC_KEY) → zlib`,算法出自 chenmozhijin/LDDC,与项目 tripledes 同源);当前导入走 API 歌词,本地缓存解法备用。
 
@@ -84,7 +85,7 @@
   自己的会话,播放/暂停/切歌用 `try_play/try_pause` 而非无方向全局媒体键(治"手机控 BGM 时好时坏、
   正在播的歌不同步"——媒体键会被抢占系统当前会话的 WeSing/浏览器/直播伴侣截走);SMTC 快照每秒
   无条件重发防丢帧漂移;新增 `bgm_vol` 周期回读把 PC 上手动改的音量反向同步到手机。详见
-  `live-remote/DEV_LOG.md` 二·补。**K歌整合已全面接入并持续打磨**:自动曲库
+  `live-remote/DEV_LOG.md` 二·补。**K歌整合已全面接入并持续打磨**:手动曲库
   导入器 + 托管 K歌播放器子进程 + 点歌队列/播放控制 WS API + **主窗口曲库管理页(勾选加歌单/编辑歌名/播放切歌/
   搜索防抖/Live筛选/勾选排序/可见行复用)**;
   跨重启缓存(场景/音量/Studio显隐/音准线显隐/字体/歌单)存 `state_cache.json`。
@@ -92,10 +93,10 @@
   与"唱完切下首暂停"一致,首歌待唱期间 BGM 顶着、主播手动按播放开唱。
   **曲库导入**通过主窗口「管理 → 扫描导入」手动发起，从两端读取缓存
   (PC 缓存 `library.scan_pc` + 手机全民K歌 `mobile_import.scan_phone`,adb 拉取 + `mobile_convert.py` 子进程解密)
-  → 去重 → **多选可编辑表格**(改歌名/原唱 + 交换伴奏原唱)→ 勾选入库(`library.import_candidate`)。
-  loading 动画 + adb 设备下拉(默认第一台)+ 连接状态。手机歌转成与 PC 一致四件套,下游零改动。
-  **扫描窗改双页签(2026-07-26)**:`ttk.Notebook` —「K歌(带音准)」=原 PC+手机缓存双端扫描;
-  「QQ(无音准)」=QQ音乐 在线搜索(扫码登录 + 搜索框 + 结果勾选 + 可改歌名/歌手),**确认入库时才**
+  → 去重 → **多选可编辑表格**（`import_results.py` 共用一个行内编辑框修改歌名和歌手）→ 勾选入库(`library.import_candidate`)。
+  电脑缓存和各手机的候选、勾选及改名草稿按来源隔离，保留至重新扫描该来源或关闭窗口。试听准备与入库共用 `_import_io_lock`，清单保存由 `library._save_manifest` 串行执行。
+  扫描窗口使用 `ttk.Notebook` 组织双页签。「全民 K 歌 · 带音准」读取电脑或手机缓存。
+  「QQ 音乐 · 无音准」支持扫码登录、在线搜索、试听和勾选，**确认入库时才**
   下载 FLAC 原唱 + 逐字歌词、ffmpeg 转 PCM、**Demucs 分离出伴奏**、写四件套(减 note)。见上『三·QQ音乐 导入』
   与 `qqmusic_import.py`。去重复用 `library.manifest()`;凭据/暂存在 `config.QQ_CRED_PATH/QQ_STAGING_DIR`。
   **礼物菜单(2026-08-05)**:绿幕左侧竖排"礼物→权益"引导条(抖音礼物图标 + 自定义文字,如 🎈点歌/🍰插队)。
@@ -136,7 +137,7 @@
   已唱蓝底白边,外圈黑 keyline 保绿幕边界;`_outlined` 分层描边 `OW_BLACK=6/OW_WHITE=4`),圆点倒计时改**逐个消失
   + 开唱前空一拍**(slot=lead/(n+1));顶端滚动歌单也统一成未唱歌词款(白底黑描边,名间隔减半);⑤音准线
   加粗描边看齐歌词、**起唱竖线改音高游标**(白亮点+光晕,y 随音符上下滑动、无音符落底);⑥**开头标题卡**
-  (开唱前几秒居中显 歌名/原唱/演唱:主播名,渐隐后出歌词+音准线;演唱者=托盘可改的 `performer`,缓存+IPC 下发)。
+  (开唱前几秒居中显 歌名/原唱/演唱:主播名,渐隐后出歌词+音准线;演唱者来自主窗口「管理 → 演唱者」中的 `performer`,缓存+IPC 下发)。
   **手机版接入(2026-07-26)**:新增 `mobile_convert.py`——手机全民K歌三件套(hex-QRC / hex-`.oke` /
   QMCv1 加密 `.tkm`)→ PC 四件套(伴奏/原唱按 note 中置能量自动判);`assets.load_notes` 已能直接解 `.oke`。
   **QQ音乐 源(2026-07-26)**:`assets._qrc_decrypt`/`library._qrc_meta` 新增**明文 QRC XML 分支**
