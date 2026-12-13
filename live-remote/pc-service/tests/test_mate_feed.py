@@ -1,0 +1,268 @@
+"""用内存图片和隐藏 Tk 画布检查两栏，无需开播。"""
+
+from collections import deque
+import tkinter as tk
+import unittest
+from unittest.mock import Mock, patch
+
+from mate_dy_events import DyEvents, sticker_update
+from mate_feed import Feed, fragments, placements
+from mate_monitor import donor_label, record_event
+
+
+URL = "https://p3-webcast.douyinpic.com/static/"
+
+
+class Ordering(unittest.TestCase):
+    def test_short_and_full_lists(self):
+        self.assertEqual(placements("comment", [80, 100], 50, 450, 0), ([370, 270], 0))
+        self.assertEqual(placements("gift", [80, 100], 50, 450, 0), ([150, 50], 0))
+        for kind in ("comment", "gift"):
+            rows = [60, 200, 100, 120]
+            self.assertEqual(placements(kind, rows, 50, 450, 0), ([390, 190, 90, -30], 0))
+            self.assertEqual(placements(kind, rows, 50, 450, 300), ([470, 270, 170, 50], 80))
+
+    def test_mixed_emotes(self):
+        text = "hi[捂脸]🎵👍🏻❤️👩‍🎤\n[比心]"
+        parts = list(fragments(text, {"[捂脸]": "url", "[比心]": "url"}))
+        self.assertEqual("".join(t for _, t in parts), text)
+        self.assertEqual([k for k, _ in parts], ["text", "image", "emoji", "emoji",
+                                                  "emoji", "emoji", "break", "image"])
+
+    def test_badges_and_icons_only(self):
+        source = DyEvents("123")
+        data = dict(source="dy-live-companion", kind="event", room={"url": "https://live.douyin.com/123"})
+        user = dict(nickname="听众", id="321", payLevel=23, avatar=URL+"avatar",
+                    badges=[URL+"grade.png", "file:///a", URL+"fans.png", URL+"grade.png"],
+                    fansClub=dict(name="", level=12, status=1))
+        chat = dict(user=user, id="a", type="chat", content="点歌[比心]🎵",
+                    emotes=[dict(text="[比心]", image=URL+"heart"), dict(text="其他", image=URL+"other")])
+        event = source.decode(dict(data, event=chat))
+        self.assertEqual(event["pay_level"], 23)
+        self.assertEqual(event["badges"], [URL+"grade.png", URL+"fans.png"])
+        self.assertEqual(event["club"]["level"], 12)
+        self.assertEqual(event["emotes"], {"[比心]": URL+"heart"})
+        self.assertNotIn("avatar", event)
+        gift = dict(user=user, id="b", type="gift", gift=dict(count=3, name="小心心", image=URL+"heart"))
+        other = source.decode(dict(data, event=gift))
+        self.assertEqual(other["gift_image"], URL+"heart")
+        self.assertEqual(other["badges"], event["badges"])
+        self.assertEqual(other["viewer"], event["viewer"])
+
+
+class CanvasTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            window = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(str(exc))
+        window.withdraw()
+        self.addCleanup(window.destroy)
+        events = {"comment": deque(maxlen=80), "gift": deque(maxlen=80)}
+        self.owner = Mock(root=window, width=704, h=1440, ready=set(events), events=events,
+                          offset=dict.fromkeys(events, 0), error="",
+                          panels={k: tk.Canvas(window, width=704, height=1440) for k in events})
+        self.feed = Feed(self.owner)
+        self.owner.draw.side_effect = lambda: self.feed.draw(donor_label)
+        self.addCleanup(self.feed.close)
+        self.icon = tk.PhotoImage(master=window, width=40, height=32)
+        self.feed.art.get = Mock(return_value=self.icon)
+
+    def event(self, kind, text):
+        record_event(self.owner.events, dict(kind=kind, text=text, name="昵称", count=3, snapshot=False,
+                     gift_image=URL+"heart", badges=[URL+"grade", URL+"fans"], pay_level=23,
+                     club={"level":12}, emotes={"[比心]":URL+"emote"}))
+
+    def test_draw_rich_lines_and_wheel(self):
+        for kind in self.owner.events:
+            self.event(kind, "[比心]🎵")
+        self.owner.draw()
+        a, b = self.owner.panels.values()
+        self.assertGreater(a.bbox("event0")[1], 1200)
+        self.assertLess(b.bbox("event0")[1], 120)
+        self.assertGreaterEqual(sum(a.type(i) == "image" for i in a.find_withtag("event0")), 3)
+        for kind in self.owner.events:
+            for n in range(35):
+                self.event(kind, "中文内容" * 15 + str(n))
+        self.owner.draw()
+        for canvas in (a, b):
+            self.assertGreater(canvas.bbox("event0")[1], canvas.bbox("event1")[1])
+            self.assertLessEqual(canvas.bbox("event0")[3], self.owner.h)
+            self.assertLessEqual(canvas.bbox("event0")[2], self.owner.width)
+        self.feed.scroll("gift", 120)
+        self.assertGreater(self.owner.offset["gift"], 0)
+        self.assertEqual(self.owner.offset["comment"], 0)
+        self.feed.scroll("gift", -120)
+        self.assertEqual(self.owner.offset["gift"], 0)
+
+    def test_missing_pictures_keep_labels_and_text(self):
+        self.feed.art.get.return_value = None
+        self.event("comment", "点歌[比心]")
+        self.owner.draw()
+        panel = self.owner.panels["comment"]
+        labels = [panel.itemcget(item, "text") for item in panel.find_withtag("event0") if panel.type(item) == "text"]
+        for text in ("23", "粉丝 12", "点歌", "[比心]"):
+            self.assertIn(text, labels)
+
+    def test_delayed_image_redraws_each_occurrence_without_new_row(self):
+        events = self.owner.events
+        record_event(events, dict(kind="comment", text="[看]测试[看]", name="听众",
+                                  source="dy-bot", snapshot=False))
+        self.owner.draw()
+        canvas = self.owner.panels["comment"]
+        self.assertFalse(self.feed.images)
+        record_event(events, sticker_update(dict(type="emotes", emotes=[dict(text="[看]", image=URL+"look")])))
+        self.owner.draw()
+        self.assertEqual(len(events["comment"]), 1)
+        self.assertEqual(len(self.feed.images), 2)
+        self.assertEqual(events["comment"][0]["text"], "[看]测试[看]")
+        self.assertGreater(canvas.bbox("event0")[1], 1200)
+
+    def test_nickname_and_body_use_color_icons_and_clip_at_emoji_boundary(self):
+        self.feed.art.emoji = Mock(return_value=self.icon)
+        self.owner.width = 370
+        record_event(self.owner.events, dict(kind="comment", name="听众🦔" + "长" * 50,
+                                             text="唱歌👩‍🎤", snapshot=False))
+        self.owner.draw()
+        canvas = self.owner.panels["comment"]
+        items = canvas.find_withtag("event0")
+        self.assertEqual([c.args[0] for c in self.feed.art.emoji.call_args_list], ["🦔", "👩‍🎤"])
+        self.assertEqual(sum(canvas.type(i) == "image" for i in items), 2)
+        labels = [canvas.itemcget(i, "text") for i in items if canvas.type(i) == "text"]
+        self.assertIn("…", labels)
+        self.assertFalse(any("🦔" in t or "👩" in t for t in labels))
+        self.assertLessEqual(canvas.bbox("event0")[2], self.owner.width)
+
+    def test_activity_is_inline_and_identical_comments_stay_comments(self):
+        canvas = self.owner.panels["comment"]
+        events = self.owner.events["comment"]
+        for kind, count, text in (("like", 0, "为主播点赞"), ("like", 1, "为主播点赞"),
+                                  ("like", 12, "为主播点赞"), ("follow", 1, "关注了主播"),
+                                  ("comment", 12, "为主播点赞"), ("comment", 1, "关注了主播")):
+            events.append(dict(kind=kind, count=count, name="小林", text=text, time="21:10"))
+        self.owner.draw()
+        colors = []
+        for i, row in enumerate(events):
+            items = {canvas.itemcget(j, "text"): j for j in canvas.find_withtag(f"event{i}")
+                     if canvas.type(j) == "text"}
+            label = items["为主播点赞 ×12" if i == 2 else row["text"]]
+            colors.append(canvas.itemcget(label, "fill"))
+            name = items["小林"]
+            if row["kind"] == "comment":
+                self.assertGreater(canvas.coords(label)[1], canvas.coords(name)[1])
+            else:
+                self.assertEqual(canvas.coords(label)[1], canvas.coords(name)[1])
+                self.assertGreater(canvas.bbox(label)[0], canvas.bbox(name)[2])
+                self.assertLess(canvas.bbox(label)[2], canvas.bbox(items["21:10"])[0])
+        self.assertEqual(len(set(colors[:3])), 1)
+        self.assertEqual(colors[4], colors[5])
+        self.assertEqual(len(set(colors)), 3)
+        self.feed.art.get.assert_not_called()
+        self.owner._later.assert_not_called()
+        stable = canvas.find_all()
+        self.owner.draw()
+        self.assertEqual(canvas.find_all(), stable)
+
+    def test_activity_wraps_after_long_name_with_badge_emoji_and_time(self):
+        canvas = self.owner.panels["comment"]
+        self.feed.art.emoji = Mock(return_value=self.icon)
+        row = dict(kind="like", name="🦔" + "听众" * 25, text="为主播点赞", count=120,
+                   badges=[URL+"grade"], time="21:10")
+        self.owner.events["comment"].append(row)
+        for width in (240, 370, 704):
+            with self.subTest(width=width):
+                self.owner.width = width
+                self.owner.draw()
+                items = canvas.find_withtag("event0")
+                self.assertEqual(sum(canvas.type(i) == "image" for i in items), 2)
+                texts = {canvas.itemcget(i, "text"): i for i in items if canvas.type(i) == "text"}
+                label = texts["为主播点赞 ×120"]
+                self.assertEqual(canvas.coords(label)[0], self.feed.pad)
+                self.assertGreater(canvas.bbox(label)[1], canvas.bbox(texts["…"])[3])
+                self.assertGreater(canvas.bbox(label)[1], canvas.bbox(texts["21:10"])[3])
+                self.assertLessEqual(canvas.bbox("event0")[2], width)
+                self.assertLessEqual(canvas.bbox("event0")[3], self.owner.h)
+
+    def test_pending_sticker_reserves_space_and_only_repaints_affected_row(self):
+        self.event("gift", "测试花")
+        self.event("comment", "上一条")
+        self.event("comment", "前[比心]后")
+        url = URL + "emote"
+        pending = {url}
+        self.feed.art.is_pending = pending.__contains__
+        self.feed.art.get.side_effect = lambda link, *_: None if link in pending else self.icon
+        self.owner.draw()
+        c, other = self.owner.panels.values()
+        unchanged = c.find_withtag("event1"), c.find_withtag("heading"), other.find_all()
+
+        def labels():
+            return {c.itemcget(i, "text"): c.coords(i) for i in c.find_withtag("event0") if c.type(i) == "text"}
+
+        self.assertNotIn("[比心]", labels())
+        self.assertTrue(any(c.type(i) == "oval" for i in c.find_withtag("event0")))
+        after = labels()["后"]
+        self.feed.art.on_ready()
+        self.assertEqual(self.owner.draw.call_count, 1)
+        pending.clear()
+        self.feed.art.on_ready()
+        self.assertEqual(self.owner.draw.call_count, 2)
+        self.assertEqual(after, labels()["后"])
+        self.assertFalse(any(c.type(i) == "oval" for i in c.find_withtag("event0")))
+        self.assertEqual(unchanged, (c.find_withtag("event1"), c.find_withtag("heading"), other.find_all()))
+
+    def test_failure_after_placeholder_restores_text_and_detaches_shared_cache(self):
+        self.feed.close()
+        art = Mock()
+        art.get.return_value = None
+        art.is_pending.return_value = True
+        self.feed = Feed(self.owner, art=art)
+        self.addCleanup(self.feed.close)
+        self.event("comment", "[比心]")
+        self.owner.draw()
+        art.is_pending.return_value = False
+        art.on_ready()
+        c = self.owner.panels["comment"]
+        self.assertIn("[比心]", [c.itemcget(i, "text") for i in c.find_all() if c.type(i) == "text"])
+        self.feed.close()
+        self.assertIsNone(art.on_ready)
+        art.close.assert_not_called()
+        self.assertFalse(c.find_all())
+
+    def test_full_columns_reuse_items_and_bound_active_rows(self):
+        for n in range(80):
+            for kind in self.owner.events:
+                self.event(kind, str(n))
+        self.owner.draw()
+        c, other = self.owner.panels.values()
+        before = c.find_all()
+        other_before = other.find_all()
+        first = c.find_withtag("event0")
+        self.owner.draw()
+        self.assertEqual(c.find_all(), before)
+        scheduled = []
+        self.owner._later.side_effect = lambda delay, callback: scheduled.append(callback)
+        for n in range(90):
+            self.event("comment", str(n))
+            self.owner.draw()
+            if n == 0:
+                self.assertEqual(first, c.find_withtag("event1"))
+            self.assertEqual(len(c.find_all()), len(before))
+        self.assertEqual(len(scheduled), 1)
+        while scheduled:
+            scheduled.pop()()
+        self.assertLessEqual(c.bbox("event0")[3], self.owner.h)
+        self.assertEqual(other.find_all(), other_before)
+
+        self.owner.offset["comment"] = 10**6
+        self.owner.draw()
+        self.assertIsNone(c.bbox("event0"))
+        self.assertIsNotNone(c.bbox("event79"))
+        self.assertLessEqual(len(c.find_all()), len(before) + 1)
+        self.owner.width, self.owner.h = 350, 800
+        self.owner.draw()
+        self.assertIsNotNone(c.bbox("event79"))
+        self.assertLessEqual(c.bbox("event79")[2], 350)
+        self.owner.offset["comment"] = 0
+        self.owner.draw()
+        self.assertIsNotNone(c.bbox("event0"))
+        self.assertIsNone(c.bbox("event79"))

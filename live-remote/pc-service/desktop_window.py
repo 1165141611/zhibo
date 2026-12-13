@@ -460,7 +460,8 @@ class DesktopPanelWindow:
                 _LOG.debug("原生窗口定位不可用", exc_info=True)
         self._invoke = invoke
         self._view = DesktopPanelView(self._window, url=url, invoke=self._dispatch,
-                                      on_toggle_pin=self._toggle_pin, scale=self._scale)
+                                      on_toggle_pin=self._toggle_pin, scale=self._scale,
+                                      can_activate=self._accept_input, pinned_windows=self._pinned_windows)
         self._window.configure(background=self._view.cget("background"))
         self._view.pack(fill="both", expand=True)
         self._update_chrome()
@@ -487,6 +488,10 @@ class DesktopPanelWindow:
     @property
     def visible(self):
         return self._visible
+
+    def show_stage(self):
+        self._view.select_stage()
+        self.show(activate=True)
 
     def show(self, *, activate=True):
         if self._visible:
@@ -656,14 +661,27 @@ class DesktopPanelWindow:
             return
         pinned = not self._preferences["pinned"]
         self._window.attributes("-topmost", pinned)
+        if self._ball is not None:
+            self._ball.attributes("-topmost", pinned)
         self._persist(pinned=pinned)
         self._update_chrome()
+
+    def _pinned_windows(self):
+        """由看板在需要排序时查询，不能把已经隐藏的悬浮球或面板重新显示。"""
+        if not self._visible or not self._preferences["pinned"]:
+            return ()
+        windows = []
+        if self._expanded and self._window.winfo_viewable():
+            windows.append(self._window)
+        if self._preferences["floating"] and self._ball is not None and self._ball.winfo_viewable():
+            windows.append(self._ball)
+        return tuple(windows)
 
     def _make_ball(self):
         self._ball = tk.Toplevel(self._master, background=_BALL_BG)
         self._ball.withdraw()
         self._ball.overrideredirect(True)
-        self._ball.attributes("-topmost", True)
+        self._ball.attributes("-topmost", self._preferences["pinned"])
         self._ball_canvas = tk.Canvas(self._ball, bg=_BALL_BG, bd=0, highlightthickness=0,
                                       takefocus=True, cursor="hand2")
         self._ball_canvas.pack(fill="both", expand=True)

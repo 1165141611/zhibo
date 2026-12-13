@@ -1,0 +1,170 @@
+"""只解析用户授权提供的 dy-bot 事件，按房间和会话隔离。"""
+
+import re
+from collections import OrderedDict
+from hashlib import blake2s
+from secrets import token_bytes
+from time import monotonic
+
+from mate_events import song_candidate
+from mate_web import room_number
+
+
+def _display_text(value, limit):
+    if (isinstance(value, str) and 0 < len(value) <= limit
+            and not re.search(r"[\x00-\x1f\ud800-\udfff]", value)):
+        return value.strip()
+    return ""
+
+
+def sticker_update(event):
+    """网页补图只允许更新原有方括号表情，不接受替换任意评论文字的指令。"""
+    if not isinstance(event, dict) or event.get("type") != "emotes":
+        return None
+    from mate_art import image_url
+    items = event.get("emotes")
+    if not isinstance(items, list):
+        return None
+    icons = {}
+    for item in items[:16]:
+        if isinstance(item, dict):
+            token = _display_text(item.get("text"), 42)
+            if re.fullmatch(r"\[[^\[\]]{1,40}\]", token) and (url := image_url(item.get("image"))):
+                icons[token] = url
+    return dict(kind="emotes", emotes=icons) if icons else None
+
+
+def _appearance(user, event, text):
+    """只保留该条互动展示所需的内容，不传入整份用户资料。"""
+    from mate_art import image_url
+    extra = {}
+    level = user.get("payLevel")
+    if type(level) is int and 0 < level <= 999:
+        extra["pay_level"] = level
+    if icon := image_url(user.get("payIcon")):
+        extra["pay_icon"] = icon
+    if isinstance(user.get("badges"), list):
+        badges = dict.fromkeys(url for raw in user["badges"][:8] if (url := image_url(raw)))
+        if badges:
+            extra["badges"] = list(badges)
+    club = user.get("fansClub")
+    if isinstance(club, dict):
+        level = club.get("level")
+        level = level if type(level) is int and 0 < level <= 999 else 0
+        name = _display_text(club.get("name"), 32)
+        if level or name:
+            extra["club"] = {"level": level, "name": name, "icon": image_url(club.get("icon"))}
+    if event["type"] == "gift":
+        if image := image_url(event["gift"].get("image")):
+            extra["gift_image"] = image
+    elif event["type"] == "chat" and isinstance(event.get("emotes"), list):
+        emotes = {}
+        for item in event["emotes"][:24]:
+            if not isinstance(item, dict):
+                continue
+            token = _display_text(item.get("text"), 64)
+            if token and token in text and (image := image_url(item.get("image"))):
+                emotes[token] = image
+        if emotes:
+            extra["emotes"] = emotes
+    return extra
+
+
+def _identifier(value):
+    # 禁止浮点转换，避免长整数失去精度后把不同观众合并。
+    if type(value) is int:
+        return str(value) if value > 0 and value.bit_length() <= 256 else ""
+    if (not isinstance(value, str) or not value or len(value) > 256
+            or not value.isprintable() or re.search(r"\s", value)
+            or value.lower() in {"0", "-1", "anonymous", "null", "undefined"}):
+        return ""
+    return value
+
+
+class DyEvents:
+    def __init__(self, room: str, key: bytes | None = None):
+        if not isinstance(room, str) or not re.fullmatch(r"[0-9]{1,24}", room):
+            raise ValueError("请指定抖音直播网页的数字房间号")
+        if key is not None and (not isinstance(key, bytes) or not 1 <= len(key) <= 32):
+            raise ValueError("临时密钥应为 1 至 32 字节")
+        self.room = room
+        self._key = token_bytes(32) if key is None else key
+        self._seen = OrderedDict()
+        self._combos = OrderedDict()
+
+    def viewer_id(self, uid) -> str:
+        """同一会话内使用相同密钥关联已确认的用户 ID，缺失时不能按昵称合并。"""
+        uid = _identifier(uid)
+        return blake2s(uid.encode(), key=self._key, digest_size=8).hexdigest() if uid else ""
+
+    def _gift_delta(self, viewer, gift, total):
+        completed = gift.get("completed")
+        if not viewer or type(completed) is not bool:
+            return total
+        gid = _identifier(gift.get("id"))
+        group = _identifier(gift.get("groupId"))
+        key = viewer, gid, "" if gid else gift["name"], group
+        now = monotonic()
+        previous, at = self._combos.pop(key, (0, now))
+        # 有组号时，即使结束帧丢失或乱序也按各组最大累计数去重。
+        # 旧版事件没有组号，只能通过结束帧、时间间隔和数量回退推断新组。
+        if not group and (now - at > 5 or total < previous):
+            previous = 0
+        if group or not completed:
+            self._combos[key] = max(total, previous), now
+            if len(self._combos) > 4096:
+                self._combos.popitem(last=False)
+        return max(0, total - previous)
+
+    def decode(self, payload: dict) -> dict | None:
+        if (not isinstance(payload, dict) or payload.get("source") != "dy-live-companion"
+                or payload.get("kind") != "event"):
+            return None
+        room, event = payload.get("room"), payload.get("event")
+        url = room.get("url") if isinstance(room, dict) else None
+        if not isinstance(url, str) or room_number(url) != self.room or not isinstance(event, dict):
+            return None
+        mid = _identifier(event.get("id"))
+        if not mid or mid in self._seen:
+            return None
+
+        if event.get("type") == "chat":
+            kind, text, count = "comment", event.get("content"), 0
+        elif event.get("type") == "gift" and isinstance(event.get("gift"), dict):
+            gift = event["gift"]
+            kind, text, count = "gift", gift.get("name"), gift.get("count")
+            if type(count) is not int or count <= 0:
+                return None
+        elif event.get("type") == "like" and isinstance(event.get("like"), dict):
+            kind, text, count = "like", "为主播点赞", event["like"].get("count", 0)
+            if type(count) is not int or not 0 <= count <= 2**31 - 1:
+                return None
+        elif event.get("type") == "follow":
+            kind, text, count = "follow", "关注了主播", 0
+        else:
+            return None
+        if not isinstance(text, str) or not text.strip():
+            return None
+
+        user = event.get("user")
+        user = user if isinstance(user, dict) else {}
+        viewer = self.viewer_id(user.get("id"))
+        name = user.get("nickname") if isinstance(user.get("nickname"), str) else ""
+        if kind in ("like", "follow") and not (viewer or name.strip()):
+            return None
+        # JSON 可以包含孤立的 UTF-16 代理项，避免一条损坏记录中断 UTF-8 输出。
+        try:
+            name.encode()
+            text.encode()
+        except UnicodeEncodeError:
+            return None
+        self._seen[mid] = None
+        if len(self._seen) > 4096:
+            self._seen.popitem(last=False)
+        if kind == "gift":
+            count = self._gift_delta(viewer, gift, count)
+            if not count:
+                return None
+        return dict(kind=kind, name=name, text=text,
+                    count=count, song=song_candidate(text) if kind == "comment" else "",
+                    viewer=viewer, snapshot=False, source="dy-bot", **_appearance(user, event, text))

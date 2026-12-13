@@ -1,0 +1,352 @@
+"""控制台场控会话。只使用合成事件，不启动服务、浏览器或直播。"""
+import io
+from queue import SimpleQueue
+import threading
+import unittest
+from unittest.mock import Mock, patch
+
+import win32gui
+
+from mate_dy_view import HostMessages, _control_window
+from mate_stage import StageControl, _collect
+
+
+def room(n):
+    return {"status": "room", "room": n}
+
+
+def chat(mid="c"):
+    return dict(event=dict(id=mid, type="chat", content="想听《测试曲》",
+                           user=dict(id="987654321098765432", nickname="听众")))
+
+
+def gift():
+    return dict(event=dict(id="g", type="gift", gift=dict(name="测试花", count=3),
+                           user=dict(id="987654321098765432", nickname="听众")))
+
+
+class ProfileFlow(unittest.TestCase):
+    def setUp(self):
+        self.events, self.states = [], []
+        self.flow = HostMessages("", self.events.append, self.states.append)
+
+    def test_starts_unbound_and_requires_trusted_room(self):
+        for obj in [chat(), {"status": "profile"}, {"status": "connected"}, {"status": "board"},
+                    room("a"), room(123), room("../"), room("１"), room("1"*25), dict(room("1"), **chat()), gift()]:
+            self.flow.accept(obj)
+        self.assertFalse(self.events)
+        self.assertNotIn("connected", self.states)
+        self.assertNotIn("board", self.states)
+        for obj in [room("123"), {"status": "connected"}, chat(), room("123"), gift()]:
+            self.flow.accept(obj)
+        self.assertTrue(self.events[-1]["both_in_web"])
+        self.assertEqual(len(self.events), 2)
+        self.assertEqual(self.states.count("room"), 1)
+
+    def test_profile_and_changed_room_reset_dedup_and_identity(self):
+        for obj in [room("123"), chat(), gift(), room("124"), chat(), {"status": "profile"},
+                    gift(), room("124"), chat()]:
+            self.flow.accept(obj)
+        self.assertEqual(len(self.events), 4)
+        self.assertEqual(len({e["viewer"] for e in self.events}), 3)
+        self.assertEqual([e["both_in_web"] for e in self.events], [False, True, False, False])
+        self.assertEqual(self.states.count("reset"), 2)
+
+    def test_numbered_mode_is_still_locked(self):
+        fixed = HostMessages("123", self.events.append, self.states.append)
+        for obj in [room("999"), gift(), room("123"), chat()]:
+            fixed.accept(obj)
+        self.assertEqual([e["kind"] for e in self.events], ["comment"])
+
+    def test_command_pipe_only_writes_known_commands(self):
+        class Output(io.BytesIO):
+            def close(self):
+                self.done = True
+        pipe = Output()
+        commands = SimpleQueue()
+        for command in ("show", "profile", "refresh", "profile\nboard", "board", "other",
+                        "board_open", "board_closed"):
+            commands.put(command)
+        stopped = Mock()
+        stopped.is_set.side_effect = lambda: commands.empty()
+        _control_window(pipe, stopped, commands)
+        self.assertEqual(pipe.getvalue(), b"show\nprofile\nrefresh\nboard\nboard_open\nboard_closed\n")
+        self.assertTrue(pipe.done)
+
+    def test_native_window_exit_also_stops_command_reader(self):
+        pipe, stop = io.BytesIO(), threading.Event()
+        inbox, commands = SimpleQueue(), SimpleQueue()
+        reader = threading.Thread(target=_control_window, args=(pipe, stop, commands), daemon=True)
+        reader.start()
+        try:
+            with patch("mate_dy_view.listen", return_value=None):
+                _collect(inbox, commands, stop)
+            self.assertIsNone(inbox.get_nowait())
+            self.assertTrue(stop.is_set())
+            reader.join(timeout=2)
+            self.assertFalse(reader.is_alive())
+            self.assertTrue(pipe.closed)
+        finally:
+            stop.set()
+            reader.join(timeout=2)
+
+
+class StageFlow(unittest.TestCase):
+    def setUp(self):
+        self.notify = Mock()
+        self.panel = Mock()
+        self.control = StageControl(self.panel, self.notify)
+        self.addCleanup(self.control.close)
+
+    def test_source_vanishes_then_messages_continue_and_board_reopens(self):
+        stage = self.control
+        stage._worker, stage._stop, stage._inbox = Mock(), threading.Event(), SimpleQueue()
+        stage.phase = "connected"
+        stage._inbox.put("board")
+        stage._inbox.put(dict(kind="comment", name="观众", snapshot=False))
+        with patch("mate_source.find_main", side_effect=win32gui.error(1400, "EnumWindows", "无效窗口")), \
+                self.assertLogs("mate_stage", level="WARNING"):
+            stage._poll()
+        self.assertEqual(stage.comments, 1)
+        self.assertIsNone(stage.board)
+        self.assertIn("直播伴侣", stage.hint)
+        self.assertFalse(stage._stop.is_set())
+        self.assertIs(stage._timer, self.panel.after.return_value)
+        with patch("mate_source.find_main", return_value=Mock()), patch("mate_stage.tk.Toplevel"), \
+                patch("mate_monitor.Monitor") as monitor:
+            monitor.return_value.closed = False
+            stage._inbox.put("board")
+            self.panel.after.call_args.args[1]()
+            self.assertIs(stage.board, monitor.return_value)
+            self.assertEqual(stage.comments, 1)
+
+    def test_failure_after_construction_releases_monitor_and_keeps_history(self):
+        stage = self.control
+        stage._worker, stage._stop, stage._inbox = Mock(), threading.Event(), SimpleQueue()
+        stage.phase = "connected"
+        for method in ("focus", "draw"):
+            board = Mock(closed=False, offset={})
+            getattr(board, method).side_effect = OSError("失效窗口")
+            with self.subTest(method=method), patch("mate_source.find_main", return_value=Mock()), \
+                    patch("mate_stage.tk.Toplevel"), patch("mate_monitor.Monitor", return_value=board), \
+                    self.assertLogs("mate_stage", level="WARNING"):
+                stage._inbox.put("board")
+                stage._inbox.put(dict(kind="gift", name="听众", count=1, snapshot=False))
+                stage._poll()
+                board.close.assert_called_once()
+                self.assertIsNone(stage.board)
+                self.assertFalse(stage._stop.is_set())
+        self.assertEqual(stage.gifts, 2)
+        self.assertEqual(len(stage.history["gift"]), 2)
+
+    def test_unexpected_callback_error_does_not_cancel_next_tick(self):
+        stage = self.control
+        stage._worker, stage._stop, stage._inbox = Mock(), threading.Event(), SimpleQueue()
+        self.notify.side_effect = RuntimeError("测试回调异常")
+        with self.assertRaises(RuntimeError):
+            stage._poll()
+        self.assertIs(stage._timer, self.panel.after.return_value)
+        self.notify.side_effect = None
+        stage._inbox.put("connected")
+        self.panel.after.call_args.args[1]()
+        self.assertEqual(stage.phase, "connected")
+
+    def test_activity_goes_only_to_left_column_without_changing_counts_or_matching_gifts(self):
+        stage = self.control
+        stream = HostMessages("123", stage._receive, stage._receive, update_images=True)
+        stage.board = Mock(closed=False, offset={"comment": 45, "gift": 50})
+        user = chat()["event"]["user"]
+        like = dict(event=dict(type="like", id="a", like={"count": 2, "total": 888}, user=user))
+        follow = dict(event=dict(type="follow", id="b", user=user))
+        for packet in (like, like, follow, follow):
+            stream.accept(packet)
+        self.assertEqual((stage.comments, stage.gifts), (0, 0))
+        self.assertEqual(stage.board.offset, {"comment": 0, "gift": 50})
+        self.assertFalse(stage.history["gift"])
+        new, older = stage.history["comment"]
+        self.assertEqual((new["kind"], new["text"], new["song"]), ("follow", "关注了主播", ""))
+        self.assertEqual((older["kind"], older["text"], older["count"]), ("like", "为主播点赞", 2))
+        stream.accept(gift())
+        self.assertFalse(stage.history["gift"][0]["both_in_web"])
+        self.assertNotIn("both_in_web", new)
+        stream.accept(chat())
+        self.assertTrue(stage.history["comment"][0]["both_in_web"])
+        self.assertEqual((stage.comments, stage.gifts), (1, 3))
+        cli = Mock()
+        other = HostMessages("123", cli, Mock())
+        other.accept(like)
+        other.accept(follow)
+        cli.assert_not_called()
+
+    def test_merge_only_adjacent_likes_of_same_known_viewer_within_three_seconds(self):
+        stage = self.control
+        stream = HostMessages("123", stage._receive, stage._receive, update_images=True)
+        rows = stage.history["comment"]
+
+        def send(mid, uid, count=1):
+            stream.accept(dict(event=dict(type="like", id=mid, user=dict(id=uid, nickname="同名"),
+                                          like=dict(count=count))))
+        with patch("mate_monitor.monotonic", return_value=100) as clock:
+            send("like-1", 5, 2)
+            send("like-2", 5, 3)
+            self.assertEqual([r["count"] for r in rows], [5])
+            clock.return_value += 4
+            send("like-3", 5)
+            send("like-4", 6)
+            stream.accept(chat())
+            send("like-5", 6)
+            send("like-6", None)
+            send("like-7", None)
+        self.assertEqual([r["count"] for r in rows], [1, 1, 1, 0, 1, 1, 5])
+        self.assertEqual(stage.comments, 1)
+        stream.accept(dict(status="profile"))
+        self.assertFalse(rows)
+
+    def test_late_images_patch_only_matching_rows_no_counter_or_scroll_change(self):
+        stage = self.control
+        stream = HostMessages("123", stage._receive, stage._receive, update_images=True)
+        stage.board = Mock(closed=False, offset={})
+        row = chat()
+        row["event"]["content"] = "想听《成都》[比心]"
+        stream.accept(row)
+        stream.accept(chat("two"))
+        stream.accept(gift())
+        stage.board.offset["comment"] = 45
+        url = "https://p3-pc-sign.douyinpic.com/img/emote.png"
+        update = dict(event=dict(type="emotes", emotes=[
+            dict(text="[比心]", image=url), dict(text="成都", image=url),
+            dict(text="[看]", image="https://localhost/no")]))
+        stream.accept(update)
+        stream.accept(update)
+        other, original = stage.history["comment"]
+        self.assertEqual(original["emotes"], {"[比心]": url})
+        self.assertNotIn("emotes", other)
+        self.assertTrue(original["both_in_web"])
+        self.assertEqual((stage.comments, stage.gifts), (2, 3))
+        self.assertEqual(stage.board.offset["comment"], 45)
+        cli = Mock()
+        HostMessages("123", cli, Mock()).accept(update)
+        cli.assert_not_called()
+
+    def test_no_duplicate_browser_actions_counts_and_stop(self):
+        stage = self.control
+        sent = threading.Event()
+
+        def listen(number, emit, status, *, board_stop, commands):
+            self.assertEqual(number, "")
+            flow = HostMessages(number, emit, status)
+            for obj in [{"status": "profile"}, room("123"), {"status": "connected"}, chat(), gift()]:
+                flow.accept(obj)
+            sent.set()
+            board_stop.wait(5)
+
+        with patch("mate_dy_view.listen", side_effect=listen) as launch:
+            stage.action("open")
+            self.assertTrue(sent.wait(3))
+            stage._poll()
+            self.assertEqual((stage.phase, stage.comments, stage.gifts), ("connected", 1, 3))
+            self.assertTrue(stage.history["comment"][0]["both_in_web"])
+            stage.action("open")
+            stage.action("refresh")
+            self.assertEqual(stage._commands.get_nowait(), "show")
+            self.assertEqual(stage._commands.get_nowait(), "refresh")
+            launch.assert_called_once()
+            with patch("mate_source.find_main", return_value=None):
+                stage.action("board")
+            self.assertIn("直播伴侣", stage.hint)
+            self.assertFalse(stage._stop.is_set())
+            stage.action("stop")
+            stage._worker.join(2)
+            stage._poll()
+            self.assertEqual(stage.phase, "idle")
+            self.assertFalse(stage.history["comment"])
+            self.assertEqual((stage.comments, stage.gifts), (0, 0))
+
+    def test_esc_keeps_session_and_profile_return_clears_history(self):
+        stage = self.control
+        stage._worker, stage._stop, stage._inbox = Mock(), threading.Event(), SimpleQueue()
+        stage.phase = "connected"
+        with patch("mate_source.find_main", return_value=Mock()), patch("mate_stage.tk.Toplevel"), \
+                patch("mate_monitor.Monitor") as monitor:
+            monitor.return_value.closed = False
+            stage.action("board")
+            stage._inbox.put("board")
+            stage._poll()
+            monitor.assert_called_once()
+            self.assertIs(monitor.call_args.kwargs["history"], stage.history)
+            self.assertIs(monitor.call_args.kwargs["pinned_windows"], self.panel.pinned_windows)
+            self.assertEqual(monitor.return_value.focus.call_count, 2)
+            self.assertTrue(self.notify.call_args.args[0]["board_open"])
+            self.assertEqual(stage._commands.get_nowait(), "board_open")
+            monitor.return_value.closed = True
+            stage._poll()
+            self.assertFalse(self.notify.call_args.args[0]["board_open"])
+            self.assertEqual(stage._commands.get_nowait(), "board_closed")
+            monitor.return_value.close.assert_not_called()
+            self.assertFalse(stage._stop.is_set())
+            self.assertIsNone(stage.board)
+            stage._inbox.put({"kind": "comment", "name": "观众", "snapshot": False})
+            stage._poll()
+            self.assertEqual(stage.comments, 1)
+            stage._inbox.put("reset")
+            stage._inbox.put("profile")
+            stage._poll()
+            self.assertEqual((stage.phase, stage.comments), ("profile", 0))
+
+    def test_panel_closes_only_board_and_collects_until_reopened(self):
+        stage = self.control
+        worker = Mock()
+        stage._worker, stage._stop, stage._inbox = worker, threading.Event(), SimpleQueue()
+        stage.phase = "connected"
+        stage._receive(dict(kind="comment", name="观众", snapshot=False))
+        stage._receive(dict(kind="gift", name="观众", count=3, snapshot=False))
+        first, second = Mock(closed=False), Mock(closed=False)
+        with patch("mate_source.find_main", return_value=Mock()), patch("mate_stage.tk.Toplevel"), \
+                patch("mate_monitor.Monitor", side_effect=[first, second]) as monitor:
+            stage.action("board")
+            stage._receive("disconnected")
+            stage.action("board")
+            first.close.assert_called_once_with()
+            self.assertIsNone(stage.board)
+            self.assertFalse(self.notify.call_args.args[0]["board_open"])
+            self.assertFalse(stage._stop.is_set())
+            self.assertIs(stage._worker, worker)
+            self.assertEqual((stage.comments, stage.gifts), (1, 3))
+            stage.action("board")
+            self.assertIsNone(stage.board)
+            stage._receive("connected")
+            stage._receive(dict(kind="comment", name="新观众", snapshot=False))
+            stage.action("board")
+            self.assertIs(stage.board, second)
+            self.assertIs(monitor.call_args.kwargs["history"], stage.history)
+            self.assertEqual([r["name"] for r in stage.history["comment"]], ["新观众", "观众"])
+            self.assertEqual(stage.history["gift"][0]["count"], 3)
+            self.assertEqual((stage.comments, stage.gifts), (2, 3))
+            stage.action("board")
+            second.close.assert_called_once_with()
+
+    def test_init_failure_does_not_leave_running_state(self):
+        with patch("mate_dy_view.listen", side_effect=RuntimeError("offline")):
+            with self.assertLogs("mate_stage", level="WARNING"):
+                self.control.action("open")
+                self.control._worker.join(2)
+                self.control._poll()
+            self.assertEqual(self.control.phase, "error")
+            self.assertIsNone(self.control._worker)
+
+    def test_web_close_ack_is_idempotent(self):
+        stage = self.control
+        stage._worker, stage._stop, stage._inbox = Mock(), threading.Event(), SimpleQueue()
+        stage.phase = "connected"
+        stage.board = board = Mock(closed=False, offset={})
+        stage._publish()
+        stream = HostMessages("", stage._inbox.put, stage._inbox.put)
+        for obj in (room("123"), {"status": "connected"}, chat(), {"status": "close_board"},
+                    {"status": "close_board"}, gift()):
+            stream.accept(obj)
+        stage._poll()
+        board.close.assert_called_once()
+        self.assertFalse(stage._stop.is_set())
+        self.assertEqual((stage.comments, stage.gifts), (1, 3))
+        self.assertEqual(stage._commands.get_nowait(), "board_open")
+        self.assertEqual(stage._commands.get_nowait(), "board_closed")

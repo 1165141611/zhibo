@@ -1,0 +1,13 @@
+# 只有需要可选的浮窗文字识别时才安装。建议为此单独建虚拟环境。
+numpy
+opencv-python
+windows-capture==2.0.1
+winrt-runtime==3.2.1
+winrt-Windows.Foundation==3.2.1
+winrt-Windows.Foundation.Collections==3.2.1
+winrt-Windows.Media==3.2.1
+winrt-Windows.Globalization==3.2.1
+winrt-Windows.Graphics==3.2.1
+winrt-Windows.Graphics.Imaging==3.2.1
+winrt-Windows.Media.Ocr==3.2.1
+winrt-Windows.Storage.Streams==3.2.1

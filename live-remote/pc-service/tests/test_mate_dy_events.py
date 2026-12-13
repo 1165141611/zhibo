@@ -1,0 +1,161 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from mate_dy_events import DyEvents
+from mate_monitor import donor_label
+from mate_web import listen_file
+
+
+def message(**fields):
+    event = dict(id="msg-a", type="chat", content="想听《成都》",
+                 user={"nickname": "听众", "id": 9007199254740992})
+    event.update(fields)
+    return dict(kind="event", source="dy-live-companion",
+                room={"url": "https://live.douyin.com/123?test=1"}, event=event)
+
+
+class DyEventsTest(unittest.TestCase):
+    def setUp(self):
+        self.feed = DyEvents("123")
+
+    def test_song_and_gift_same_viewer(self):
+        chat = self.feed.decode(message())
+        gift = self.feed.decode(message(id="msg-b", type="gift", gift=dict(name="小心心", count=2),
+                                        user=dict(nickname="听众", id="9007199254740992")))
+        self.assertRegex(chat["viewer"], r"^[0-9a-f]{16}$")
+        shared = dict(name="听众", viewer=chat["viewer"], snapshot=False, source="dy-bot")
+        self.assertEqual(chat, dict(shared, kind="comment", text="想听《成都》", count=0, song="成都"))
+        self.assertEqual(gift, dict(shared, kind="gift", text="小心心", count=2, song=""))
+        other = self.feed.decode(message(id="msg-c", user=dict(nickname="听众", id=9007199254740993)))
+        self.assertNotEqual(other["viewer"], chat["viewer"])
+        self.assertNotEqual(DyEvents("123").decode(message())["viewer"], chat["viewer"])
+        self.assertEqual(self.feed.decode(message(id="msg-d", user=dict(nickname="听众")))["viewer"], "")
+
+    def test_only_expected_room_and_source(self):
+        for room in ("", "123/", "１２３", "all"):
+            with self.assertRaises(ValueError):
+                DyEvents(room)
+        for item in (dict(message(), source="other"), dict(message(), kind="status"),
+                     dict(message(), room=dict(url="https://live.douyin.com/1234")),
+                     dict(message(), room=dict(url="https://other.example/123")),
+                     dict(message(), room=None), message(type="like"), message(id=None)):
+            self.assertIsNone(self.feed.decode(item))
+        self.assertIsNotNone(self.feed.decode(message()))
+        self.assertIsNone(self.feed.decode(message()))
+
+    def test_shared_key_and_invalid_ids(self):
+        key = b"x" * 32
+        front = DyEvents("123", key=key)
+        second = DyEvents("123", key=key)
+        delivered = front.decode(message())["viewer"]
+        self.assertEqual(delivered, second.viewer_id("9007199254740992"))
+        self.assertNotEqual(delivered, self.feed.viewer_id(9007199254740992))
+        for value in (None, True, 0, -1, 3.5, {}, "0", "-1", "", "    ", "a b",
+                      "NULL", "undefined", "Anonymous", "\udc00"):
+            self.assertEqual(front.viewer_id(value), "")
+        for bad_key in (b"", b"x" * 33, "bad"):
+            with self.assertRaises(ValueError):
+                DyEvents("123", key=bad_key)
+
+    def test_broken_payload_does_not_consume_id(self):
+        for bad in (None, b"\xff", [], message(content="\ud800"),
+                    message(user=dict(nickname="\udc00")), message(id=" \t")):
+            self.assertIsNone(self.feed.decode(bad))
+        self.assertEqual(self.feed.decode(message())["song"], "成都")
+
+    def gift(self, mid, total, completed, uid=1, gid="7", group=None):
+        return self.feed.decode(message(id=mid, type="gift", user=dict(id=uid),
+                                        gift=dict(id=gid, name="花", count=total, completed=completed,
+                                                  groupId=group)))
+
+    def test_combo_groups_survive_missing_out_of_order_and_duplicate_ends(self):
+        a, b = str(2**60), str(2**60 + 1)
+        self.assertEqual(self.gift("a1", 1, False, group=a)["count"], 1)
+        self.assertEqual(self.gift("b1", 1, False, group=b)["count"], 1)
+        self.assertIsNone(self.gift("b2", 1, True, group=b))
+        self.assertIsNone(self.gift("b3", 1, True, group=b))
+        result = self.gift("a3", 3, True, group=a)
+        self.assertEqual(result["count"], 2)
+        self.assertNotIn(a, json.dumps(result))
+        self.assertIsNone(self.gift("a2", 2, False, group=a))
+        self.assertIsNone(self.gift("a4", 3, True, group=a))
+        self.assertEqual(self.gift("c1", 1, True, uid=2, group=a)["count"], 1)
+        self.assertEqual(self.gift("d1", 1, True, group="0")["count"], 1)
+        self.assertEqual(self.gift("d2", 1, True, group="0")["count"], 1)
+
+    def test_combo_and_independent_gifts(self):
+        self.assertEqual(self.gift("a", 1, False)["count"], 1)
+        self.assertEqual(self.gift("b", 3, False)["count"], 2)
+        self.assertIsNone(self.gift("c", 3, True))
+        self.assertIsNone(self.gift("c", 3, True))
+        self.assertEqual(self.gift("d", 1, True)["count"], 1)
+        self.assertEqual(self.gift("e", 1, True)["count"], 1)
+
+    def test_combo_isolation_and_timeout(self):
+        with patch("mate_dy_events.monotonic", return_value=100) as clock:
+            self.assertEqual(self.gift("a", 2, False)["count"], 2)
+            self.assertEqual(self.gift("b", 2, True, uid=2)["count"], 2)
+            self.assertEqual(self.gift("c", 2, True, gid="8")["count"], 2)
+            self.assertEqual(self.gift("d", 5, True)["count"], 3)
+            self.assertEqual(self.gift("e", 1, False)["count"], 1)
+            clock.return_value += 7
+            self.assertEqual(self.gift("f", 3, True)["count"], 3)
+
+    def test_no_combo_inference_without_viewer_or_flag(self):
+        self.assertEqual(self.gift("a", 1, False, uid=None)["count"], 1)
+        self.assertEqual(self.gift("b", 2, True, uid=None)["count"], 2)
+        for mid in ("c", "d"):
+            old = self.feed.decode(message(id=mid, type="gift", gift=dict(name="花", count=2)))
+            self.assertEqual(old["count"], 2)
+
+    def test_no_inferred_activity_or_invalid_likes(self):
+        for count in (-1, True, "1", 0.5, 2**63):
+            self.assertIsNone(self.feed.decode(message(type="like", like=dict(count=count))))
+        self.assertIsNone(self.feed.decode(message(type="like", like=dict(total=500), user={})))
+        self.assertIsNone(self.feed.decode(message(type="follow", user={})))
+        self.assertIsNone(self.feed.decode(message(type="share")))
+        self.assertEqual(self.feed.decode(message(content="为主播点赞"))["kind"], "comment")
+
+    def test_no_inferred_gifts(self):
+        for count in (None, 0, -1, "2", 1.5, True):
+            self.assertIsNone(self.feed.decode(message(type="gift", gift=dict(name="花", count=count))))
+        self.assertEqual(self.feed.decode(message(content="送出了 花 ×2"))["kind"], "comment")
+
+    def test_bounded_history(self):
+        for i in range(1, 4098):
+            self.feed.decode(message(id=i))
+        self.assertIsNone(self.feed.decode(message(id="4097")))
+        self.assertIsNotNone(self.feed.decode(message(id="1")))
+
+    def test_labels_do_not_promote_nickname_to_id(self):
+        gift = self.feed.decode(message(id="g", type="gift", gift=dict(name="花", count=1)))
+        for uid in (0, None, "另一个ID", "anonymous"):
+            chat = self.feed.decode(message(id=f"c-{uid}", user=dict(id=uid, nickname="听众")))
+            self.assertEqual(donor_label(chat, [gift]), "")
+        chat = self.feed.decode(message(id="matched"))
+        self.assertEqual(donor_label(chat, [gift]), "送礼观众 · 点歌")
+        self.assertEqual(donor_label(chat, [dict(gift, source="log")]), "")
+        web = dict(chat, source="web", viewer="")
+        self.assertEqual(donor_label(web, [dict(gift, source="web", viewer="")]), "同名送礼 · 点歌")
+        self.assertFalse(donor_label(dict(web, name="小**"), [dict(gift, name="小**")]))
+
+    def test_stream_with_history_and_partial_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "events.jsonl"
+            old = json.dumps(message(id="old")).encode()
+            fresh = json.dumps(message(id="new"), ensure_ascii=False).encode()
+            path.write_bytes(old + b"\n" + old[:45])
+            chunks = [old[45:] + b"\n{}\n" + fresh[:40], fresh[40:] + b"\n" + fresh + b"\n"]
+            seen = []
+            def append(_):
+                if chunks:
+                    with path.open("ab") as stream:
+                        stream.write(chunks.pop(0))
+
+            with patch("mate_web.time.sleep", side_effect=append) as tick:
+                listen_file(seen.append, lambda *_: None, lambda: tick.call_count >= 4, "123", path)
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(seen[0]["song"], "成都")

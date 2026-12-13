@@ -1730,7 +1730,7 @@ def _set_desktop_visibility(visible):
         refresh_tray()
 
 
-def _request_desktop_panel(*, toggle=False, activate=True):
+def _request_desktop_panel(*, toggle=False, activate=True, open_stage=False):
     def open_panel():
         global _desktop_panel
         if _desktop_panel is None:
@@ -1741,7 +1741,9 @@ def _request_desktop_panel(*, toggle=False, activate=True):
                 read_state=_desktop_snapshot, preferences=_desktop_preferences,
                 save_preferences=_save_desktop_preferences, on_visibility=_set_desktop_visibility,
             )
-        if toggle:
+        if open_stage:
+            _desktop_panel.show_stage()
+        elif toggle:
             _desktop_panel.toggle()
         else:
             _desktop_panel.show(activate=activate)
@@ -3518,7 +3520,7 @@ def _finish_audio_before_exit():
             print(f"[VOL] 等待渐变结束失败 {exc!r}")
 
 
-def run_tray(url):
+def run_tray(url, *, open_stage=False):
     global _tray_icon
     _desktop_remote["remote_url"] = url
     import pystray
@@ -3653,7 +3655,9 @@ def run_tray(url):
         _tray_hwnd = getattr(icon, "_hwnd", None)  # loop 已起,_hwnd 已建
         _start_ui_thread()                     # 上次隐藏了面板时，也预热托盘的右键菜单
         icon.visible = True                       # 自定义 setup 须自己置可见
-        if _desktop_preferences.get("visible", True) is not False:
+        if open_stage:
+            _request_desktop_panel(open_stage=True)
+        elif _desktop_preferences.get("visible", True) is not False:
             _request_desktop_panel(activate=False)
 
     _tray_icon.run(setup=_tray_setup)
@@ -3673,6 +3677,7 @@ def _port_in_use(port):
 def main():
     parser = argparse.ArgumentParser(description="直播遥控电脑服务")
     parser.add_argument("--headless", action="store_true", help="不显示托盘")
+    parser.add_argument("--open-stage", action="store_true", help="本次启动展开控制台的场控页")
     parser.add_argument("--resume-paused", nargs=2, metavar=("MID", "MS"),
                         help="恢复指定歌曲及毫秒位置，不自动播放")
     options = parser.parse_args()
@@ -3749,7 +3754,7 @@ def main():
 
     # 服务跑在后台线程,托盘跑主线程。winrt 已移到子进程,pystray+pycaw 同为 STA,安全。
     threading.Thread(target=run_server, daemon=True).start()
-    run_tray(url)
+    run_tray(url, open_stage=options.open_stage)
 
 
 if __name__ == "__main__":

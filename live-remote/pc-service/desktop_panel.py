@@ -19,6 +19,12 @@ _TOOLS = (
     ("style", "绿幕样式", "style", ui.LILAC), ("gift_config", "礼物配置", "gift", ui.LILAC),
     ("performer", "演唱者", "mic", ui.ACCENT), ("settings", "设置", "settings", ui.BLUE),
 )
+_STAGE_STATUS = {
+    "idle": ("未打开", ui.MUTED), "starting": ("正在打开", ui.WARN),
+    "profile": ("个人主页", ui.BLUE), "room": ("等待推送", ui.WARN),
+    "connected": ("已连接", ui.OK), "disconnected": ("已断开", ui.WARN),
+    "stopping": ("正在关闭", ui.MUTED), "error": ("打开失败", ui.DANGER),
+}
 # 同一色系内区分当前场景、普通操作和闭麦。键盘焦点由主题绘制。
 _TONES = {
     "tab": (ui.CARD, ui.BUTTON, ui.MUTED, 13, True),
@@ -49,9 +55,9 @@ def _text(widget, text, foreground=None):
 class _Button(ttk.Button):
     def __init__(self, parent, text, command, *, icon=None, color=ui.MUTED, vertical=False):
         super().__init__(parent, text=text, command=command, takefocus=True, cursor="hand2")
+        self._icon_spec = (icon, 17 if vertical else 14, color) if icon else None
         if icon:
-            self.configure(image=ui.icon(self, icon, 17 if vertical else 14, color),
-                           compound="top" if vertical else "left")
+            self.configure(compound="top" if vertical else "left")
         self._presentation = None
         self.bind("<Return>", _activate_on_return)
 
@@ -99,29 +105,40 @@ class _Switch(ttk.Checkbutton):
 
 
 class DesktopPanelView(tk.Frame):
-    def __init__(self, parent, *, url, invoke, on_toggle_pin, scale=1.0):
+    def __init__(self, parent, *, url, invoke, on_toggle_pin, scale=1.0, can_activate=None,
+                 pinned_windows=None):
+        from mate_stage import StageControl
+
         ui.install(parent)
         super().__init__(parent, bg=ui.BG)
         self._url = url
         self._invoke = invoke
+        self._can_activate = can_activate
+        self.pinned_windows = pinned_windows
         self._scale = scale
+        self._root()._desktop_scale = scale
         self._copy_timer = None
         self._layout = []
+        self._labels = []
         self._buttons = []
         self._managed = []
         self._style = ttk.Style(self)
         self._switch_styles = {}
-        self._live_tab = self._button(self, "直播", partial(self._select_page, "live"), 10, 8, 50, 29)
-        self._manage_tab = self._button(self, "管理", partial(self._select_page, "manage"), 62, 8, 50, 29)
-        self._service = self._label(self, "", 117, 8, 96, 29, bg=ui.BG, anchor="e")
+        self._live_tab = self._button(self, "直播", partial(self._select_page, "live"), 10, 8, 43, 29)
+        self._manage_tab = self._button(self, "管理", partial(self._select_page, "manage"), 56, 8, 43, 29)
+        self._stage_tab = self._button(self, "场控", partial(self._select_page, "stage"), 102, 8, 43, 29)
+        self._tabs = {"live": self._live_tab, "manage": self._manage_tab, "stage": self._stage_tab}
+        self._service = self._label(self, "", 148, 8, 65, 29, bg=ui.BG, anchor="e")
         self._pin = _Switch(self, "置顶", on_toggle_pin)
         self._place(self._pin, 219, 8, 67, 29)
-        self._pages = {"live": self._make_live_page(), "manage": self._make_manage_page()}
+        self._pages = {"live": self._make_live_page(), "manage": self._make_manage_page(),
+                       "stage": self._make_stage_page()}
         self._selected = "live"
-        # 两页常驻，切换只改变叠放顺序。隐藏页跳过 Tab 焦点，避免键盘误操作。
+        # 各页常驻，切换只改变叠放顺序。隐藏页跳过 Tab 焦点，避免键盘误操作。
         self._page_controls = {
             "live": (self._midi, *self._scenes.values(), *self._windows.values()),
             "manage": (*(button for button, _ in self._managed), self._copy, self._refresh_ip),
+            "stage": tuple(self._stage_buttons.values()),
         }
         for name, controls in self._page_controls.items():
             for control in controls:
@@ -131,6 +148,8 @@ class DesktopPanelView(tk.Frame):
         self.update_chrome(False)
         self._last_state = None
         self.render({})
+        self._stage = StageControl(self, self._render_stage)
+        self._render_stage({})
 
     def _px(self, n):
         return round(n * self._scale)
@@ -145,6 +164,7 @@ class DesktopPanelView(tk.Frame):
                          anchor=anchor, padx=0, pady=0, bd=0)
         if icon:
             label.configure(text=" " + text, compound="left", image=ui.icon(parent, icon, 16, ui.ACCENT))
+        self._labels.append((label, size, bold, icon))
         return self._place(label, x, y, w, h)
 
     def _button(self, parent, text, command, x, y, w, h, **kwargs):
@@ -183,7 +203,6 @@ class DesktopPanelView(tk.Frame):
         remote = self._card(page, "局域网遥控", 137, 75, "link")
         self._remote_address = self._label(remote, self._url.partition("://")[2] or self._url,
                                            108, 6, 156, 21, anchor="e", size=12, fg=ui.ACCENT)
-        self._remote_address.configure(font=("Consolas", -self._px(12)))
         web = self._button(remote, "打开网页", partial(self._invoke, "web"), 10, 32, 90, 32, icon="web")
         self._managed.append((web, "打开网页"))
         self._copy = self._button(remote, "复制地址", self._copy_address, 105, 32, 90, 32, icon="copy")
@@ -191,6 +210,51 @@ class DesktopPanelView(tk.Frame):
         self._refresh_ip = self._button(remote, "刷新", partial(self._invoke, "refresh_ip"),
                                         200, 32, 66, 32, icon="refresh")
         return page
+
+    def _make_stage_page(self):
+        page = tk.Frame(self, bg=ui.BG)
+        web = self._card(page, "抖音网页", 0, 100, "web")
+        self._stage_status = self._label(web, "", 122, 6, 143, 21, anchor="e")
+        self._stage_hint = self._label(web, "", 11, 29, 254, 21, size=12)
+        board = self._card(page, "直播互动", 107, 105, "wave")
+        self._label(board, "按账号关联点歌", 120, 6, 145, 21, anchor="e")
+        self._label(board, "评论", 12, 30, 32, 24, size=12)
+        self._stage_comments = self._label(board, "", 47, 30, 84, 24, size=16, bold=True, fg=ui.ACCENT)
+        self._place(tk.Frame(board, bg=ui.LINE), 137, 34, 1, 16)
+        self._label(board, "礼物", 150, 30, 32, 24, size=12)
+        self._stage_gifts = self._label(board, "", 185, 30, 80, 24, size=16, bold=True, fg=ui.WARN)
+        self._stage_buttons = {
+            "open": self._button(web, "", partial(self._stage_action, "open"), 10, 58, 108, 32),
+            "refresh": self._button(web, "", partial(self._stage_action, "refresh"),
+                                    124, 58, 60, 32, icon="refresh"),
+            "stop": self._button(web, "", partial(self._stage_action, "stop"), 190, 58, 76, 32),
+            "board": self._button(board, "", partial(self._stage_action, "board"), 10, 63, 256, 32),
+        }
+        return page
+
+    def _stage_action(self, action):
+        if self._selected == "stage" and (self._can_activate is None or self._can_activate()):
+            self._stage.action(action)
+
+    def _render_stage(self, state):
+        """场控独立于音频和曲库服务，切页或刷新主面板不重置网页状态。"""
+        phase = state.get("phase", "idle")
+        status, color = _STAGE_STATUS[phase]
+        _text(self._stage_status, "● " + status, color)
+        _text(self._stage_hint, state.get("hint") or "开播后刷新个人主页，点头像进直播间")
+        _text(self._stage_comments, str(state.get("comments", 0)))
+        _text(self._stage_gifts, str(state.get("gifts", 0)))
+        closed = phase in ("idle", "error")
+        busy = phase in ("starting", "stopping")
+        buttons = self._stage_buttons
+        buttons["open"].present("打开个人主页" if closed else "显示网页",
+                                tone="active" if closed else "regular", enabled=not busy)
+        buttons["refresh"].present("刷新", tone="action", enabled=not closed and not busy)
+        buttons["stop"].present("关闭网页", tone="action", enabled=not closed and phase != "stopping")
+        board_open = state.get("board_open", False)
+        can_open = phase == "connected" and not board_open
+        buttons["board"].present("关闭看板" if board_open else "打开单屏看板",
+                                 tone="active" if can_open else "regular", enabled=board_open or can_open)
 
     @staticmethod
     def _switch_bitmap(size, gap, checked, disabled):
@@ -246,7 +310,14 @@ class DesktopPanelView(tk.Frame):
         self._root()._desktop_scale = self._scale
         for widget, x, y, w, h in self._layout:
             widget.place(x=self._px(x), y=self._px(y), width=self._px(w), height=self._px(h))
+        for label, size, bold, icon in self._labels:
+            label.configure(font=ui.font(self, size, bold))
+            if icon:
+                label.configure(image=ui.icon(self, icon, 16, ui.ACCENT))
+        self._remote_address.configure(font=("Consolas", -self._px(12)))
         for button in self._buttons:
+            if button._icon_spec:
+                button.configure(image=ui.icon(self, *button._icon_spec))
             button.apply_style()
         for switch in self._windows.values():
             switch.configure(style=self._switch_style(False))
@@ -274,16 +345,21 @@ class DesktopPanelView(tk.Frame):
     def destroy(self):
         if self._copy_timer is not None:
             self.after_cancel(self._copy_timer)
+        self._stage.close()
         super().destroy()
+
+    def select_stage(self):
+        """只展开场控页，等待用户手动打开网页。"""
+        self._select_page("stage")
 
     def _select_page(self, selected):
         previous = self._selected
         self._selected = selected
         self._pages[selected].tkraise()
         if previous != selected and self.focus_get() in self._page_controls[previous]:
-            (self._live_tab if selected == "live" else self._manage_tab).focus_set()
-        self._live_tab.present("直播", tone="tabOn" if selected == "live" else "tab")
-        self._manage_tab.present("管理", tone="tabOn" if selected == "manage" else "tab")
+            self._tabs[selected].focus_set()
+        for name, button in self._tabs.items():
+            button.present(button.cget("text"), tone="tabOn" if selected == name else "tab")
 
     def update_chrome(self, pinned):
         self._pin.present(bool(pinned))
