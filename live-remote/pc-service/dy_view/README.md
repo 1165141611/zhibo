@@ -8,7 +8,7 @@
 
 | 从 `live-remote/pc-service` 启动 | 谁持有会话 | 退出行为 |
 |---|---|---|
-| `python server.py` →「场控」，或加 `--open-stage` 直接展开此页 | [StageControl](../mate_stage.py) 在点「打开个人主页」后启动网页，面板只显示状态、评论条数和礼物件数 | Esc 或「关闭看板」只关闭全屏。切页、隐藏控制台、收成悬浮球均继续收消息。「关闭网页」或关闭看播窗口结束会话。 |
+| `python server.py` →「场控」，或加 `--open-stage` 直接展开此页 | [StageControl](../mate_stage.py) 在点「打开个人主页」后启动网页。面板显示连接状态，提供演唱保护、编辑屏蔽词和开关看板的入口 | Esc 或「关闭看板」只关闭全屏。切页、隐藏控制台、收成悬浮球均继续收消息。「关闭网页」或关闭看播窗口结束会话。 |
 | `python mate_monitor.py --dy` 或 [独立单屏看播.bat](../独立单屏看播.bat) | [BoardSession](../mate_dy_view.py) 先接收推送，等点击「打开单屏看板」才启动看板 | 关闭看板同时结束网页会话。 |
 | `python mate_dy_view.py` | 只读诊断，状态写 stderr，stdout 每行一条评论或礼物 JSON | 关网页或按 Ctrl+C 停止。输出字段由 `console_event` 限定，不含礼物 ID、价格、图片链接、点赞、关注或在线人数。 |
 
@@ -28,14 +28,21 @@
 
 **仅收互动**默认开启。[quiet.js](quiet.js) 抑制直播页播放器，宿主对匹配的媒体 GET、HEAD 请求返回空响应，保留互动 WebSocket 和评论区。开关会重载当前房间。网页、头像和表情资源仍有流量。网页可以被看板遮住，最小化可能让网页暂停生成表情图片。
 
+## 演唱保护
+
+- [使用方法](../../README.md#演唱保护windows-控制台)。`desktop_window.py` 从本机 `state_cache.json` 的 `desktop_panel.singing_protection` 恢复开关和词表，缺省关闭。设置随桌面偏好保存，互动仍只在内存里。两者都不加入遥控 `/ws`。
+- `server._player_reader` 从绿幕播放器的 `STATE.playing` 更新 `k_playing`，音频错误、当前播放器管道关闭或重启时复位。场控直接读这个布尔值，不依赖主面板是否在刷新。控制台隐藏、收成球、关闭看板后仍照常判断。独立 `--dy` 和诊断命令沿用原行为。
+- `SingingProtection.active_terms()` 返回 `None` 表示未保护，空元组表示只隐藏人数。`_collect` 为评论附上接收时的词表引用，`StageControl._receive` 取出后用 `casefold()` 做正文子串匹配。命中时在写历史、预取图片和重置滚动位置之前丢弃。队列积压跨过开唱、暂停或改词时仍按接收时刻判断。
+- 没有新推送时，`StageControl` 也会在轮询中检查播放变化，打开看板前先同步。演唱中保留最新人数，`Monitor.hide_online` 让标题不画人数或占位。切换时重新标记历史评论，`Feed` 在计算行高和滚动范围前排除暂时隐藏的行。暂停后这些历史行可以恢复，演唱中丢弃的评论不会重现。
+
 ## 消息与计数
 
 | 输入 | 处理规则 |
 |---|---|
-| 评论、表情评论 | `WebcastChatMessage` / `WebcastEmojiChatMessage` 各计一条。[song_candidate](../mate_events.py) 从「想听」「点歌」等措辞提取候选歌名。同场同 ID 的观众送礼后，仍在左栏的点歌也会补标「送礼观众 · 点歌」。缺 ID 不按昵称猜测，不自动加入点歌队列。 |
+| 评论、表情评论 | `WebcastChatMessage` / `WebcastEmojiChatMessage` 通过过滤后各计一条。[song_candidate](../mate_events.py) 从「想听」「点歌」等措辞提取候选歌名。同场同 ID 的观众送礼后，仍在左栏的点歌也会补标「送礼观众 · 点歌」。缺 ID 不按昵称猜测，不自动加入点歌队列。 |
 | 点赞、关注 | 仅展示可识别发起人的点赞和新关注，忽略全场点赞汇总、进房、分享和已有关注关系。相邻同账号点赞在写入左栏时相隔不超过 3 秒则合并，中间夹评论或关注会断开。不增加评论计数。 |
 | 在线人数 | 取 `WebcastRoomUserSeqMessage.total`，同时观察官网「在线观众」标题的数字，仅在值变化时上报。忽略累计观看、人气值和榜单名单。左栏标题右侧显示「在线 0 人」或具体人数，未知时为「在线 —」。 |
-| 礼物 | 先算连击增量，再按相邻关系合并显示。控制台统计实际收到的新增件数。看板右侧是该行的总抖币值。 |
+| 礼物 | 先算连击增量，再按相邻关系合并显示。会话内部按新增件数计数。看板右侧是该行的总抖币值。 |
 
 控制台在看板关闭时也会持续处理消息。独立 `--dy` 模式在首次打开看板前会积压消息，集中写入左栏时，点赞可能合并得更宽。礼物按接收时刻判断间隔，不受这段等待影响。
 
@@ -60,9 +67,11 @@
 
 ```powershell
 python -X utf8 -m unittest discover -s tests -p "test_mate_*.py"
+python -X utf8 -m unittest discover -s tests -p "test_stage_*.py"
 node --test tests/test_dy_view.cjs
 ```
 
+- 演唱保护用 `test_stage_playback.py` 模拟播放器管道，`test_stage_panel.py` 验证隐藏窗口、缩放和临时偏好缓存。`test_mate_stage.py` 与 `test_mate_feed.py` 验证消息积压、关板重开、词表切换、标题和评论排版。
 - 协议或推送改动先检查 `test_dy_view.cjs` 和 `test_mate_dy_events.py`。会话、断线清零、3 秒与 9 抖币边界见 `test_mate_stage.py`。总价、窄栏、表情和局部重绘见 `test_mate_feed.py`。Tk 画布测试需要可用的桌面环境。
 - 改 [RoomWindow.cs](RoomWindow.cs) 或 `quiet.js` 后先关闭使用该宿主的看播窗口。下次启动或执行 `python dy_view/build.py` 时，[构建脚本](build.py) 检查本机 `.mate-webview` 缓存，校验 [WebView2 SDK 1.0.4370.26](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.4370.26) 包的 SHA256，按需提取三个运行库，用 64 位 .NET Framework 编译器构建并内嵌 `quiet.js`。
 - 只改 `receive.js` 或 `vendor` 时，关闭看播窗口再打开即可重新拼装脚本。只刷新直播页仍用旧脚本。已加载的 Python 模块改动需要重启对应进程。控制台重启会断开遥控、停止播放器和试听并清空互动记录，直播期间先确认时机。

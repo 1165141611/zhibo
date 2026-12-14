@@ -21,11 +21,52 @@ _HINTS = {
 }
 
 
-def _collect(inbox, commands, stop):
+class SingingProtection:
+    """本机偏好由 Tk 修改。收消息的线程只读不可变的词表和播放器回报。"""
+
+    def __init__(self, is_playing=None, settings=None):
+        self._is_playing = is_playing or (lambda: False)
+        settings = settings if isinstance(settings, dict) else {}
+        self.configure(settings.get("enabled"), settings.get("words"))
+
+    def configure(self, enabled, words):
+        # 保存首次输入的写法。忽略空行、重复词和旧缓存中的无效值。
+        unique = {}
+        if isinstance(words, (list, tuple)):
+            for word in words:
+                if isinstance(word, str) and (word := word.strip()):
+                    unique.setdefault(word.casefold(), word)
+        self.words = tuple(unique.values())
+        self.enabled = enabled is True
+        self._terms = tuple(unique) if self.enabled else None
+
+    def settings(self):
+        return {"enabled": self.enabled, "words": list(self.words)}
+
+    def active_terms(self):
+        # None 表示当前未保护，空元组表示仅隐藏人数。
+        terms = self._terms
+        return terms if terms is not None and self._is_playing() else None
+
+    @staticmethod
+    def matches(item, terms):
+        if not terms or item["kind"] != "comment":
+            return False
+        text = item.get("text", "").casefold()
+        return any(word in text for word in terms)
+
+
+def _collect(inbox, commands, stop, protection=None):
     """工作线程只传递状态和匿名化消息，不访问 Tk 对象。"""
+    def emit(item):
+        # 队列积压可能跨过开唱、暂停或改词。只保留接收瞬间的不可变词表引用。
+        if protection is not None and item["kind"] == "comment":
+            item["_terms_at_receipt"] = protection.active_terms()
+        inbox.put(item)
+
     try:
         from mate_dy_view import listen
-        listen("", inbox.put, inbox.put, board_stop=stop, commands=commands)
+        listen("", emit, inbox.put, board_stop=stop, commands=commands)
     except Exception as exc:
         _LOG.warning("场控窗口运行失败：%s，系统错误码 %s", type(exc).__name__,
                      getattr(exc, "winerror", None) or getattr(exc, "errno", None) or "-")
@@ -37,9 +78,11 @@ def _collect(inbox, commands, stop):
 
 
 class StageControl:
-    def __init__(self, owner, on_state):
+    def __init__(self, owner, on_state, protection=None):
         self.owner = owner
         self.on_state = on_state
+        self.protection = protection or SingingProtection()
+        self._active_terms = None
         self.phase = "idle"
         self.hint = ""
         self.history = {"comment": deque(maxlen=80), "gift": deque(maxlen=80)}
@@ -52,8 +95,7 @@ class StageControl:
         self._closed = False
 
     def _publish(self):
-        state = dict(phase=self.phase, hint=self.hint or _HINTS[self.phase],
-                     comments=self.comments, gifts=self.gifts, board_open=self.board is not None)
+        state = dict(phase=self.phase, hint=self.hint or _HINTS[self.phase], board_open=self.board is not None)
         if state != self._last and not self._closed:
             if self._worker and state["board_open"] != bool(self._last and self._last["board_open"]):
                 self._commands.put("board_open" if state["board_open"] else "board_closed")
@@ -72,7 +114,7 @@ class StageControl:
                 self._inbox, self._commands = SimpleQueue(), SimpleQueue()
                 self._stop = threading.Event()
                 self._worker = threading.Thread(target=_collect, daemon=True, name="dy-stage",
-                                                args=(self._inbox, self._commands, self._stop))
+                                                args=(self._inbox, self._commands, self._stop, self.protection))
                 self._worker.start()
                 self._timer = self.owner.after(100, self._poll)
             else:
@@ -126,9 +168,11 @@ class StageControl:
                 if not source:
                     self.hint = "请打开直播伴侣，保持主窗口未最小化"
                     return
+                self._sync_protection()
                 window = tk.Toplevel(self.owner._root())
                 self.board = Monitor(window, source, history=self.history,
-                                     pinned_windows=self.owner.pinned_windows, art=self._art, online=self.online)
+                                     pinned_windows=self.owner.pinned_windows, art=self._art, online=self.online,
+                                     hide_online=self._active_terms is not None)
             window.lift()
             window.focus_force()
             self.board.focus()
@@ -160,6 +204,13 @@ class StageControl:
                 if self.phase == "connected":
                     self.online = item["count"]
                 return
+            if item["kind"] == "comment":
+                active = self.protection.active_terms()
+                received = item.pop("_terms_at_receipt", active)
+                if self.protection.matches(item, received):
+                    return
+                if received != active and self.protection.matches(item, active):
+                    item["_hidden"] = True
             from mate_monitor import record_event
             column = record_event(self.history, item)
             if self._art:
@@ -177,7 +228,7 @@ class StageControl:
                 self.gifts += item["count"]
             elif item["kind"] == "comment":
                 self.comments += 1
-            if self.board:
+            if self.board and not item.get("_hidden"):
                 self.board.offset[column] = 0
         elif item == "reset":
             self._clear()
@@ -220,17 +271,36 @@ class StageControl:
             changed = True
             if item is None:
                 break
-        if changed and self.board:
+        self.refresh_board(changed)
+        self._publish()
+
+    def _sync_protection(self):
+        terms = self.protection.active_terms()
+        if terms == self._active_terms:
+            return False
+        self._active_terms = terms
+        # 开唱前已有的评论只临时隐藏。切换保护或修改词表时才重查，保留点歌等原始记录。
+        for row in self.history["comment"]:
+            if self.protection.matches(row, terms):
+                row["_hidden"] = True
+            else:
+                row.pop("_hidden", None)
+        return True
+
+    def refresh_board(self, changed=False):
+        """没有新互动时也要响应开唱、暂停、结束以及保护设置的变化。"""
+        changed = self._sync_protection() or changed
+        if changed and self.board and not self.board.closed:
             from mate_monitor import PREVIEW_ERRORS
             connected = self.phase == "connected"
             self.board.ready = {"gift", "comment"} if connected else set()
             self.board.online = self.online if connected else None
+            self.board.hide_online = self._active_terms is not None
             self.board.error = "" if connected else _HINTS[self.phase]
             try:
                 self.board.draw()
             except PREVIEW_ERRORS:
                 self._preview_failed()
-        self._publish()
 
     def close(self):
         """面板销毁时才退出。常规隐藏、切换页面和收成悬浮球不影响看播。"""

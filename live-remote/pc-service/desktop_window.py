@@ -405,9 +405,10 @@ class DesktopPanelWindow:
     """常驻 Tk 窗口，所有操作由现有 UI 线程执行。"""
 
     def __init__(self, master, *, url, invoke, read_state, preferences, save_preferences,
-                 on_visibility):
+                 on_visibility, is_playing=None):
         from desktop_dpi import desktop_dpi_scale
         from desktop_panel import DesktopPanelView
+        from mate_stage import SingingProtection
 
         self._master = master
         self._dpi_scale = desktop_dpi_scale
@@ -423,10 +424,12 @@ class DesktopPanelWindow:
         bounds = (_stored_bounds(preferences.get("bounds"))
                   if preferences.get("layout_version") == _LAYOUT_VERSION else None)
         ball = _stored_bounds(preferences.get("ball_bounds"))
+        protection = SingingProtection(is_playing, preferences.get("singing_protection"))
         self._preferences = {
             "layout_version": _LAYOUT_VERSION,
             "visible": preferences.get("visible") is not False,
             "pinned": preferences.get("pinned") is True,
+            "singing_protection": protection.settings(),
             "floating": floating,
             "dock_side": side if floating else None,
             "bounds": bounds.as_list() if bounds else None,
@@ -461,6 +464,8 @@ class DesktopPanelWindow:
         self._invoke = invoke
         self._view = DesktopPanelView(self._window, url=url, invoke=self._dispatch,
                                       on_toggle_pin=self._toggle_pin, scale=self._scale,
+                                      protection=protection,
+                                      save_protection=lambda data: self._persist(singing_protection=data),
                                       can_activate=self._accept_input, pinned_windows=self._pinned_windows)
         self._window.configure(background=self._view.cget("background"))
         self._view.pack(fill="both", expand=True)

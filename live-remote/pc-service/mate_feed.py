@@ -418,6 +418,9 @@ class Feed:
 
     def _column(self, c, kind, top, floor, donor_label):
         events = self.owner.events[kind]
+        if kind == "comment" and self.owner.hide_online:
+            # 先排除演唱前已在列表里的命中行，滚动范围、行号和动画都只按可见内容计算。
+            events = [event for event in events if not event.get("_hidden")]
         wanted = self.owner.offset[kind]
         old, rows = self._rows[kind], {}
         # 向上滑入新消息时，最上面原本可见的行要跟随移出，不能先把它删掉。
@@ -486,7 +489,7 @@ class Feed:
 
         empty = "" if rows else self.owner.error or ("暂无评论" if kind == "comment" else "暂无礼物")
         online = ""
-        if kind == "comment" and self.owner.dy:
+        if kind == "comment" and self.owner.dy and not self.owner.hide_online:
             n = self.owner.online
             online = f"在线 {n} 人" if n is not None else "在线 —"
         heading = (kind in self.owner.ready, bool(offset), empty, online)

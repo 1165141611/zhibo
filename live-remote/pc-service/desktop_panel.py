@@ -104,10 +104,51 @@ class _Switch(ttk.Checkbutton):
             self.configure(cursor="hand2" if enabled else "arrow")
 
 
+class _WordEditor(tk.Toplevel):
+    """独立编辑草稿，面板自动收成球时仍可保存或取消。"""
+
+    def __init__(self, parent, words, save):
+        super().__init__(parent)
+        self.withdraw()
+        ui.install(self)
+        self.title("演唱保护")
+        self.attributes("-topmost", True)
+        self._save = save
+        pad = ui.px(self, 16)
+        ui.header(self, "评论屏蔽词", "每行一个，匹配评论正文，忽略大小写。", icon="edit").pack(fill="x")
+        footer = tk.Frame(self)
+        footer.pack(side="bottom", fill="x", padx=pad, pady=pad)
+        ui.button(footer, "保存", self._commit, kind="primary").pack(side="right")
+        ui.button(footer, "取消", self.destroy).pack(side="right", padx=ui.px(self, 8))
+        tk.Label(footer, text="留空仅隐藏人数", font=ui.font(self, 12), fg=ui.MUTED).pack(side="left")
+        body = tk.Frame(self)
+        body.pack(fill="both", expand=True, padx=pad)
+        scroll = ttk.Scrollbar(body)
+        scroll.pack(side="right", fill="y")
+        self.editor = tk.Text(body, width=32, height=8, font=ui.font(self, 14), undo=True,
+                              bd=0, padx=ui.px(self, 9), pady=ui.px(self, 7), highlightthickness=1,
+                              yscrollcommand=scroll.set)
+        scroll.configure(command=self.editor.yview)
+        self.editor.pack(fill="both", expand=True)
+        self.editor.insert("1.0", "\n".join(words))
+        self.editor.edit_reset()
+        self.bind("<Escape>", lambda event: self.destroy())
+        self.editor.bind("<Control-Return>", self._commit)
+        self.update_idletasks()
+        self.minsize(self.winfo_reqwidth(), self.winfo_reqheight())
+        self.deiconify()
+        self.editor.focus_set()
+
+    def _commit(self, event=None):
+        self._save(self.editor.get("1.0", "end-1c").splitlines())
+        self.destroy()
+        return "break"
+
+
 class DesktopPanelView(tk.Frame):
     def __init__(self, parent, *, url, invoke, on_toggle_pin, scale=1.0, can_activate=None,
-                 pinned_windows=None):
-        from mate_stage import StageControl
+                 pinned_windows=None, protection=None, save_protection=None):
+        from mate_stage import SingingProtection, StageControl
 
         ui.install(parent)
         super().__init__(parent, bg=ui.BG)
@@ -115,6 +156,9 @@ class DesktopPanelView(tk.Frame):
         self._invoke = invoke
         self._can_activate = can_activate
         self.pinned_windows = pinned_windows
+        self._protection = protection or SingingProtection()
+        self._save_protection = save_protection
+        self._word_editor = None
         self._scale = scale
         self._root()._desktop_scale = scale
         self._copy_timer = None
@@ -138,7 +182,7 @@ class DesktopPanelView(tk.Frame):
         self._page_controls = {
             "live": (self._midi, *self._scenes.values(), *self._windows.values()),
             "manage": (*(button for button, _ in self._managed), self._copy, self._refresh_ip),
-            "stage": tuple(self._stage_buttons.values()),
+            "stage": (*self._stage_buttons.values(), self._protection_switch, self._edit_words),
         }
         for name, controls in self._page_controls.items():
             for control in controls:
@@ -148,7 +192,7 @@ class DesktopPanelView(tk.Frame):
         self.update_chrome(False)
         self._last_state = None
         self.render({})
-        self._stage = StageControl(self, self._render_stage)
+        self._stage = StageControl(self, self._render_stage, self._protection)
         self._render_stage({})
 
     def _px(self, n):
@@ -217,12 +261,13 @@ class DesktopPanelView(tk.Frame):
         self._stage_status = self._label(web, "", 122, 6, 143, 21, anchor="e")
         self._stage_hint = self._label(web, "", 11, 29, 254, 21, size=12)
         board = self._card(page, "直播互动", 107, 105, "wave")
-        self._label(board, "按账号关联点歌", 120, 6, 145, 21, anchor="e")
-        self._label(board, "评论", 12, 30, 32, 24, size=12)
-        self._stage_comments = self._label(board, "", 47, 30, 84, 24, size=16, bold=True, fg=ui.ACCENT)
-        self._place(tk.Frame(board, bg=ui.LINE), 137, 34, 1, 16)
-        self._label(board, "礼物", 150, 30, 32, 24, size=12)
-        self._stage_gifts = self._label(board, "", 185, 30, 80, 24, size=16, bold=True, fg=ui.WARN)
+        self._label(board, "演唱时隐藏人数和指定评论", 113, 6, 152, 21, anchor="e")
+        self._protection_switch = _Switch(board, "演唱保护", partial(self._stage_action, "protect"))
+        self._place(self._protection_switch, 6, 29, 120, 27)
+        self._protection_switch.present(self._protection.enabled)
+        self._edit_words = self._button(board, "", partial(self._stage_action, "words"),
+                                        148, 29, 118, 27, icon="edit")
+        self._edit_words.present("编辑屏蔽词", tone="action")
         self._stage_buttons = {
             "open": self._button(web, "", partial(self._stage_action, "open"), 10, 58, 108, 32),
             "refresh": self._button(web, "", partial(self._stage_action, "refresh"),
@@ -233,8 +278,27 @@ class DesktopPanelView(tk.Frame):
         return page
 
     def _stage_action(self, action):
-        if self._selected == "stage" and (self._can_activate is None or self._can_activate()):
+        if self._selected != "stage" or (self._can_activate and not self._can_activate()):
+            return
+        if action == "protect":
+            self._update_protection(not self._protection.enabled, self._protection.words)
+        elif action == "words":
+            if self._word_editor is None or not self._word_editor.winfo_exists():
+                self._word_editor = _WordEditor(self, self._protection.words,
+                                                lambda words: self._update_protection(self._protection.enabled, words))
+            else:
+                self._word_editor.deiconify()
+                self._word_editor.lift()
+                self._word_editor.editor.focus_set()
+        else:
             self._stage.action(action)
+
+    def _update_protection(self, enabled, words):
+        self._protection.configure(enabled, words)
+        self._protection_switch.present(self._protection.enabled)
+        self._stage.refresh_board()
+        if self._save_protection:
+            self._save_protection(self._protection.settings())
 
     def _render_stage(self, state):
         """场控独立于音频和曲库服务，切页或刷新主面板不重置网页状态。"""
@@ -242,8 +306,6 @@ class DesktopPanelView(tk.Frame):
         status, color = _STAGE_STATUS[phase]
         _text(self._stage_status, "● " + status, color)
         _text(self._stage_hint, state.get("hint") or "开播后刷新个人主页，点头像进直播间")
-        _text(self._stage_comments, str(state.get("comments", 0)))
-        _text(self._stage_gifts, str(state.get("gifts", 0)))
         closed = phase in ("idle", "error")
         busy = phase in ("starting", "stopping")
         buttons = self._stage_buttons
@@ -319,7 +381,7 @@ class DesktopPanelView(tk.Frame):
             if button._icon_spec:
                 button.configure(image=ui.icon(self, *button._icon_spec))
             button.apply_style()
-        for switch in self._windows.values():
+        for switch in (*self._windows.values(), self._protection_switch):
             switch.configure(style=self._switch_style(False))
         self._pin.configure(style=self._switch_style(True))
         for page in self._pages.values():

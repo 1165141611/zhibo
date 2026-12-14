@@ -93,12 +93,14 @@
 | 接收与身份 | `dy_view/RoomWindow.cs` 校验顶层直播页，`dy_view/receive.js` 和 `dy_view/vendor/douyin.js` 解析网页已有推送。`mate_dy_view.HostMessages` 处理本地管道消息，`mate_dy_events.DyEvents` 将字符串用户 ID 转成会话内标识。按同一标识关联送礼和点歌，缺 ID 不按昵称猜。只读展示，不自动回复、加歌或经遥控 WS 广播。 |
 | 合并和计数 | `DyEvents._gift_delta` 先去除重复的连击累计量。`mate_monitor.record_event` 再合并同栏相邻、同一账号、间隔 ≤ 3 秒的点赞或同款同价且单价 < 9 抖币的礼物。礼物计数累加新增件数。点赞、关注和补图都不算评论。 |
 | 价格和在线人数 | `DyEvents._gift_details` 优先读推送 `gift.diamondCount`，缺失时按 ID 和名称查本机目录正价。右侧显示该行件数 × 单价，未知留空。左栏标题用实时在线人数，断线清空，零人和未知分开。 |
+| 演唱保护 | 控制台的 `mate_stage.SingingProtection` 读绿幕播放器回报的 `k_playing`，不依赖窗口显隐或场景。开启且播放时不画人数，按接收时的词表过滤评论正文。开关和词表随本机桌面偏好保存，互动和词表不进 `/ws`。 |
 | 预览和绘制 | `mate_source.py` 定位未最小化的直播伴侣，`mate_thumbnail.py` 通过 DWM 显示预览。网页默认「仅收互动」。`StageControl._poll` 在 Tk 线程消费队列，`mate_feed.py` 按行绘制，`mate_palette.py` 和 `mate_art.py` 负责表情匹配和图片缓存。工作线程不要直接操作 Tk。 |
 
 在 `live-remote/pc-service/` 跑离线回归，无需登录、开播或送礼。
 
 ```powershell
 python -X utf8 -m unittest discover -s tests -p "test_mate_*.py"
+python -X utf8 -m unittest discover -s tests -p "test_stage_*.py"
 node --test tests/test_dy_view.cjs
 ```
 

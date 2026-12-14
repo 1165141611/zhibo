@@ -60,7 +60,7 @@ class CanvasTests(unittest.TestCase):
         self.addCleanup(window.destroy)
         events = {"comment": deque(maxlen=80), "gift": deque(maxlen=80)}
         self.owner = Mock(root=window, width=704, h=1440, ready=set(events), events=events,
-                          offset=dict.fromkeys(events, 0), error="", dy=False, online=None,
+                          offset=dict.fromkeys(events, 0), error="", dy=False, online=None, hide_online=False,
                           panels={k: tk.Canvas(window, width=704, height=1440) for k in events})
         self.feed = Feed(self.owner)
         self.owner.draw.side_effect = lambda: self.feed.draw(donor_label)
@@ -95,6 +95,50 @@ class CanvasTests(unittest.TestCase):
             before = left.find_all()
             self.owner.draw()
             self.assertEqual(before, left.find_all())
+
+    def test_hidden_online_omits_placeholder_and_restores_latest_count(self):
+        self.event("comment", "点歌")
+        self.event("gift", "小心心")
+        left, right = self.owner.panels.values()
+        self.owner.dy = self.owner.hide_online = True
+        self.owner.online = 12
+        self.owner.draw()
+        self.assertEqual(set(self.labels(left, "heading")), {"互动评论", "已连接"})
+        stable = left.find_withtag("feed"), right.find_all()
+        for n, text in ((None, "在线 —"), (0, "在线 0 人"), (21, "在线 21 人")):
+            before = left.find_all()
+            self.owner.online = n
+            self.owner.draw()
+            self.assertEqual(before, left.find_all())
+            self.owner.hide_online = False
+            self.owner.draw()
+            self.assertIn(text, self.labels(left, "heading"))
+            self.owner.hide_online = True
+            self.owner.draw()
+            self.assertEqual(set(self.labels(left, "heading")), {"互动评论", "已连接"})
+            self.assertEqual(stable, (left.find_withtag("feed"), right.find_all()))
+
+    def test_protected_history_reflows_without_gaps_or_stale_canvas_items(self):
+        self.owner.dy = True
+        for text in ("第一条", "暂时隐藏", "第三条"):
+            self.event("comment", text)
+        self.event("gift", "暂时隐藏")
+        left, right = self.owner.panels.values()
+        self.owner.draw()
+        bounds = [left.bbox(f"event{i}") for i in range(3)]
+        gifts = right.find_all()
+        self.owner.events["comment"][1]["_hidden"] = True
+        self.owner.hide_online = True
+        self.owner.draw()
+        self.assertNotIn("暂时隐藏", self.labels(left, "feed"))
+        self.assertIn("第一条", self.labels(left, "event1"))
+        self.assertEqual(left.bbox("event1"), bounds[1])
+        self.assertFalse(left.find_withtag("event2"))
+        self.assertEqual(gifts, right.find_all())
+        self.owner.hide_online = False
+        self.owner.draw()
+        self.assertIn("暂时隐藏", self.labels(left, "event1"))
+        self.assertEqual([left.bbox(f"event{i}") for i in range(3)], bounds)
 
     def test_online_stays_clear_of_title_and_scroll_action(self):
         left = self.owner.panels["comment"]

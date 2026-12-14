@@ -1418,9 +1418,10 @@ def _player_reader(proc):
                 break
             line = line.strip()
             if line.startswith("VIS:"):
-                _set_player_visible(line[4:] == "1")
+                _set_player_flags(player_visible=line[4:] == "1")
             elif line.startswith("AUDIO_ERROR "):
                 _player_audio_error = True
+                _set_player_flags(k_playing=False)
                 _report_audio_error(line[12:])
             elif line.startswith("STATE "):
                 try:
@@ -1440,9 +1441,10 @@ def _player_reader(proc):
                 gy_before = STATE.get("gift_y")
                 px_before = STATE.get("player_x")
                 py_before = STATE.get("player_y")
+                playing = st["playing"] is True and not st.get("audio_error")
                 # 这 12 项样式只能由服务端修改，忽略 IPC 处理前送出的旧样式回报。
                 STATE.update({
-                    "k_pos": st["pos"], "k_dur": st["dur"], "k_playing": st["playing"],
+                    "k_pos": st["pos"], "k_dur": st["dur"], "k_playing": playing,
                     "k_key": st["key"], "k_vocal": st["vocal"], "k_mid": st["mid"],
                     "k_vol": st.get("vol", STATE.get("k_vol", 100)),
                     # 回读音准线/字体/歌单显隐+位置:让播放器 P/Q/O/Ctrl+↑↓ 也同步缓存(同 key/vocal)
@@ -1472,9 +1474,9 @@ def _player_reader(proc):
                     _save_persist()
                 # 结束检测:曾在播、现在停、且已到尾 → 切到下一首**开头并暂停**(不自动开唱)。
                 # 只在"结束的正是当前曲"时才自动切,避免与手动切歌(事件循环线程)撞车导致跳一首。
-                ended = (prev_playing and not st["playing"] and not st.get("audio_error")
+                ended = (prev_playing and not playing and not st.get("audio_error")
                          and st["dur"] > 0 and st["pos"] >= st["dur"] - 800)
-                prev_playing = st["playing"]
+                prev_playing = playing
                 if ended and _now_mid is not None and st.get("mid") == _now_mid:
                     k_advance_paused()
                 _threadsafe_broadcast()
@@ -1482,7 +1484,8 @@ def _player_reader(proc):
         pass
     finally:
         if proc is _player_proc:
-            _set_player_visible(False)
+            # 进程异常退出可能没有最后一帧暂停状态，场控也要结束演唱保护。
+            _set_player_flags(player_visible=False, k_playing=False)
 
 
 def _report_audio_error(message):
@@ -1519,7 +1522,7 @@ def start_player(*, show_on_start=False):
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, encoding="utf-8", errors="replace", bufsize=1, env=_env,
         )
-        _set_player_visible(False)
+        _set_player_flags(player_visible=False, k_playing=False)
         threading.Thread(target=_player_reader, args=(_player_proc,), daemon=True).start()
         # 把持久缓存里的演唱音量、音准线显隐、歌词字体、顶端歌单下发过去(重启继承播放器默认值)
         send("vol " + str(int(STATE.get("k_vol", 100))))
@@ -1547,9 +1550,9 @@ def start_player(*, show_on_start=False):
         print(f"[PLAYER] 启动失败: {e}")
 
 
-def _set_player_visible(visible):
-    if STATE["player_visible"] != visible:
-        STATE["player_visible"] = visible
+def _set_player_flags(**updates):
+    if any(STATE[key] != value for key, value in updates.items()):
+        STATE.update(updates)
         _threadsafe_broadcast()
 
 
@@ -1738,6 +1741,7 @@ def _request_desktop_panel(*, toggle=False, activate=True, open_stage=False):
             _desktop_panel = DesktopPanelWindow(
                 _ui_root, url=_desktop_remote["remote_url"],
                 invoke=_invoke_desktop_action,
+                is_playing=lambda: STATE["k_playing"],
                 read_state=_desktop_snapshot, preferences=_desktop_preferences,
                 save_preferences=_save_desktop_preferences, on_visibility=_set_desktop_visibility,
             )

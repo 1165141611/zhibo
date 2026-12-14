@@ -128,13 +128,14 @@ def record_event(events, msg):
 
 class Monitor:
     def __init__(self, root, source, ocr=False, web=None, events_file=None, dy=None, history=None,
-                 pinned_windows=None, art=None, online=None):
+                 pinned_windows=None, art=None, online=None, hide_online=False):
         self.root = root
         self.source = source
         self.pinned_windows = pinned_windows
         # --web 不带房间号时传空字符串，仍然只读网页。
         self.dy = dy is not None or history is not None
         self.online = online
+        self.hide_online = hide_online
         self.web = web is not None or self.dy
         self.closed = False
         self.events_file = events_file

@@ -8,15 +8,15 @@ from unittest.mock import Mock, patch
 import win32gui
 
 from mate_dy_view import HostMessages, _control_window
-from mate_stage import StageControl, _collect
+from mate_stage import SingingProtection, StageControl, _collect
 
 
 def room(n):
     return {"status": "room", "room": n}
 
 
-def chat(mid="c"):
-    return dict(event=dict(id=mid, type="chat", content="想听《测试曲》",
+def chat(mid="c", content="想听《测试曲》"):
+    return dict(event=dict(id=mid, type="chat", content=content,
                            user=dict(id="987654321098765432", nickname="听众")))
 
 
@@ -89,6 +89,122 @@ class ProfileFlow(unittest.TestCase):
         finally:
             stop.set()
             reader.join(timeout=2)
+
+
+class ProtectionFlow(unittest.TestCase):
+    def setUp(self):
+        self.playing = threading.Event()
+        self.protection = SingingProtection(self.playing.is_set)
+        stage = self.stage = StageControl(Mock(), Mock(), self.protection)
+        self.addCleanup(stage.close)
+        stage._worker, stage._stop, stage._inbox = Mock(), threading.Event(), SimpleQueue()
+        self.stream = HostMessages("123", stage._inbox.put, stage._inbox.put, update_images=True)
+        self.stream.accept(dict(status="connected"))
+        self.board = stage.board = Mock(closed=False, offset={})
+        self.rows = stage.history["comment"]
+
+    def test_idle_polls_refresh_existing_rows_and_latest_count_without_new_chat(self):
+        self.protection.configure(True, ["测试"])
+        self.stream.accept(chat())
+        self.stream.accept(dict(event=dict(type="online", count=12)))
+        self.stage._poll()
+        self.assertFalse(self.board.hide_online)
+        self.playing.set()
+        self.stage._poll()
+        self.assertTrue(self.board.hide_online)
+        self.assertTrue(self.rows[0].get("_hidden"))
+        self.board.draw.reset_mock()
+        self.stage._poll()
+        self.board.draw.assert_not_called()
+        self.stream.accept(dict(event=dict(type="online", count=0)))
+        self.stream.accept(chat("blocked"))
+        self.stage._poll()
+        self.playing.clear()
+        self.stage._poll()
+        self.assertFalse(self.board.hide_online)
+        self.assertEqual(self.board.online, 0)
+        self.assertEqual(len(self.rows), 1)
+        self.assertFalse(self.rows[0].get("_hidden"))
+        self.stream.accept(chat("paused"))
+        self.stage._poll()
+        self.assertEqual(len(self.rows), 2)
+
+    def test_toggle_empty_words_and_live_edits_only_affect_comment_body(self):
+        self.playing.set()
+        self.stage._poll()
+        self.assertFalse(self.board.hide_online)
+        self.protection.configure(True, [])
+        self.stream.accept(chat("a", "新歌 Live 版"))
+        self.stage._poll()
+        self.assertTrue(self.board.hide_online)
+        self.assertEqual(len(self.rows), 1)
+        self.protection.configure(True, [" live ", "听众", "测试花", "点赞", "关注"])
+        self.stage.refresh_board()
+        self.assertTrue(self.rows[0].get("_hidden"))
+        self.board.offset["comment"] = 33
+        self.stream.accept(chat("b", "来首 LIVE 吧"))
+        self.stage._poll()
+        self.assertEqual(self.board.offset["comment"], 33)
+        user = chat()["event"]["user"]
+        for packet in (chat("c"), gift(), dict(event=dict(type="like", id="l", like={"count": 2}, user=user)),
+                       dict(event=dict(type="follow", id="f", user=user))):
+            self.stream.accept(packet)
+        self.stage._poll()
+        self.assertEqual([row["kind"] for row in self.rows], ["follow", "like", "comment", "comment"])
+        self.assertTrue(self.rows[2]["both_in_web"])
+        self.assertEqual(self.rows[2]["song"], "测试曲")
+        self.assertEqual(self.stage.history["gift"][0]["count"], 3)
+        self.protection.configure(False, self.protection.words)
+        self.stage.refresh_board()
+        self.assertFalse(self.board.hide_online)
+        self.assertFalse(any(row.get("_hidden") for row in self.rows))
+        self.stream.accept(chat("d", "Live"))
+        self.stage._poll()
+        self.assertEqual(self.rows[0]["text"], "Live")
+
+    def test_reopen_during_song_uses_protected_first_frame_and_filters_while_closed(self):
+        self.protection.configure(True, ["测试"])
+        self.playing.set()
+        self.board.closed = True
+        self.stream.accept(chat("blocked"))
+        self.stream.accept(chat("ok", "好听"))
+        self.stream.accept(dict(event=dict(type="online", count=42)))
+        self.stage._poll()
+        with patch("mate_source.find_main", return_value=Mock()), patch("mate_stage.tk.Toplevel"), \
+                patch("mate_monitor.Monitor") as monitor:
+            monitor.return_value.closed = False
+            self.stage.action("board")
+            self.assertTrue(monitor.call_args.kwargs["hide_online"])
+            self.assertEqual(monitor.call_args.kwargs["online"], 42)
+        self.assertEqual([row["text"] for row in self.rows], ["好听"])
+
+    def test_backlog_keeps_receipt_time_rules_across_pause_and_resume(self):
+        self.protection.configure(True, ["测试"])
+
+        def listen(room_id, emit, status, **kwargs):
+            stream = HostMessages("123", emit, status)
+            self.playing.set()
+            stream.accept(chat("during", "测试一"))
+            self.playing.clear()
+            stream.accept(chat("after", "测试二"))
+
+        inbox = SimpleQueue()
+        with patch("mate_dy_view.listen", side_effect=listen):
+            _collect(inbox, SimpleQueue(), threading.Event(), self.protection)
+        self.assertEqual(inbox.get_nowait(), "room")
+        # 演唱中收到的命中评论，暂停后才消费也不保留。
+        self.stage._receive(inbox.get_nowait())
+        self.assertFalse(self.rows)
+        # 暂停时收到的命中评论，下一首开唱后才消费，仍可在停唱后翻回。
+        self.playing.set()
+        self.stage._poll()
+        self.stage._receive(inbox.get_nowait())
+        self.stage._poll()
+        self.assertTrue(self.rows[0].get("_hidden"))
+        self.playing.clear()
+        self.stage._poll()
+        self.assertEqual([row["text"] for row in self.rows], ["测试二"])
+        self.assertFalse(self.rows[0].get("_hidden"))
 
 
 class StageFlow(unittest.TestCase):
