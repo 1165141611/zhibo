@@ -91,6 +91,33 @@ class DyEvents:
         self._key = token_bytes(32) if key is None else key
         self._seen = OrderedDict()
         self._combos = OrderedDict()
+        self._catalog = None
+
+    def _gift_details(self, gift, extra):
+        """单价按推送优先、目录补缺。同名礼物可能属于不同价位，禁止只按名称推断。"""
+        from mate_art import image_url
+        from mate_gifts import catalog_rows
+
+        gid = _identifier(gift.get("id"))
+        price = gift.get("diamondCount")
+        if type(price) is int and 0 <= price <= 2**31 - 1:
+            extra["unit_price"] = price
+        if not gid:
+            return
+        extra["gift_id"] = gid
+        if "unit_price" in extra and "gift_image" in extra:
+            return
+        if self._catalog is None:
+            self._catalog = {str(row["id"]): row for row in catalog_rows()}
+        match = self._catalog.get(gid)
+        if not match or match["name"].strip() != gift["name"].strip():
+            return
+        # 旧目录将未知单价记作 0，因此只有推送显式给 0 才显示免费。
+        cached = match.get("diamond")
+        if type(cached) is int and 0 < cached <= 2**31 - 1:
+            extra.setdefault("unit_price", cached)
+        if "gift_image" not in extra and (image := image_url(match.get("icon_url"))):
+            extra["gift_image"] = image
 
     def viewer_id(self, uid) -> str:
         """同一会话内使用相同密钥关联已确认的用户 ID，缺失时不能按昵称合并。"""
@@ -165,6 +192,9 @@ class DyEvents:
             count = self._gift_delta(viewer, gift, count)
             if not count:
                 return None
+        details = _appearance(user, event, text)
+        if kind == "gift":
+            self._gift_details(gift, details)
         return dict(kind=kind, name=name, text=text,
                     count=count, song=song_candidate(text) if kind == "comment" else "",
-                    viewer=viewer, snapshot=False, source="dy-bot", **_appearance(user, event, text))
+                    viewer=viewer, snapshot=False, source="dy-bot", **details)

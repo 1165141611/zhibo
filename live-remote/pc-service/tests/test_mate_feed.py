@@ -60,7 +60,7 @@ class CanvasTests(unittest.TestCase):
         self.addCleanup(window.destroy)
         events = {"comment": deque(maxlen=80), "gift": deque(maxlen=80)}
         self.owner = Mock(root=window, width=704, h=1440, ready=set(events), events=events,
-                          offset=dict.fromkeys(events, 0), error="",
+                          offset=dict.fromkeys(events, 0), error="", dy=False, online=None,
                           panels={k: tk.Canvas(window, width=704, height=1440) for k in events})
         self.feed = Feed(self.owner)
         self.owner.draw.side_effect = lambda: self.feed.draw(donor_label)
@@ -72,6 +72,94 @@ class CanvasTests(unittest.TestCase):
         record_event(self.owner.events, dict(kind=kind, text=text, name="昵称", count=3, snapshot=False,
                      gift_image=URL+"heart", badges=[URL+"grade", URL+"fans"], pay_level=23,
                      club={"level":12}, emotes={"[比心]":URL+"emote"}))
+
+    @staticmethod
+    def labels(canvas, tag):
+        return {canvas.itemcget(i, "text"): i for i in canvas.find_withtag(tag) if canvas.type(i) == "text"}
+
+    def test_online_changes_only_comment_heading(self):
+        self.event("comment", "点歌")
+        self.event("gift", "小心心")
+        self.owner.draw()
+        left, right = self.owner.panels.values()
+        stable = left.find_withtag("feed"), right.find_all()
+        self.assertFalse(any(t.startswith("在线") for t in self.labels(left, "heading")))
+        self.owner.dy = True
+        for n, text in ((None, "在线 —"), (0, "在线 0 人"), (12, "在线 12 人")):
+            self.owner.online = n
+            self.owner.draw()
+            labels = self.labels(left, "heading")
+            self.assertIn("已连接", labels)
+            self.assertEqual(left.coords(labels[text])[0], self.owner.width - self.feed.pad)
+            self.assertEqual(stable, (left.find_withtag("feed"), right.find_all()))
+            before = left.find_all()
+            self.owner.draw()
+            self.assertEqual(before, left.find_all())
+
+    def test_online_stays_clear_of_title_and_scroll_action(self):
+        left = self.owner.panels["comment"]
+        self.owner.dy, self.owner.online = True, 1234567890
+        for i in range(50):
+            self.owner.events["comment"].append(dict(kind="comment", name="听众", text=str(i)))
+        for width in (140, 240, 704):
+            with self.subTest(width=width):
+                self.owner.width = width
+                self.owner.offset["comment"] = 80
+                self.owner.draw()
+                labels = self.labels(left, "heading")
+                title = left.bbox(labels["互动评论"])
+                status = left.bbox(labels["回到底部 ↓"])
+                online = left.bbox(labels["在线 1234567890 人"])
+                self.assertLess(max(title[2], status[2]), online[0])
+                self.assertTrue(title[2] < status[0] or title[3] <= status[1])
+                self.assertLessEqual(online[2], width)
+                self.assertIn("latest", left.gettags(labels["回到底部 ↓"]))
+
+    def test_total_value_free_unknown_and_local_repaint(self):
+        left, right = self.owner.panels.values()
+        self.event("comment", "听歌")
+        self.event("gift", "花")
+        self.event("gift", "小心心")
+        self.owner.draw()
+        stable = left.find_all(), right.find_withtag("heading"), right.find_withtag("event1")
+        row = self.owner.events["gift"][0]
+        for unit, label in ((1, "3 抖币"), (10, "30 抖币"), (0, "免费"), (None, "")):
+            row["unit_price"] = unit
+            self.owner.draw()
+            labels = self.labels(right, "event0")
+            self.assertIn("×3", labels)
+            self.assertEqual([s for s in labels if "抖币" in s or s == "免费"], [label] if label else [])
+            if label:
+                self.assertEqual(right.coords(labels[label])[1], right.coords(labels["小心心"])[1])
+                self.assertLess(right.bbox(labels["×3"])[2], right.bbox(labels[label])[0])
+            self.assertEqual(stable, (left.find_all(), right.find_withtag("heading"), right.find_withtag("event1")))
+
+    def test_merged_hearts_update_only_their_own_total(self):
+        right = self.owner.panels["gift"]
+        for at in (0, 4, 7):
+            record_event(self.owner.events, dict(kind="gift", text="小心心", name="昵称",
+                         viewer="a", gift_id="463", source="dy-bot", snapshot=False,
+                         unit_price=1, count=1, _gift_at=at, gift_image=URL+"heart"))
+            self.owner.draw()
+        self.assertEqual(len(self.owner.events["gift"]), 2)
+        for i, count in enumerate((2, 1)):
+            labels = self.labels(right, f"event{i}")
+            self.assertIn(f"×{count}", labels)
+            self.assertEqual([s for s in labels if "抖币" in s], [f"{count} 抖币"])
+
+    def test_price_aligns_with_count_after_wrapping_long_name(self):
+        right = self.owner.panels["gift"]
+        self.event("gift", "超长礼物名" * 6)
+        self.owner.events["gift"][0].update(unit_price=12345, count=999)
+        for width in (140, 240, 704):
+            with self.subTest(width=width):
+                self.owner.width = width
+                self.owner.draw()
+                labels = self.labels(right, "event0")
+                price, count = labels["12332655 抖币"], labels["×999"]
+                self.assertEqual(right.coords(price), [width - self.feed.pad, right.coords(count)[1]])
+                self.assertLess(right.bbox(count)[2], right.bbox(price)[0])
+                self.assertLessEqual(right.bbox("event0")[2], width)
 
     def test_draw_rich_lines_and_wheel(self):
         for kind in self.owner.events:

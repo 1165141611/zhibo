@@ -918,7 +918,8 @@ function decodeGift(data, method) {
       count,
       completed,
       image: String(imageList.find((url) => url) || ''),
-      diamondCount: toNum(gift.diamondCount),
+      // 缺失时保留未知，不能将未下发的单价视为免费。
+      diamondCount: gift.diamondCount == null ? undefined : toNum(gift.diamondCount),
       toUser: normalizeUser(data.toUser),
     },
     // 连击未结束时先不回复，避免刷屏；等最后一击再谢
@@ -979,7 +980,7 @@ function decodeRoomUserSeq(data, method) {
     ...event,
     type: 'stats',
     stats: {
-      online: Math.max(0, toNum(data.total)),
+      online: data.total == null ? null : toNum(data.total),
       cumulative: Math.max(0, toNum(data.totalUser)),
     },
     // 当前在线观众名单（抖音 WebcastRoomUserSeqMessage.ranks），用于只跟在场观众打招呼

@@ -99,6 +99,19 @@ def record_event(events, msg):
     msg["time"] = "已有" if msg["snapshot"] else datetime.now().strftime("%H:%M")
     column = "comment" if kind in ("like", "follow") else kind
     rows = events[column]
+    if kind == "gift":
+        unit = msg.get("unit_price")
+        if (type(unit) is int and 0 <= unit < 9 and msg.get("viewer") and msg.get("gift_id")
+                and not msg["snapshot"]):
+            now = msg.setdefault("_gift_at", monotonic())
+            last = rows[0] if rows else None
+            if (last and "_gift_at" in last and 0 <= now - last["_gift_at"] <= 3
+                    and not last["snapshot"] and last.get("source") == msg.get("source")
+                    and last.get("viewer") == msg["viewer"] and last.get("gift_id") == msg["gift_id"]
+                    and last.get("unit_price") == unit and last["text"] == msg["text"]):
+                # 只累加解码器去重后的本次增量。控制台仍按每次增量计数。
+                last.update(msg, count=last["count"] + msg["count"])
+                return column
     if kind == "like":
         msg["_liked_at"] = now = monotonic()
         # 只合并紧邻的同账号点赞，穿插的评论和关注保持到达顺序。同名、无 ID 不合并。
@@ -115,12 +128,13 @@ def record_event(events, msg):
 
 class Monitor:
     def __init__(self, root, source, ocr=False, web=None, events_file=None, dy=None, history=None,
-                 pinned_windows=None, art=None):
+                 pinned_windows=None, art=None, online=None):
         self.root = root
         self.source = source
         self.pinned_windows = pinned_windows
         # --web 不带房间号时传空字符串，仍然只读网页。
         self.dy = dy is not None or history is not None
+        self.online = online
         self.web = web is not None or self.dy
         self.closed = False
         self.events_file = events_file
@@ -335,7 +349,11 @@ class Monitor:
             elif isinstance(msg, str):
                 self.error = msg
                 self.ready.clear()
+                self.online = None
+            elif msg.get("kind") == "online":
+                self.online = msg["count"]
             elif msg.get("kind") == "reset":
+                self.online = None
                 for rows in self.events.values():
                     rows.clear()
                 self.offset = {"gift": 0, "comment": 0}

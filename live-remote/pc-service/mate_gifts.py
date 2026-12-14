@@ -9,14 +9,16 @@ from pathlib import Path
 from threading import Event
 
 
-def _catalog(path):
+def catalog_rows(path=None):
+    """只读取本机已有的公开礼物目录，不为直播消息额外联网。"""
+    if path is None:
+        path = Path(__file__).with_name("gift_cache") / "gifts_catalog.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
-        return {str(item["id"]): item["name"].strip() for item in data
-                if isinstance(item, dict) and "id" in item
-                and isinstance(item.get("name"), str) and item["name"].strip()}
-    except (OSError, ValueError, TypeError):
-        return {}
+    except (OSError, ValueError, RecursionError):
+        return []
+    return [item for item in data if isinstance(item, dict) and "id" in item
+            and isinstance(item.get("name"), str) and item["name"].strip()] if isinstance(data, list) else []
 
 
 def _tail(stream, pos):
@@ -31,8 +33,8 @@ class GiftTail:
     def __init__(self, log_dir=None, catalog=None):
         self.directory = (Path(log_dir) if log_dir is not None else
                           Path(os.environ["APPDATA"]) / "webcast_mate" / "biz-logs")
-        self._names = _catalog(Path(catalog) if catalog else
-                               Path(__file__).parent / "gift_cache" / "gifts_catalog.json")
+        self._names = {str(item["id"]): item["name"].strip()
+                       for item in catalog_rows(Path(catalog) if catalog else None)}
         self._salt = os.urandom(32)
         self._seen = OrderedDict()
         self._files = {}

@@ -94,6 +94,31 @@ class DyEventsTest(unittest.TestCase):
         self.assertEqual(self.gift("d", 1, True)["count"], 1)
         self.assertEqual(self.gift("e", 1, True)["count"], 1)
 
+    def test_unit_price_from_push_then_exact_catalog_id_and_name(self):
+        catalog = [
+            dict(id=1, name="花", diamond=1, icon_url="https://p3.douyinpic.com/gift1.png"),
+            dict(id=2, name="花", diamond=999, icon_url="https://p3.douyinpic.com/gift2.png"),
+            dict(id=3, name="花", diamond=0),
+            dict(id=4, name="别的礼物", diamond=3),
+        ]
+        with patch("mate_gifts.catalog_rows", return_value=catalog) as fetch:
+            low = self.gift("a", 5, True, gid="1")
+            high = self.gift("b", 1, True, gid="2")
+            self.assertEqual((low["unit_price"], high["unit_price"]), (1, 999))
+            self.assertEqual(low["gift_image"], catalog[0]["icon_url"])
+            self.assertEqual(high["gift_id"], "2")
+            for index, gid in enumerate(("3", "4", "5", None)):
+                self.assertNotIn("unit_price", self.gift("c" + str(index), 1, True, gid=gid))
+            fetch.assert_called_once()
+        for price in (0, 8, 9, 30000):
+            gift = dict(id="2", name="花", count=3, diamondCount=price)
+            item = self.feed.decode(message(id=f"direct{price}", type="gift", gift=gift))
+            self.assertEqual(item["unit_price"], price)
+        for bad in (-1, 0.1, False, "1", None, 2**40):
+            gift = dict(name="花", count=1, diamondCount=bad)
+            item = self.feed.decode(message(id=f"invalid{bad}", type="gift", gift=gift))
+            self.assertNotIn("unit_price", item)
+
     def test_combo_isolation_and_timeout(self):
         with patch("mate_dy_events.monotonic", return_value=100) as clock:
             self.assertEqual(self.gift("a", 2, False)["count"], 2)

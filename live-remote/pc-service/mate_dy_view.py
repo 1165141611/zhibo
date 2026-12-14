@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import threading
+from time import monotonic
 
 from mate_dy_events import DyEvents, sticker_update
 
@@ -146,6 +147,12 @@ class HostMessages:
             if icons := self.palette.consume(obj["palette"]):
                 self.emit(dict(kind="palette", emotes=icons))
         elif self.stream and "event" in obj:
+            item = obj["event"]
+            if isinstance(item, dict) and item.get("type") == "online":
+                count = item.get("count")
+                if self.update_images and type(count) is int and 0 <= count <= 2**31 - 1:
+                    self.emit(dict(kind="online", count=count))
+                return
             if self.update_images and (update := sticker_update(obj["event"])):
                 self.emit(update)
                 return
@@ -156,6 +163,9 @@ class HostMessages:
                 if self.update_images and event["kind"] == "comment":
                     from mate_palette import attach_emotes
                     attach_emotes(event, self.palette.items)
+                if self.update_images and event["kind"] == "gift":
+                    # 独立模式等用户打开看板时可能已积攒多条消息，按接收时间判断是否相邻。
+                    event["_gift_at"] = monotonic()
                 self.emit(event)
 
 

@@ -44,6 +44,7 @@ class StageControl:
         self.hint = ""
         self.history = {"comment": deque(maxlen=80), "gift": deque(maxlen=80)}
         self.comments = self.gifts = 0
+        self.online = None
         self._worker = self._timer = self.board = None
         self._art = None
         self._commands = SimpleQueue()
@@ -102,6 +103,7 @@ class StageControl:
         for rows in self.history.values():
             rows.clear()
         self.comments = self.gifts = 0
+        self.online = None
 
     def _release_art(self):
         if self._art:
@@ -126,7 +128,7 @@ class StageControl:
                     return
                 window = tk.Toplevel(self.owner._root())
                 self.board = Monitor(window, source, history=self.history,
-                                     pinned_windows=self.owner.pinned_windows, art=self._art)
+                                     pinned_windows=self.owner.pinned_windows, art=self._art, online=self.online)
             window.lift()
             window.focus_force()
             self.board.focus()
@@ -154,6 +156,10 @@ class StageControl:
         if self.phase in ("stopping", "error"):
             return
         if isinstance(item, dict):
+            if item["kind"] == "online":
+                if self.phase == "connected":
+                    self.online = item["count"]
+                return
             from mate_monitor import record_event
             column = record_event(self.history, item)
             if self._art:
@@ -184,6 +190,8 @@ class StageControl:
             self._stop.set()
         elif item in ("room", "ready", "connected", "profile", "not_in_room", "disconnected"):
             self.phase = {"not_in_room": "profile", "ready": "room"}.get(item, item)
+            if self.phase != "connected":
+                self.online = None
             self.hint = ""
 
     def _poll(self):
@@ -216,6 +224,7 @@ class StageControl:
             from mate_monitor import PREVIEW_ERRORS
             connected = self.phase == "connected"
             self.board.ready = {"gift", "comment"} if connected else set()
+            self.board.online = self.online if connected else None
             self.board.error = "" if connected else _HINTS[self.phase]
             try:
                 self.board.draw()

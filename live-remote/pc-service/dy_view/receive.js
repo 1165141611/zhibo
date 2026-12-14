@@ -142,6 +142,52 @@
   let chain = Promise.resolve();
   let notified = false;
   let activeSocket = null;
+  let lastOnline, onlineObserver, onlineTimer, onlineHeader;
+  function reportOnline(count) {
+    if (!notified || !inRoom() || !Number.isSafeInteger(count) || count < 0 ||
+        count > 2147483647 || lastOnline === count) return;
+    lastOnline = count;
+    notify({event:{type:'online', count}});
+  }
+
+  // 人数推送可能很迟才到。先读取官网“在线观众 · 数字”这一小段，再只观察标题变化。
+  // 只交付人数，排除累计观看、榜单分值及观众资料，不读取评论正文。
+  function readOnline() {
+    if (!onlineHeader?.isConnected) return;
+    let node = onlineHeader, label = '';
+    for (let i = 0; node && i < 4; i++, node = node.nextElementSibling) {
+      label += node.textContent.trim();
+      const hit = label.match(/^在线观众[·•]([0-9]{1,10}|[0-9]{1,3}(?:,[0-9]{3}){1,3})人?$/);
+      if (hit) {
+        reportOnline(Number(hit[1].replace(/,/g, '')));
+        break;
+      }
+    }
+  }
+
+  function watchOnline() {
+    if (!includeActivity || !notified || !inRoom() || typeof document === 'undefined' ||
+        !document.evaluate || typeof MutationObserver === 'undefined') return;
+    if (!onlineHeader?.isConnected) {
+      onlineObserver?.disconnect();
+      onlineHeader = document.evaluate('//div[normalize-space(text())="在线观众"]',
+        document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+      if (onlineHeader?.parentElement) {
+        onlineObserver = new MutationObserver(readOnline);
+        onlineObserver.observe(onlineHeader.parentElement, {childList:true, characterData:true, subtree:true});
+        readOnline();
+      }
+    }
+    // 标题暂未创建时再查找，已绑定则仅低频检查它是否被整块替换。
+    onlineTimer = setTimeout(watchOnline, onlineHeader ? 15000 : 2500);
+  }
+
+  function stopOnline() {
+    if (onlineTimer != null) clearTimeout(onlineTimer);
+    onlineObserver?.disconnect();
+    onlineTimer = onlineObserver = onlineHeader = lastOnline = undefined;
+  }
+
   function handleData(socket, data) {
     if (!inRoom() || !data) return;
     chain = chain.then(async () => {
@@ -157,8 +203,15 @@
       if (!notified) {
         notified = true;
         notify({status:'connected'});
+        try { watchOnline(); } catch { /* 标题改版时仍可用人数推送 */ }
       }
       for (const e of events) {
+        if (includeActivity && e.type === 'stats') {
+          if (e.method === 'WebcastRoomUserSeqMessage') reportOnline(e.stats.online);
+          else if (e.method === 'WebcastRoomStatsMessage' && /在线/.test(e.stats.text))
+            readOnline();
+          continue;
+        }
         const activity = includeActivity && (e.type === 'like' || e.type === 'follow');
         if (!inRoom() || (!activity && e.type !== 'gift' && e.type !== 'chat')) continue;
         // 全场总赞数更新没有发起人，不能冒充单个观众的点赞。
@@ -176,6 +229,8 @@
         } else if (e.type === 'gift') {
           event.gift = {id:e.gift.id, name:e.gift.name, count:e.gift.count, completed:e.gift.completed};
           if (e.gift.groupId && e.gift.groupId !== '0') event.gift.groupId = e.gift.groupId;
+          if (Number.isSafeInteger(e.gift.diamondCount) && e.gift.diamondCount >= 0)
+            event.gift.diamondCount = e.gift.diamondCount;
           const image = publicImage(e.gift.image);
           if (image) event.gift.image = image;
         } else if (e.type === 'like') {
@@ -197,6 +252,7 @@
             if (activeSocket !== socket) return;
             activeSocket = null;
             notified = false;
+            stopOnline();
             notify({status:'disconnected'});
           });
         });

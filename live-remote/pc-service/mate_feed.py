@@ -1,9 +1,7 @@
 """单屏看板互动栏。记录以最新在前保存，屏幕上按从旧到新的顺序排列。"""
 
-import json
 from dataclasses import dataclass, field
 from functools import lru_cache
-from pathlib import Path
 import re
 from tkinter import font as tkfont
 from urllib.parse import urlsplit
@@ -48,13 +46,8 @@ def placements(kind, heights, top, floor, offset):
 @lru_cache(maxsize=1)
 def _gift_icons():
     """部分礼物推送只带名称，可用已有的直播伴侣礼物目录补图。"""
-    path = Path(__file__).with_name("gift_cache") / "gifts_catalog.json"
-    try:
-        entries = json.loads(path.read_text(encoding="utf-8-sig"))
-        return {item["name"]: url for item in entries if isinstance(item, dict)
-                and isinstance(item.get("name"), str) and (url := image_url(item.get("icon_url")))}
-    except (OSError, TypeError, ValueError):
-        return {}
+    from mate_gifts import catalog_rows
+    return {item["name"]: url for item in catalog_rows() if (url := image_url(item.get("icon_url")))}
 
 
 def _fit(font, text, width):
@@ -277,7 +270,9 @@ class Feed:
         emotes = row.get("emotes", {})
         gift = row["kind"] == "gift"
         if gift:
-            url = row.get("gift_image") or _gift_icons().get(row["text"])
+            url = row.get("gift_image")
+            if not url and not row.get("gift_id"):
+                url = _gift_icons().get(row["text"])
             icon = self._image(url, self.px(32), self.px(46)) if url else None
             if icon:
                 x = self.picture(c, tag, x, y, icon) + self.px(8)
@@ -319,10 +314,22 @@ class Feed:
                     x, y = self.pad, y + height
         if gift:
             count = f'×{row["count"]}'
+            # 按这一行去重、合并后的件数计算总价，合并门槛仍按单价判断。
+            unit = row.get("unit_price")
+            price = ""
+            if type(unit) is int and unit >= 0:
+                price = f"{unit * row['count']} 抖币" if unit else "免费"
+                price_face = self.font(15, True)
+                end -= price_face.measure(price) + self.px(10)
             x += self.px(9)
             if x + face.measure(count) > end:
                 x, y = self.pad, y + height
-            self.text(c, tag, x, y, count, face, ui.WARN)
+            x = self.text(c, tag, x, y, count, face, ui.WARN)
+            if price:
+                if x > end:
+                    y += height
+                c.create_text(self.w - self.pad, y, text=price, font=price_face,
+                              fill=ui.WARN, anchor="e", tags=(tag, "feed"))
         return y + height - height // 2
 
     def row(self, c, tag, row, highlight):
@@ -349,29 +356,42 @@ class Feed:
             y += self.px(23)
         return self.body(c, tag, row, y) + self.px(10)
 
-    def heading(self, c, kind, top):
+    def heading(self, c, kind, top, online):
         gift = kind == "gift"
         connected = kind in self.owner.ready
         c.create_rectangle(0, 0, self.w, top, fill=ui.BG, outline="", tags="heading")
         y = top // 2
         title = "收到礼物" if gift else "互动评论"
         face = self.font(19, True)
-        c.create_text(self.pad, y, text=title, fill=ui.TEXT, font=face, anchor="w", tags="heading")
         x = self.pad + face.measure(title) + self.px(13)
         radius = self.px(3)
-        c.create_oval(x - radius, y - radius, x + radius, y + radius, outline="",
-                      fill=ui.OK if connected else ui.WARN, tags="heading")
+        status = "已连接" if connected else "等待连接"
+        if self.owner.offset[kind]:
+            status = "回到底部 ↓"
+        sx, sy = x + self.px(8), y
+        status_width = self.font(13).measure(status) + self.px(2)
         end = self.w - self.pad
         if gift:
             label = "退出看板  Esc"
             btn = self.font(13)
             c.create_text(end, y, text=label, font=btn, fill=ui.MUTED, anchor="e", tags=("heading", "exit"))
             end -= btn.measure(label) + self.px(8)
-        status = "已连接" if connected else "等待连接"
-        if self.owner.offset[kind]:
-            status = "回到底部 ↓"
-        if x + self.px(10) + self.font(13).measure(status) < end:
-            c.create_text(x + self.px(8), y, text=status, font=self.font(13), fill=ui.MUTED,
+        elif online:
+            count_face = self.font(15, True)
+            if count_face.measure(online) > end - sx:
+                count_face = self.font(12)
+            c.create_text(end, y, text=online, font=count_face, fill=ui.ACCENT,
+                          anchor="e", tags="heading")
+            end -= count_face.measure(online) + self.px(8)
+            if sx + status_width >= end:
+                # 窄栏把状态放到标题下方，仍可点击回到底部。
+                y = self.px(16)
+                sx, sy = self.pad, self.px(39)
+        c.create_text(self.pad, y, text=title, fill=ui.TEXT, font=face, anchor="w", tags="heading")
+        c.create_oval(x - radius, y - radius, x + radius, y + radius, outline="",
+                      fill=ui.OK if connected else ui.WARN, tags="heading")
+        if sx + status_width < end:
+            c.create_text(sx, sy, text=status, font=self.font(13), fill=ui.MUTED,
                           anchor="w", tags=("heading", "latest"))
         c.create_line(self.pad, top - 1, self.w - self.pad, top - 1, fill=ui.LINE, tags="heading")
 
@@ -409,7 +429,7 @@ class Feed:
             key = (event["kind"], event.get("name"), event["text"], event.get("count"), event.get("time"), label,
                    tuple(event.get("emotes", {}).items()), tuple(event.get("badges", ())),
                    tuple((event.get("club") or {}).items()), event.get("pay_level"),
-                   event.get("pay_icon"), event.get("gift_image"))
+                   event.get("pay_icon"), event.get("gift_image"), event.get("unit_price"))
             ident = id(event)
             if ident in rows:
                 ident = (ident, i)
@@ -465,14 +485,18 @@ class Feed:
             self.owner._later(16, lambda: self._slide(kind))
 
         empty = "" if rows else self.owner.error or ("暂无评论" if kind == "comment" else "暂无礼物")
-        heading = (kind in self.owner.ready, bool(offset), empty)
+        online = ""
+        if kind == "comment" and self.owner.dy:
+            n = self.owner.online
+            online = f"在线 {n} 人" if n is not None else "在线 —"
+        heading = (kind in self.owner.ready, bool(offset), empty, online)
         if self._headings.get(kind) != heading:
             self._headings[kind] = heading
             c.delete("heading")
             if empty:
                 c.create_text(self.pad, top + self.pad, anchor="nw", font=self.font(15),
                               fill=ui.MUTED, text=empty, width=self.w - 2 * self.pad, tags="heading")
-            self.heading(c, kind, top)
+            self.heading(c, kind, top, online)
         elif painted:
             c.tag_raise("heading")
 

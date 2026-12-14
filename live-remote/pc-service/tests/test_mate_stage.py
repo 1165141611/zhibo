@@ -151,6 +151,89 @@ class StageFlow(unittest.TestCase):
         self.panel.after.call_args.args[1]()
         self.assertEqual(stage.phase, "connected")
 
+    def test_online_count_survives_board_reopen_but_not_disconnect_or_new_room(self):
+        stage = self.control
+        stage._worker, stage._stop, stage._inbox = Mock(), threading.Event(), SimpleQueue()
+        stream = HostMessages("", stage._inbox.put, stage._inbox.put, update_images=True)
+
+        def online(value):
+            stream.accept(dict(event=dict(type="online", count=value)))
+            stage._poll()
+
+        online(99)
+        self.assertIsNone(stage.online)
+        stream.accept(room("123"))
+        stream.accept(dict(status="connected"))
+        online(0)
+        self.assertEqual(stage.online, 0)
+        for wrong in [True, -1, "5", 3.5, 2**33, None]:
+            online(wrong)
+            self.assertEqual(stage.online, 0)
+        with patch("mate_source.find_main", return_value=Mock()), patch("mate_stage.tk.Toplevel"), \
+                patch("mate_monitor.Monitor") as monitor:
+            monitor.return_value.closed = False
+            stage.action("board")
+            self.assertEqual(monitor.call_args.kwargs["online"], 0)
+            stage.board.offset = {"comment": 33, "gift": 44}
+            online(2)
+            self.assertEqual(stage.board.online, 2)
+            self.assertEqual(stage.board.offset, {"comment": 33, "gift": 44})
+            stage.action("board")
+            online(3)
+            stage.action("board")
+            self.assertEqual(monitor.call_args.kwargs["online"], 3)
+            stream.accept(dict(status="disconnected"))
+            online(99)
+            self.assertIsNone(stage.board.online)
+            stream.accept(dict(status="connected"))
+            online(12)
+            self.assertEqual(stage.board.online, 12)
+            stream.accept(room("234"))
+            stage._poll()
+            self.assertIsNone(stage.online)
+        self.assertFalse(any(stage.history.values()))
+        self.assertEqual((stage.comments, stage.gifts), (0, 0))
+
+    def test_discount_gifts_merge_adjacent_in_gift_column_only_and_keep_true_count(self):
+        stage = self.control
+        stream = HostMessages("123", stage._receive, stage._receive, update_images=True)
+        rows = stage.history["gift"]
+
+        def send(mid, price=8, gid="x", uid="a", count=1):
+            event = dict(type="gift", id=mid, user=dict(id=uid, nickname="同名"),
+                         gift=dict(id=gid, name="同款", count=count, diamondCount=price, completed=True))
+            stream.accept(dict(event=event))
+
+        with patch("mate_dy_view.monotonic", return_value=100) as clock:
+            send("1")
+            stream.accept(chat())
+            clock.return_value += 3
+            send("2", count=2)
+            send("2", count=2)
+            clock.return_value += 2
+            send("3")
+            self.assertEqual([r["count"] for r in rows], [4])
+            self.assertEqual(stage.gifts, 4)
+            clock.return_value += 3.01
+            send("4")
+            send("5", gid="y")
+            send("6", uid="b", gid="y")
+            send("7")
+            self.assertEqual(len(rows), 5)
+            for unit in (9, 10, None):
+                send(f"a{unit}", unit)
+                send(f"b{unit}", unit)
+            self.assertEqual(len(rows), 11)
+            for i in range(2):
+                send(f"anon{i}", uid=None)
+                send(f"anon{i}b", uid=None)
+            self.assertEqual(len(rows), 15)
+            send("free1", price=0)
+            send("free2", price=0)
+            self.assertEqual(rows[0]["count"], 2)
+            self.assertEqual(sum(r["count"] for r in rows), stage.gifts)
+            self.assertEqual(stage.comments, 1)
+
     def test_activity_goes_only_to_left_column_without_changing_counts_or_matching_gifts(self):
         stage = self.control
         stream = HostMessages("123", stage._receive, stage._receive, update_images=True)

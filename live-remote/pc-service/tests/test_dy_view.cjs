@@ -128,6 +128,7 @@ function page(pathname, origin = 'https://live.douyin.com', topLevel = true, scr
   } } };
   window.top = topLevel ? window : {};
   runInNewContext(script, { window, location, document, MutationObserver, setInterval, clearInterval,
+                           setTimeout, clearTimeout, XPathResult: {FIRST_ORDERED_NODE_TYPE: 9},
                             URL, TextDecoder, Blob, ArrayBuffer, Uint8Array,
                             Response, DecompressionStream });
   return { window, messages, sent, sockets, FakeSocket };
@@ -212,6 +213,59 @@ test('评论栏接收观众点赞和关注，丢弃全场汇总、分享及进�
   assert.equal(result[0].user.id, String(2n ** 60n + 1n));
   assert.deepEqual(result[1].user.badges, [cdn + 'grade.png']);
   assert.equal(result[1].social, undefined);
+});
+
+test('只报告实时在线人数变化，不带榜单、累计观看或人气值', async () => {
+  const stats = n => message('WebcastRoomUserSeqMessage', [
+    ...bytes(2, bytes(2, user(123n))), ...integer(6, 300), ...integer(7, 1000),
+    ...(n === undefined ? [] : integer(3, n)),
+  ]);
+  const events = await displayEvents(stats(4), stats(4), stats(),
+    message('WebcastRoomStatsMessage', [...bytes(4, '累计观看 3000 人'), ...integer(9, 3000)]),
+    stats(0), stats(3));
+  assert.deepEqual(events, [4, 0, 3].map(count => ({type:'online', count})));
+});
+
+test('网页标题先到可显示人数，断线时停止监听，重连后同一人数可以再发', async () => {
+  let callback, stopped = 0;
+  const value = {textContent: '12', nextElementSibling:{textContent:'999'}};
+  const header = {textContent:'在线观众', isConnected:true, parentElement:{},
+                  nextElementSibling:{textContent:'·',nextElementSibling:value}};
+  class Observer {
+    constructor(fn) { callback = fn; }
+    observe(node) { assert.equal(node, header.parentElement); }
+    disconnect() { stopped++; }
+  }
+  const document = {evaluate: () => ({singleNodeValue:header})};
+  const {window, messages} = page('/123456', undefined, true, bundle, document, Observer);
+  const sent = () => messages.filter(m => m.event?.type === 'online').map(m => m.event.count);
+  for (let i=0;i<2;i++) {
+    const socket = new window.WebSocket('wss://synthetic.douyin.com/webcast/im/push/v2/');
+    try {
+      socket.receive(Uint8Array.from(bytes(8, chat(1n, '好'))));
+      await nextTurn();
+      if (i===0) {
+        value.textContent = '1,235';
+        callback();
+        callback();
+      }
+    } finally {
+      socket.dispatchEvent(new Event('close'));
+      await nextTurn();
+    }
+  }
+  assert.deepEqual(sent(), [12,1235,1235]);
+  assert.equal(stopped, 2);
+});
+
+test('只传礼物的明确单价，不取粉丝票、数量或用户累计消费，未知与免费分开', async () => {
+  const priced = n => message('WebcastGiftMessage', [
+    ...integer(3, 500), ...integer(5, 3), ...bytes(7, user(12n)),
+    ...bytes(12, [...integer(5, 12), ...bytes(16, '花'), ...(n === undefined ? [] : integer(12, n))]),
+  ]);
+  const events = await displayEvents(priced(8), priced(9), priced(0), priced());
+  assert.deepEqual(events.map(e => e.gift.diamondCount), [8,9,0,undefined]);
+  assert.deepEqual(events.map(e => e.gift.count), [3,3,3,3]);
 });
 
 test('分组标识按 64 位字符串保留，不能把组号当成礼物数量', async () => {
