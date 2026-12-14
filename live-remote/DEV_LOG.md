@@ -1,49 +1,44 @@
 # 直播遥控系统 · 开发日志
 
-> 一台安卓手机(悬浮窗控制台,同时跑全民K歌)通过局域网遥控电脑,控制 Studio One 声卡场景 + QQ音乐 背景音乐。人可以离开电脑直播。
+> 本文保留历次调试记录，按当时的版本描述。旧版投屏、安卓悬浮 WebView、自动扫描入库、固定设备编号和托盘菜单不再代表当前操作。开播请看[电脑端使用说明](README.md)、[安卓说明](../LiveRemote/README.md)和[最新场控记录](#windows-场控与单屏看板2026-12-14)。
 
 ---
 
 ## 一、总体架构
 
 ```
- [安卓手机:悬浮窗控制台(叠在全民K歌上)]
-        │  WebSocket(局域网 WiFi,JSON)
-        ▼
- ┌─────────────────────────────────────────────┐
- │  电脑后台服务 pc-service (Python, 常驻托盘)    │
- │  ├─ Mackie MIDI / VST3 ↔ Studio One 声卡场景     │
- │  ├─ SMTC(winrt 子进程)→ 有方向控 QQ音乐 播放/切歌 │
- │  │   + 读歌名/进度/状态(锁 QQ音乐 会话,双向) │
- │  ├─ pycaw → QQ音乐 单独音量(含渐强渐弱 + 回读)  │
- │  └─ win32 → 显示/隐藏 Studio One 窗口          │
- └─────────────────────────────────────────────┘
+安卓 App（电脑直播）或网页遥控 ── 局域网 /ws ──→ pc-service
+Windows 控制台 ── 直播、管理 ─────────────────→ pc-service
+                                               ├─ MIDI 或 VST3 ↔ Studio One
+                                               ├─ SMTC、pycaw ↔ QQ 音乐
+                                               └─ 管道 ↔ K 歌播放器 → 直播伴侣
+Windows 控制台 ── 场控 → 本机看板 ← 直播伴侣 DWM 预览 + 抖音网页互动
 ```
 
-投屏说明:全民K歌 在手机上,scrcpy 只裁"歌词两行"投到电脑做绿幕抠图;悬浮控制台拖到裁剪框外,不进直播间。
+电脑直播由直播伴侣捕获 `KaraokePlayer` 绿幕窗口。手机直播模式可以同步曲库后直接在手机播放。场控消息只进入本机看板，不经过手机遥控接口。
 
 ---
 
 ## 二、电脑后台服务(pc-service)
 
 ### 文件
-- `server.py` —— 主程序:FastAPI + WebSocket + 托盘 + 全部控制逻辑
-- `config.py` —— 所有可调参数(端口、场景、CC/音符、渐变时长、QQ音乐进程名)
+- `server.py` 负责启动服务、子进程、托盘和桌面窗口。`desktop_panel.py`、`desktop_window.py` 管理主面板及悬浮球。
+- `config.py` 提供默认参数，`audio_settings.py` 管理本机配置。`midi_scenes.py` 和 `studio_bridge.py` 分别处理 MIDI 与 VST3。
+- `mate_stage.py` 管理场控网页和看板，会话与绘制分工见[场控技术说明](pc-service/dy_view/README.md)。
 - `winmm_midi.py` —— 纯 ctypes 的 Windows MIDI 收发(免编译,不用 python-rtmidi)
 - `smtc.py` —— winrt:按 AUMID 锁定 QQ音乐 会话,读歌名/进度/状态 + 有方向控播放/切歌
 - `smtc_helper.py` —— 跑 `smtc` 的独立子进程(与主进程 pycaw COM 隔离);stdout 报快照、stdin 收控制指令
 - `studio_win.py` —— win32 显示/隐藏 Studio One 窗口
-- `static/index.html` —— 手机测试网页(App 出来前用浏览器就能全功能测)
-- `run_server.bat` —— 双击启动(写死了 Python 路径)
+- `static/index.html` 是局域网网页遥控台。抖音看播窗口使用独立的 WebView2 宿主。
+- `run_server.bat` 优先使用本地或已激活的虚拟环境，再尝试 Python 启动器和 PATH。
 - `requirements.txt`
 
 ### 运行
-- Python:`C:\Users\11651\AppData\Local\Programs\Python\Python313\python.exe`(系统 PATH 里的 python 是 Store 占位版,不能用,故 bat 写死路径)
-- 依赖:`pip install -r requirements.txt`
+- 在 `pc-service` 中用运行服务的解释器执行 `python -m pip install -r requirements.txt`。
 - 启动:双击 `run_server.bat`,托盘常驻,控制台打印手机访问地址 `http://<电脑IP>:8765`
 
-### 每次直播启动顺序(重要)
-1. loopMIDI(建议设开机自启,否则虚拟端口不存在)
+### 电脑直播启动顺序
+1. 使用 MIDI 时先确认配置的端口可用。使用 VST3 时直接打开装好四个角色插件的乐曲，无需 loopMIDI。仅使用场控可以跳过声卡场景配置。
    - **踩坑(2026-07)**:重启/快速启动(休眠恢复)后可能出现 loopMIDI 在跑但端口列表为空、
      Studio One Mackie 报"没找到端口"。配置(注册表 `HKCU\Software\Tobias Erichsen\loopMIDI\Ports`)
      和 teVirtualMIDI 驱动其实都正常,**把 loopMIDI 进程退出重开一次即可自动重建两个端口**,
@@ -62,7 +57,7 @@
      (注:先前"点 ✕ 只缩托盘所以没真重启"的解释是错的,已推翻。)
 2. Studio One(打开工程)
 3. 双击 `run_server.bat`
-4. 手机开控制台
+4. 需要遥控时在手机选择「电脑直播」。单屏看播时，保持直播伴侣主窗口未最小化，按[场控步骤](README.md#单屏看播windows可独立运行)进入直播间。
 
 ---
 
@@ -161,6 +156,8 @@ transport、完全不管音量 → 新歌 100% 炸响、手机音量条弹回 10
 
 ## 三、WebSocket 协议(手机 ↔ 电脑)
 
+下列为早期示例。当前字段见 [WebSocket 协议](README.md#websocket-协议)和 [K 歌指令](README.md#karaoke-api)。
+
 ```jsonc
 // 手机 → 电脑
 {"cmd":"scene","id":1}              // 声卡场景 1-5(聊天/湿唱/干唱/喇叭/闭麦)
@@ -179,7 +176,9 @@ transport、完全不管音量 → 新歌 100% 炸响、手机音量条弹回 10
 
 ## 四、声卡场景(Studio One)—— 关键,踩坑最多
 
-### 结论方案:Mackie Control + 纯记录 + 归位
+### 早期 MIDI 方案（历史）
+
+以下通道号和归位方法记录初版工程。当前服务会保存 MIDI 记录，切回 MIDI 时需在电脑确认。VST3 按实际回读同步，操作见[控制方式选择](README.md#3-选择-studio-one-控制方式)。
 - Studio One 里加一个 **Mackie Control** 外部设备,**接收自 = loopMIDI Port**。
 - Mackie 协议:每条通道的静音按钮 = 固定音符(通道1=16 … 通道8=23)。
   我们的 4 条人声通道 = 混音台第 3~6 条 = **音符 18/19/20/21**(聊天/湿/干/喇叭)。
@@ -187,10 +186,8 @@ transport、完全不管音量 → 新歌 100% 炸响、手机音量条弹回 10
 - 场景逻辑在 `config.py` 的 `SCENES`:active 那条不静音、其余静音;闭麦=全静音。
 - 服务端 `_mute_state` **记录**各通道状态,**只翻转需要改变的通道**(逻辑已验证正确)。
 
-### 同步纪律(因为 Mackie 是开关式、且 Studio One 不回传状态)
-- 约定:服务启动/归位时记录 = **全不静音**。
-- 直播前把 4 条通道的 M **全部关掉**一次 → 实际与记录对齐。
-- 中途若乱(重启服务、手动点过 M):关掉 4 条 M → 点手机 **"⟳ 归位"**。
+### 同步纪律
+Mackie 发送的是静音翻转。记录与混音台不一致时先停止直播、隔离输出，核对通道映射，按上面的电脑端说明归位。归位只改记录。
 
 ### 踩过但走不通的路(别再试)
 - **Control Link 焦点/全局映射**:静音只能全局映射,通用键盘/控制界面设备的 CC 不被当控制器识别,左上角"手"区域收不到硬件 → 绑不上。
@@ -216,7 +213,7 @@ transport、完全不管音量 → 新歌 100% 炸响、手机音量条弹回 10
 - **最终方案(现行)**:
   - winrt 放到**独立子进程** `smtc_helper.py`(和主进程 pycaw 的 COM 彻底隔离)→ 不崩。
   - 主进程只剩 pycaw + pystray(都是 STA,同种模式,兼容)→ **托盘恢复**。
-  - **pythonw 无窗口启动**(`run_server.bat` 用 `start "" pythonw server.py`),只有托盘图标,右键退出。pythonw 下 stdout 为 None,已重定向到 `server.log`(否则 uvicorn 日志报错、后台线程起不来)。
+  - 当前 `run_server.bat` 启动 `server.py`。普通模式打印地址后，服务将标准输出和错误写入 `server.log` 并脱离控制台，托盘右键可退出。
   - **切记:winrt 绝不能在主进程 import/运行,必须留在子进程。**
 
 ---
@@ -227,7 +224,7 @@ transport、完全不管音量 → 新歌 100% 炸响、手机音量条弹回 10
 
 ---
 
-## 七、待办:安卓悬浮窗 App
+## 七、早期安卓悬浮窗方案（已被原生全屏 App 取代）
 
 **方案:原生 Kotlin"悬浮壳 + WebView"**(Android Studio)
 - 一个前台服务弹**可拖动悬浮窗**(TYPE_APPLICATION_OVERLAY),里面装 WebView 加载 `http://<电脑IP>:8765`,**复用现成网页界面**,不重写 UI。
@@ -295,7 +292,7 @@ transport、完全不管音量 → 新歌 100% 炸响、手机音量条弹回 10
 
 ---
 
-## 八、环境速查
+## 八、早期测试环境（MIDI）
 - Python: `C:\Users\11651\AppData\Local\Programs\Python\Python313\python.exe`
 - 声卡: Midiplus USB Audio / ROUTIST R2(多虚拟路由 PLAYBACK 1-6 等)
 - loopMIDI 端口: `loopMIDI Port`(主) + `MackieFB`(回读,现未用)
@@ -305,6 +302,8 @@ transport、完全不管音量 → 新歌 100% 炸响、手机音量条弹回 10
 ---
 
 ## 九、阶段一整合:K歌播放器托管 + 自动曲库 + 移除投屏(2026-07-13)
+
+> 此处的设备编号和自动入库仅对应首版。现在按名称解析 WASAPI 设备，使用「管理 → 扫描导入」手动入库，在「直播 → 绿幕歌词」切换窗口。
 
 pc-service 升级为电脑端 K歌中枢(总体方案见根 `KARAOKE_SYSTEM.md`)。
 
@@ -1334,3 +1333,11 @@ setAppMediaVolToNative "appMediaVol_" / setParameters_VolumeAdjusterEvent`,再�
 - 切回 MIDI 后暂停发送翻转音符，要求在电脑确认归位，防止按闭麦误开通道。等待状态跨重启保留，远程归位不能绕过。保存 VST3 时保留原 MIDI 映射，重复点选已确认场景或归位也会回传状态。
 - 在插件 1.0.1 中修复乐曲重载时旧映射短暂占用造成的连接丢失。电脑端拒绝跨宿主或跨通道版本的旧指令，接管遗弃的互斥体时使未完成的写入失效。网页断线后取消高亮，跨模式不再误认回执。安卓端切换电脑时先清除上一台的连接状态。
 - 审计后使用隔离宿主和 Steinberg Validator 验证新构建，未覆盖运行中的 1.0.0。验证器通过 2,148 项，电脑端通过 101 项，播放器通过 19 项，另通过网页 Node 回归、Android 11 项单元测试及调试包构建。未在手机安装调试包。
+
+## Windows 场控与单屏看板（2026-12-14）
+
+- 控制台在「管理」右侧新增「场控」。点击「打开个人主页」才启动本机专用 WebView2。用自己的直播账号登录，开播后点头像进房。控制台、悬浮球和看板分开管理，开启「置顶」后球和面板能在看板上方操作。退出全屏可继续收消息，关闭网页结束会话。
+- 预览通过 DWM 取直播伴侣的合成画面，贴顶居中，高度最多占屏幕的 3/5。静音网页默认「仅收互动」，从已有推送读取消息，不依赖 OCR、浮窗或直播伴侣日志。预览失效不会让控制台丢失网页会话。
+- 左栏评论、点赞和关注从底部向上排，标题右侧显示在线人数。按会话内观众标识关联送礼和点歌，先评论后送礼也能补标。抖音表情使用网页目录和本机缩略图缓存，系统 emoji 单独绘制，灯牌裁掉多余的背景留白。
+- 右栏按连击组去重后，从顶部向下追加。相邻同账号同款同价、单价低于 9 抖币、间隔不超过 3 秒的礼物合并件数。右侧显示**该行总价**。单价优先取推送，缺失时按 ID 和名称核对本机目录。同名礼物可有不同 ID，不能仅凭名称定价。控制台累计新增件数。
+- 通过[离线回归](pc-service/dy_view/README.md#验证与更新)核对重连和清空、匿名身份隔离、补图、计数、合并边界及窄栏布局。两组小心心回放分别为 ×1、×2，对应 1 和 2 抖币。测试无需在直播间发言或送礼。使用方法和独立模式退出行为见[单屏看播](README.md#单屏看播windows可独立运行)。

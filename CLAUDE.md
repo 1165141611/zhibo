@@ -7,6 +7,7 @@
 
 三个正式子项目,详见 [README.md](README.md)。一句话:
 - `live-remote/` = PC 遥控服务(Python/FastAPI)和可贴边停靠的 Windows 主窗口。托盘负责唤出、收起、设置和退出。
+  主窗口依次为「直播」「管理」「场控」。改抖音看播或单屏看板前先读[Windows 场控](#windows-场控)和[只读看播技术说明](live-remote/pc-service/dy_view/README.md)。
   PC 界面与试听窗复用 `pc-service/desktop_theme.py`、`desktop_slider.py` 和 `desktop_dpi.py`。Tk 图像按解释器和 DPI 缓存，只在创建它的界面线程访问。托盘通过 `_ui_post` 调出菜单。
   [`studio-bridge/`](live-remote/studio-bridge/README.md) 是可选的原生 C++ VST3 桥接插件。插件音频线程只做直通，宿主控制和回读在界面线程执行。
 - `LiveRemote/` = 安卓遥控 App(Kotlin),开发中。**双模式**(2026-10-11):电脑直播(遥控 pc-service)/ 手机直播
@@ -23,6 +24,7 @@
 
 1. **改代码 → 同步更新文档**。改了任何子项目的代码,必须在同一次改动里更新对应文档,保持一致:
    - `live-remote/` → 更新 `live-remote/README.md` 和/或 `live-remote/DEV_LOG.md`。
+   - 场控的网页宿主、消息协议或表情缓存变动 → 同步 `live-remote/pc-service/dy_view/README.md`。
    - `karaoke-player/` → 更新 `karaoke-player/README.md`(尤其"代码结构""关键技术决策""TODO")。
    - `LiveRemote/` → 更新 `LiveRemote/README.md`。
    - 影响到整体结构/新增子项目/跨项目约定 → 更新根 `README.md` 和本 `CLAUDE.md`。
@@ -37,8 +39,8 @@
 
 ## 三、共享环境(本机事实)
 
-- **Python**:用 `C:\Users\11651\AppData\Local\Programs\Python\Python313\python.exe`。
-  PATH 里的 `python` 是 Microsoft Store 占位版,**不能用**。
+- **Python**:本机服务用 `C:\Users\11651\AppData\Local\Programs\Python\Python313\python.exe`。
+  用 `python -c "import sys; print(sys.executable)"` 核对当前解释器。PATH 中另有 WindowsApps 占位项。
 - **adb**:`D:\scrcpy-win64-v3.3.1\adb.exe`(随 scrcpy 附带)。安卓手机常连在 `192.168.1.6:5555`。
 - **声卡**:ROUTIST R2(虚拟路由多通道)+ Studio One。
   - 本机伴奏默认走 `PLAYBACK 1/2 (ROUTIST R2)`。托盘设置可指定完整输出名，播放进程在 WASAPI 中解析，禁止固定索引回退。
@@ -67,8 +69,7 @@
   直接返回明文文件,不需要 ekey/QMCv2 解密**——`SongFileType.FLAC`=明文原唱、`lyric.get_lyric(qrc=True)`=
   已解密逐字 QRC XML。**伴奏不取 QQ 的 `SpecialSongFileType.ACCOM`**:实测它对 **Live/特殊版常返回另一版原唱**
   (仍带人声、非伴奏),不可靠;QQ音乐 本就"不带真伴奏",故统一**保留高质量 FLAC 原唱 + Demucs 人声分离出伴奏**
-  (2026-07-28 改;`config.QQ_ORIGINAL_QUALITY` 无损优先)。产出与全民K歌四件套一致但**减 `.note`**(QQ音乐 无音高数据→
-  无音准线)。**入库前剥掉 QRC 的信息行**
+  (2026-07-28 改;`config.QQ_ORIGINAL_QUALITY` 无损优先)。产出与全民K歌四件套一致，`.note` 为空文件（无音高数据、无音准线）。**入库前剥掉 QRC 的信息行**
   (歌名行 `[0,dur]歌名 (Live版) - 歌手`,首句起点被它顶到 0ms 害开头标题卡不显;+ **前奏/尾奏成块的"角色:人名"式
   制作署名** `词:/曲:/音乐总监/指挥:/吉他:/混音:…`,否则会被当歌词唱出。`_strip_qq_meta`/`_looks_like_credit` 任意位置删,
   历史入库用 `qqmusic_import.py --clean-lyrics` 修)。编排见 `pc-service/qqmusic_import.py`,
@@ -81,6 +82,29 @@
 - 改了有运行时行为的代码,尽量实际跑一遍观察效果(启动服务/播放器、发指令、看输出),别只靠"看着对"。
 - 音频类改动:用无声 headless 测试查数值(RMS/主频/连续性/时钟),再让作者试听。
 - GUI 类改动:后台启动进程 + 读日志确认没崩,再让作者看窗口。
+
+### Windows 场控
+
+代码路径相对 `live-remote/pc-service/`。控制台的「场控」给主播看本机预览和互动。「管理 → 礼物配置」编辑绿幕上给观众看的静态菜单，也能刷新共用的本机礼物目录。
+
+| 排查项 | 入口和约定 |
+|---|---|
+| 页面和会话 | `desktop_panel.py` 创建 `mate_stage.StageControl`。「打开个人主页」才启动工作线程和独立 WebView2。登录自己的账号，开播后刷新、点头像。等到「已连接」才能打开看板。切页、收成球、Esc 关看板继续接收。关闭网页、返回个人主页或切房会清空记录。 |
+| 接收与身份 | `dy_view/RoomWindow.cs` 校验顶层直播页，`dy_view/receive.js` 和 `dy_view/vendor/douyin.js` 解析网页已有推送。`mate_dy_view.HostMessages` 处理本地管道消息，`mate_dy_events.DyEvents` 将字符串用户 ID 转成会话内标识。按同一标识关联送礼和点歌，缺 ID 不按昵称猜。只读展示，不自动回复、加歌或经遥控 WS 广播。 |
+| 合并和计数 | `DyEvents._gift_delta` 先去除重复的连击累计量。`mate_monitor.record_event` 再合并同栏相邻、同一账号、间隔 ≤ 3 秒的点赞或同款同价且单价 < 9 抖币的礼物。礼物计数累加新增件数。点赞、关注和补图都不算评论。 |
+| 价格和在线人数 | `DyEvents._gift_details` 优先读推送 `gift.diamondCount`，缺失时按 ID 和名称查本机目录正价。右侧显示该行件数 × 单价，未知留空。左栏标题用实时在线人数，断线清空，零人和未知分开。 |
+| 预览和绘制 | `mate_source.py` 定位未最小化的直播伴侣，`mate_thumbnail.py` 通过 DWM 显示预览。网页默认「仅收互动」。`StageControl._poll` 在 Tk 线程消费队列，`mate_feed.py` 按行绘制，`mate_palette.py` 和 `mate_art.py` 负责表情匹配和图片缓存。工作线程不要直接操作 Tk。 |
+
+在 `live-remote/pc-service/` 跑离线回归，无需登录、开播或送礼。
+
+```powershell
+python -X utf8 -m unittest discover -s tests -p "test_mate_*.py"
+node --test tests/test_dy_view.cjs
+```
+
+手动验收按[电脑端使用说明](live-remote/README.md#单屏看播windows可独立运行)检查场控页和看播窗口的按钮同步、Esc 后继续接收和重开看板。`mate_monitor.py --dy` 独立模式按 Esc 会一并退出看播窗口。
+WebView2 只用专属登录配置，勿把 Cookie、原始消息帧、观众资料或带签名的链接写进仓库或测试样例。
+重启服务会中断遥控、播放器和试听并丢失互动记录。`server.py --open-stage` 只展开场控页，`--resume-paused MID MS` 只恢复曲库歌曲和毫秒位置并保持暂停，均不自动进房。
 
 ## 五、当前进展与下一步
 
@@ -101,21 +125,19 @@
   电脑缓存和各手机的候选、勾选及改名草稿按来源隔离，保留至重新扫描该来源或关闭窗口。试听准备与入库共用 `_import_io_lock`，清单保存由 `library._save_manifest` 串行执行。
   扫描窗口使用 `ttk.Notebook` 组织双页签。「全民 K 歌 · 带音准」读取电脑或手机缓存。
   「QQ 音乐 · 无音准」支持扫码登录、在线搜索、试听和勾选，**确认入库时才**
-  下载 FLAC 原唱 + 逐字歌词、ffmpeg 转 PCM、**Demucs 分离出伴奏**、写四件套(减 note)。见上『三·QQ音乐 导入』
+  下载 FLAC 原唱 + 逐字歌词、ffmpeg 转 PCM、**Demucs 分离出伴奏**、写四件套（空 `.note`）。见上『三·QQ音乐 导入』
   与 `qqmusic_import.py`。去重复用 `library.manifest()`;凭据/暂存在 `config.QQ_CRED_PATH/QQ_STAGING_DIR`。
   **礼物菜单(2026-08-05)**:绿幕左侧竖排"礼物→权益"引导条(抖音礼物图标 + 自定义文字,如 🎈点歌/🍰插队)。
   `gifts.py` 抓抖音 `webcast/gift/list?aid=1128`(匿名可取)→ 缓存目录 + 按需下图标(`config.GIFT_*`)。主窗口
   「管理 → 礼物配置」可选礼物、填文字和排序，经 `gifts` 管道指令同步播放器。使用 `gifts_toggle` 或 `G` 切换显隐，鼠标可拖动礼物条。
   「管理 → 绿幕样式」可调礼物、歌单和歌词的 12 项样式。服务保存样式，出厂默认值由 `green_screen_style.py` 共享，恢复默认需再次确认。
   播放器回报歌单和礼物条的显隐与位置，服务存入 `state_cache.json`。歌单可在播放器内竖直拖动，歌词锚定底部。
-- **LiveRemote**:安卓原生 App(Compose,演唱/队列/遥控三页签),遥控页含声卡场景 + 窗口开关
-  (Studio One / 悬浮绿幕(原"K歌歌词",2026-08-06 改名)/ 音准线显隐);**QQ音乐 已从遥控页单列控制区移除,改由常驻悬浮球(现含遥控页,
-  三页签通吃)统一承载**;点歌抽屉支持搜索 + 触底分页;**演唱页音准块高亮对齐 PC(2026-07-15):
+- **LiveRemote**:安卓原生 App（Compose）。电脑直播模式下，在演唱页切换声卡场景，遥控页提供 MIDI 归位或 VST3 状态和五个开关（Studio One、滚动歌单、悬浮绿幕、音准线、礼物菜单）。
+  QQ 音乐悬浮球覆盖演唱、队列和遥控页。演唱和队列均可打开点歌抽屉，支持搜索和触底分页。**演唱页音准块高亮对齐 PC(2026-07-15):
   白底=未唱、`clipRect` 裁青=已唱,"唱过染色没唱是白"**;演唱↔BGM 联动(开唱暂停 QQ音乐、
   停唱缓冲 2s 恢复,BGM 悬浮面板有联动总开关,走服务端有方向的 `bgm play/pause` 幂等指令)。
   **按钮按压手感**统一在 `Common.kt` 的 `noRippleClick`:弹性缩放(按下 0.96/松手回弹 spring)+ 淡高亮 +
   轻触感三层叠加,缩放的 `graphicsLayer` 前置到链最外层包住整枚按钮(含底色)。
-  **窗口开关区加"礼物菜单 显示/隐藏"**(`gifts_toggle`,`giftsVisible` 随 state 广播;2026-08-05)。
   **注意:改了手机端功能需重新 `assembleDebug` + adb 装机才生效**。
   **手机直播模式(2026-10-11)**:首启选模式(`cfg.mode`);`RemoteViewModel` 是薄门面,按模式持有 `backend/RemoteBackend`
   (原逻辑)或 `backend/LocalBackend`(本机引擎 + 本地队列,语义镜像 pc-service)。曲库同步 `sync/SyncManager` 走
@@ -123,36 +145,35 @@
   `<外部私有目录>/library/<mid>/`(卸载即清空;~17 GB 不压缩)。引擎 `audio/`:Kotlin 移植 audiotsm WSOLA(JVM 单测对照
   `tools/gen_wsola_vectors.py` 生成的向量)+ mmap 两轨 + AudioTrack 生产者线程;**引擎不申请/不响应音频焦点**——
   手机模式 BGM 联动走**媒体会话直控**(`bgm/BgmMediaControl`,需「通知使用权」,`BgmSessionListener` 是权限锚点)——**QQ音乐 不理会音频焦点
-  LOSS_TRANSIENT**(真机实测),焦点只作辅助;`BgmFocusLinker` 开唱 pause、停唱 2 s 后仅恢复我们暂停过的;焦点丢失回调故意忽略,别"修复"。
+  LOSS_TRANSIENT**(真机实测),焦点只作辅助。`BgmFocusLinker` 只恢复联动暂停的音乐，无分应用音量时停唱后等 2 秒再恢复。焦点丢失回调故意忽略。
   **BGM 音量走 vivo 分应用音量**(`bgm/BgmAppVolume`:公开 API `AudioManager.setParameters("appMediaVol_<pkg>=0..15")`,读回解析
   `Settings.System.app_individual_mediavol_saved_string`,直接写该字串无效),开唱 0.7 s 渐降→暂停、停唱立即播放并 2 s 渐入;仅 vivo 可用。
   真机自测 `audio/EngineSelfTest`(adb intent)。观众看不到歌词是已知取舍。**手机模式点歌次数独立从 0 计,不与 PC 同步**。
   **DBS 二代声卡红外遥控(2026-10-19)**:`ir/IrBlaster` + `assets/ir_codes.json`(NEC 扩展,地址按发送顺序 0B 0F,32 键命令字节全录,
-  用 QUNDA 解码仪取码:电路 6121=NEC,数据码末位是重复计数);手机模式遥控页=五组红外面板,演唱页=原音/唱歌(互斥选中)/闪避/静音。
+  用 QUNDA 解码仪取码:电路 6121=NEC,数据码末位是重复计数);手机模式下有红外发射器才展示遥控页和演唱页红外快捷行（原音/唱歌互斥、闪避、静音）。
   vivo 吞 Debug 日志,发射日志用 Log.i。
 - **karaoke-player**:已从单曲 Demo 演进为多曲直播字幕源。**KTV 双行错开歌词(经典 KTV 双色描边:未唱白底黑边/
   已唱蓝底白边+黑 keyline)+ 压扁音准线**、
   竖屏 3:4 窗、绿幕抠图、实时升降调、原唱/伴奏、`Q` 字体循环、`P` 音准线显隐、**`O`+`Ctrl+↑↓` 顶端滚动歌单**、
   手机音量键同步(感知曲线)。热键/IPC/缓存详见 [karaoke-player/README.md](karaoke-player/README.md)。
-  **2026-07-15 四项**:①歌名/歌手显示采用入库保存值(`meta.json` 清洗+改名后),非 QRC 原文;
-  ②未演唱态(载入待唱、从未开唱)绿幕只出纯绿、不画歌词/音准线,开唱即恢复(`_ever_played` 标志);
+  **播放器显示**:①歌名/歌手显示采用入库保存值(`meta.json` 清洗+改名后),非 QRC 原文;
+  ②未演唱态（载入待唱）隐藏歌词、音准线和标题卡（`_ever_played` 标志），滚动歌单和礼物菜单仍按各自开关绘制。
   ③窗口桌面位置记忆(拖动记住,显隐/服务重启后恢复到关闭时位置;`_saved_pos` + STATE `win_x/win_y` +
   pc-service `state_cache.json`,拉起时 `pos x y` 下发);④歌词+圆点换**经典 KTV 双色描边**(未唱白底黑边/
   已唱蓝底白边,外圈黑 keyline 保绿幕边界;`_outlined` 分层描边 `OW_BLACK=6/OW_WHITE=4`),圆点倒计时改**逐个消失
   + 开唱前空一拍**(slot=lead/(n+1));顶端滚动歌单也统一成未唱歌词款(白底黑描边,名间隔减半);⑤音准线
   加粗描边看齐歌词、**起唱竖线改音高游标**(白亮点+光晕,y 随音符上下滑动、无音符落底);⑥**开头标题卡**
-  (开唱前几秒居中显 歌名/原唱/演唱:主播名,渐隐后出歌词+音准线;演唱者来自主窗口「管理 → 演唱者」中的 `performer`,缓存+IPC 下发)。
+  (开唱后前奏中居中显 歌名/原唱/演唱:主播名,渐隐后出歌词+音准线;演唱者来自主窗口「管理 → 演唱者」中的 `performer`,缓存+IPC 下发)。
   **手机版接入(2026-07-26)**:新增 `mobile_convert.py`——手机全民K歌三件套(hex-QRC / hex-`.oke` /
   QMCv1 加密 `.tkm`)→ PC 四件套(伴奏/原唱按 note 中置能量自动判);`assets.load_notes` 已能直接解 `.oke`。
   **QQ音乐 源(2026-07-26)**:`assets._qrc_decrypt`/`library._qrc_meta` 新增**明文 QRC XML 分支**
   (识别 `<?xml`/`<QrcInfos`/`LyricContent=` 直接返回)——QQ音乐 歌词经 API 已解密成明文,直接落盘 `.qrc`
   即可读;QQ音乐 歌无音高,写**空 `.note`**(`load_notes` 返回空→不显音准线)。导入编排在 pc-service 侧。
   **礼物菜单(2026-08-05;08-06 去底板)**:绿幕左侧竖排礼物引导条,`G` 键显隐、鼠标单独拖动(命中检测 vs
-  拖整窗)、尺寸/描边粗细/间距/描边颜色可调(配置窗)。每个礼物预合成卡片(图标+自定义文字),**无底板,各自描一圈边**(取内容剪影填描边色、
+  拖整窗)、尺寸/描边粗细/间距/描边颜色可调。每个礼物预合成卡片(图标+自定义文字),**无底板,各自描一圈边**(取内容剪影填描边色、
   8 向偏移画一圈,等价歌词黑 keyline;彩色半透明礼物 PNG/白字裸贴绿会留绿边,emoji 走剪影也能描边),
   描边色**不透明**(opaque 绿幕干净,淡化靠选浅灰);`_build_gift_pix` 缓存、`paintEvent` 只 blit;内容/显隐/位置/
-  样式经 IPC(`gifts`/`gifts_show`/`gift_pos`/`gift_scale`/`gift_outline`/`gift_gap`/`gift_color`)+ STATE 回读缓存。
-  配置窗(选礼物 + 「样式」面板)在 pc-service 侧。
+  样式经 IPC(`gifts`/`gifts_show`/`gift_pos`/`gift_scale`/`gift_outline`/`gift_gap`/`gift_color`) 下发。服务保存内容和样式，显隐和位置按播放器 `STATE` 回读更新。
   **做 K歌 大功能前先读根 [KARAOKE_SYSTEM.md](KARAOKE_SYSTEM.md)。**
 
 > 更细的历史与踩坑记录在各子项目 README 及 `live-remote/DEV_LOG.md`。

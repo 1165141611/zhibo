@@ -4,34 +4,32 @@
 - **电脑直播**(原有):局域网连 PC 中枢(pc-service),给**主播本人**看卡拉OK逐字字幕+音准线、
   点歌管队列、切声卡场景、控 QQ音乐 背景音乐。人可以离开电脑。
 - **手机直播**(2026-10-11 新增):**本机播放伴奏**(AUX 进声卡,另一台手机开抖音推流),曲库先从电脑同步到本机,
-  之后可离线独立点歌/播放;歌词+音准线由本机引擎时钟驱动;BGM 联动用本机 QQ音乐(音频焦点)。见下「手机直播模式」。
+  之后可离线独立点歌、播放。歌词和音准线跟随本机引擎时钟，背景音乐联动以本机媒体会话为主、音频焦点为辅。
 
 > 属于 `zhibo` 直播项目子项目。总览见 [../README.md](../README.md);跨项目规则见 [../CLAUDE.md](../CLAUDE.md)。
 > 整合大方案见根 [`../KARAOKE_SYSTEM.md`](../KARAOKE_SYSTEM.md);配套 PC 端在 [`../live-remote/`](../live-remote/)。
 
-## 方案(2026-07-13 定稿,据高保真原型)
+## 页面与操作
 
-**原生 Kotlin + Jetpack Compose 全屏 App**,底部 TabBar **三页签**:
+两种模式都有「演唱」和「队列」。电脑直播始终有「遥控」，手机直播仅在设备有红外发射器时显示「遥控」。
 
-1. **演唱**(默认):卡拉OK逐字字幕 + 音准线(Compose Canvas)+ 控制条(声卡快切/步进步退/升降调/音源)。
-2. **队列**(含点歌):演唱中卡片(切下一首)+ 点歌按钮(→ 底部选歌抽屉)+ 长按拖动重排的等待队列。
-3. **遥控**(仅电脑直播模式):声卡场景(MIDI 提供长按归位，VST3 显示连接与场景状态，场景切换在演唱页)+ 窗口开关(Studio One / 滚动歌单 /
-   **悬浮绿幕**(=K歌播放器窗,2026-08-06 由"K歌歌词"改名)/ 音准线 / 礼物菜单)。(原"自动切镜运镜"区已随 OBS 链路于 2026-07-23 移除。)
-   QQ音乐 背景音乐**不再单列控制区**,改由常驻悬浮球统一承载(见下),避免同页两处重复。
-- 全局:可拖动的**悬浮 QQ音乐迷你控制台**(现三页签**含遥控页**均常驻)、连接状态点/重连横幅、设置页(填电脑 IP)。
+1. **演唱**是默认页，显示逐字歌词、音准线，可升降调、切换伴奏和原唱、前后跳 5 秒。电脑直播可切换五个声卡场景。手机直播支持红外时显示原音、唱歌、闪避和静音四个快捷键。
+2. **队列**可点歌、长按拖动重排等待歌曲、播放下一首或结束本首。
+3. **遥控**在电脑直播时提供 MIDI 长按归位或 VST3 连接与场景状态，以及 Studio One、滚动歌单、悬浮绿幕、音准线和礼物菜单的显隐开关。手机直播时这里是 DBS 二代声卡的红外面板。
+
+各页都有可拖动的 **BGM 悬浮球**，点开可控制背景音乐和演唱联动。打开设置、同步页或点歌抽屉时暂时隐藏。
+
+**「礼物菜单」**控制绿幕上给观众看的礼物引导条。查看实际收礼、评论、在线人数和送礼观众点歌，请在 Windows「直播遥控 → 场控」打开[单屏看板](../live-remote/README.md#单屏看播windows可独立运行)。场控记录仅在电脑本机处理，不同步到安卓 App，也不会自动加入点歌队列。
 
 演唱页可直接打开点歌抽屉，关闭后留在原页。连点加歌时可用空格组合歌名和歌手关键词，列表会在键盘上方保留可滚动区域。
 电脑模式仅在 WebSocket 接受点歌请求后提示已发送，手机模式在本地入队后提示已加入。等待队列按可视范围渲染，拖动期间预览顺序，松手才提交。清空需确认，当前歌曲继续保留。
 
-WebSocket 客户端连 pc-service(`ws://<电脑IP>:8765/ws`),曲库走 `GET /library`。协议见
-[`../live-remote/README.md`](../live-remote/README.md#k歌-api手机点歌控制--阶段-2已接入)。
+电脑直播时，WebSocket 客户端连接 `ws://<电脑IP>:8765/ws`，曲库走 `GET /library`。详见[电脑端 K 歌 API](../live-remote/README.md#karaoke-api)。
 
 **设计规范(开发基准):** [`UI_SPEC.md`](UI_SPEC.md)(配色/字体/圆角/组件/交互/字段映射)。
 原型与说明:`../UI design/App prototype development plan/`。最初 brief:[`UI_DESIGN.md`](UI_DESIGN.md)(历史留存)。
 
-> **⚠️ 方案已从"悬浮壳 + WebView"转为全屏原生 Compose**。旧的 `OverlayService`(悬浮 WebView 叠在
-> 手机版 WeSing 上)对应的是"手机跑 K歌"的老路线;新架构下 K歌伴奏/歌词由 PC karaoke-player 出,
-> 手机只当主播的控制+看词屏,故改全屏原生。scrcpy 就绪门槛等旧逻辑一并移除。
+> 早期安卓端用 `OverlayService` 把 WebView 叠在手机版 WeSing 上。现在两种模式都使用全屏原生 Compose，无需 scrcpy 投屏。
 
 ## 手机直播模式(2026-10-11)
 
@@ -40,7 +38,7 @@ WebSocket 客户端连 pc-service(`ws://<电脑IP>:8765/ws`),曲库走 `GET /lib
 
 **架构(后端抽象)**:UI 不变,`RemoteViewModel` 变薄门面,按模式持有一个 `backend/KaraokeBackend`:
 - `RemoteBackend` = 原 ViewModel 主体原样搬入(WS/归约/乐观锁/全部指令),PC 专有指令(场景/窗口/BGM 传输/连接)不进接口,
-  门面用 `as? RemoteBackend` 转发;手机模式下相应 UI 隐藏(遥控页签、演唱页声卡行、断线横幅、BGM 面板的上下首/音量)。
+  门面用 `as? RemoteBackend` 转发。手机模式隐藏电脑连接横幅和电脑端控制，按本机硬件、媒体会话及权限显示相应操作。
 - `LocalBackend` = `audio/LocalEngine` + `local/LocalLibrary` + 本地队列。**队列语义镜像 pc-service**:点歌空闲时载入暂停不自动开唱、
   ⏭=载入并播、唱完→下一首载入暂停/清空、载歌下发默认调(本地覆盖 `key_<mid>` 优先,否则 PC 清单 `key`)。`connected` 恒 true。
   长按演唱页调式胶囊 = 把当前调存为这首默认调。
@@ -85,10 +83,10 @@ Toast 层已挪到 `MainActivity` 根 Box 最后绘制,压在设置/同步/抽�
 - `BgmMediaControl`:按 `MUSIC_PACKAGES`(QQ音乐 优先,网易云/酷狗/酷我备选,否则任一有播放态的会话)挑 `MediaController`,
   提供有方向 `pauseIfPlaying/play/pause/next/prev` + 歌名/播放态回读(`registerCallback`),状态经 `LocalBackend.setBgmSession` 进 `AppState`
   (`bgmSession/bgmGranted/bgmPlaying/bgmTitle/bgmArtist`),悬浮面板因此能显示"小行迹 - 赵雷"并有上/下一首。
-- `BgmFocusLinker`:开唱 → 申请 `AUDIOFOCUS_GAIN_TRANSIENT`(辅助,对守规矩的播放器仍有效)+ `pauseIfPlaying()` 记"是我们暂停的";
-  停唱 2 s 后 → 释放焦点 + 仅当是我们暂停的才 `play()`;缓冲内再开唱取消恢复;手动操作悬浮球 `userTookOver()` 忘掉记账。
+- `BgmFocusLinker` 开唱时申请 `AUDIOFOCUS_GAIN_TRANSIENT` 辅助暂停，并通过 `pauseIfPlaying()` 记录是否由联动暂停。
+  停唱后只恢复由联动暂停的音乐。支持分应用音量时立刻渐入，否则等待 2 秒再恢复。手动切换播放或暂停时 `userTookOver()` 取消当次恢复。
   焦点丢失回调故意忽略。ViewModel 的 `interlockBgm` 边沿检测两模式共用,PHONE 分支转给 linker。
-- 真机验证:开唱 QQ音乐 立即 PAUSED,停唱约 2 s 后 PLAYING,缓冲内再开唱不恢复、再停唱才恢复;QQ音乐 本来没播则全程不动它。
+- 无音量渐变时的真机验证结果为开唱后 QQ 音乐立即暂停，停唱约 2 秒后恢复，缓冲内再开唱会取消恢复。QQ 音乐原本暂停时不会自动播放。
 - **BGM 音量(vivo 分应用音量,`BgmAppVolume`,2026-10-11 逆向)**:Android 标准 API 无按 App 调音量,但 vivo 系统音量面板
   (`SystemUIPlugin` 的 `VivoVolumeDialogImpl`)就是用**公开 API** `AudioManager.setParameters("appMediaVol_<包名>=<0..15>")` 下发的,
   由 `vivo-media.jar` 的 `VivoAudioVolumePolicy.setMediaVolumeForApp` 接收并持久化到 `Settings.System.app_individual_mediavol_saved_string`
@@ -111,7 +109,7 @@ logcat 看 `wall/pos/drift/lat/hop`(通过:|drift|<30 ms、无欠载、ended 一
 
 | 路径 | 作用 |
 |---|---|
-| `ui/theme/` | 设计系统:`Color.kt`(青#45D6FF 等 token)、`Type.kt`、`Theme.kt`。 |
+| `ui/theme/` | `Color.kt` 定义配色，`Theme.kt` 定义深色主题和字号。 |
 | `net/RemoteClient.kt` | OkHttp WebSocket 客户端:连 `/ws`、解析 `state` JSON、自动重连;HTTP `GET /library`。 |
 | `model/Models.kt` | 数据模型:`Mode`/`AppState`/`Song` 等;`LyricsJson.kt` 卡拉OK JSON 解析(远端/本地共用)。 |
 | `RemoteViewModel.kt` | 薄门面:按模式持有后端、聚合 state/library/lyrics/toast、转发指令;演唱↔BGM 联动边沿检测(两模式共用)。 |
@@ -121,7 +119,7 @@ logcat 看 `wall/pos/drift/lat/hop`(通过:|drift|<30 ms、无欠载、ended 一
 | `sync/SyncManager.kt` | 曲库增量同步(Range 续传、进度/速度)。 |
 | `ir/IrBlaster.kt` | DBS 声卡红外遥控:读 `assets/ir_codes.json`,NEC 扩展帧生成 + `ConsumerIrManager.transmit`。 |
 | `bgm/` | 手机模式 BGM 联动:`BgmSessionListener`(通知使用权锚点)、`BgmMediaControl`(媒体会话直控 QQ音乐)、`BgmAppVolume`(vivo 分应用音量 setParameters + 回读/渐变/兜底)、`BgmFocusLinker`(开唱渐降暂停/停唱恢复渐升编排 + 辅助焦点)。 |
-| `MainActivity.kt` | Compose 入口:模式门控、页签脚手架(手机模式无遥控页)、连接横幅、设置/同步页、悬浮 BGM、亮屏、Toast、自测 intent。 |
+| `MainActivity.kt` | Compose 入口，按 `hasRemoteTab` 控制遥控页，管理模式选择、连接横幅、设置和同步页、悬浮 BGM、亮屏、Toast、自测 intent。 |
 | `ui/screens/` | `SingScreen` / `QueueScreen` / `RemoteScreen` + `PickerSheet`;`ModeSelectScreen`、`SettingsScreen`(模式切换)、`SyncScreen`。 |
 | `ui/components/IrKeys.kt` | 红外键按钮(三态:未录码/选中/按下闪烁)+ `rememberIrFlash`。 |
 | `ui/components/` | `KaraokeStage`(音准线+逐字歌词 Canvas)、`Playhead`(`rememberPlayhead` 驯化版 / `rememberEnginePlayhead` 引擎直读版 + `SmoothProgressBar`)、`BgmFab`(`compact` 手机模式)、通用卡片/胶囊/按钮。 |
@@ -163,9 +161,9 @@ logcat 看 `wall/pos/drift/lat/hop`(通过:|drift|<30 ms、无欠载、ended 一
 >   从 VST3 切回 MIDI 后，先在电脑设置页核对映射并确认「静音记录归位」。等待确认时手机禁用场景切换和归位。切换电脑或断开连接会清空上一台的声卡状态。
 >   VST3 就绪后，遥控页根据 `studio_muted` 显示已开启的通道或“四路已闭麦”。四个布尔值依次对应聊天、湿唱、干唱、喇叭，`true` 表示静音。
 >   同时开启多路时，演唱页标注“多开”，不高亮预设，仍可点选单个场景。旧版未提供完整四路数据时沿用 `scene`。
-> - **乐观更新防闪动**:`RemoteViewModel` 对 调/音源/进度/播放/伴奏音量 设了 `*LockUntil` 抑制窗(1.2s),
+> - **乐观更新防闪动**。电脑模式的 `RemoteBackend` 对调式、音源、进度、播放和伴奏音量设置 `*LockUntil` 抑制窗(1.2s)，
 >   期间忽略服务端对该字段的回推,等播放器把新值上报再放行;配合演唱页 `AnimatedContent` 让调号平滑过渡显示 `+1`。
-> - **音量键 → 伴奏音量**:唱歌时(已连接且有当前曲)`MainActivity.onKeyDown` 拦截音量键——先正常调手机
+> - **电脑直播的音量键**。已连接且有当前曲时，`MainActivity.onKeyDown` 拦截音量键，先正常调手机
 >   媒体音量(弹系统音量条),再把百分比经 `kvol` 同步给播放器(伴奏音量 = 手机媒体音量百分比);开唱换歌
 >   时也会同步一次。空闲/未连接时音量键保持系统默认行为。
 >   **例外——连接首帧方向反转(2026-07-13)**:刚连上/重连后第一帧 state,以后端 `k_vol`(服务端有跨重启
@@ -185,20 +183,20 @@ logcat 看 `wall/pos/drift/lat/hop`(通过:|drift|<30 ms、无欠载、ended 一
 > - **点歌抽屉触底分页(2026-07-14)**:`PickerSheet` 的 `LazyColumn` 只喂过滤结果的前 `visible` 条
 >   (每批 `PICKER_PAGE=60`),`derivedStateOf` 监听"最后可见项进入倒数 6 条"→ 追加一批;追加后若仍在
 >   底部附近,`shown.size` 变化会让 effect 重跑继续追加,直到离开底部或全部显示(不会卡在"差几条不加载")。
->   搜索词一变(`remember(query)`)自动重置回首批;末尾有"上滑加载更多 · x/y"提示行。大曲库首开面板/
+>   搜索关键词变化时，`remember(terms)` 会重置回首批，末尾有"上滑加载更多 · x/y"提示行。大曲库首开面板/
 >   清空搜索不再整表 diff+测量掉帧。
 > - **悬浮球位置持久化(2026-07-13)**:`BgmFab` 把球位置按**归一化比例**存 SharedPreferences
 >   (`cfg` 的 `fab_rx/fab_ry`),拖动结束写盘;启动时在 remember 初始化块**同步读回**(prefs 早被
 >   ViewModel 加载,内存命中)→ 首帧渲染前位置已就绪,启动即上次位置、不跳动。展开面板跟随球位置弹出。
 >   球底左右**两枚对称状态点**:右下=BGM 播放状态(绿=播放中/灰=未播放),左下=**演唱联动**状态
 >   (绿=已开启/灰=关闭),不展开面板一眼可辨两态。
-> - **演唱↔BGM 联动 v2(2026-07-14)**:`RemoteViewModel.interlockBgm`——开唱自动暂停 QQ音乐,停唱
+> - **电脑直播的演唱与 BGM 联动**（2026-07-14）。`RemoteViewModel.interlockBgm` 在开唱时自动暂停 QQ 音乐，停唱
 >   **延迟 2s**(`bgmResumeJob` 协程,期间又开唱/手动操作即取消)再自动恢复(仅恢复联动暂停过的)。
 >   全程发**有方向且幂等**的 `{"cmd":"bgm","action":"pause"/"play"}`(服务端已在目标状态则不动)——
 >   不再用无方向 `playpause`,本地 `bgmPlaying` 过期也打不反方向(旧版"手动暂停 BGM 后自动化失灵"即此)。
 >   **联动总开关**在 BGM 悬浮面板底部("演唱联动" Switch),存 `cfg` 的 `bgm_auto_follow`(默认开);
 >   关闭即取消待办恢复+清记账,完全不介入。手动 `bgmToggle` 只取消当次待办,下个演唱周期照常联动。
-> - **返回键(2026-07-13)**:`App` 里统一 `BackHandler`——设置页/点歌抽屉开着时第一优先关浮层;
+> - **返回键**。由 `App` 的 `BackHandler` 依次处理同步页、设置页和点歌抽屉，优先关闭浮层。
 >   否则两次返回才退出(第一次弹"再按一次退出程序",2s 内再按 `finish()`),防误触退到桌面。
 > - **演唱页无歌态(2026-07-13)**:`hasSong=false`(队列唱完/空闲)时**不整页替换**——布局保持,声卡快切
 >   与悬浮 BGM 照常可用;演唱相关控件(播放/步进/升降调/音源/进度)置灰禁用(`alpha 0.4` +
@@ -211,18 +209,18 @@ logcat 看 `wall/pos/drift/lat/hop`(通过:|drift|<30 ms、无欠载、ended 一
 ## 构建/运行
 
 1. Android Studio 打开本目录,Gradle 同步(首次较慢,走镜像 + 下 Compose 依赖)。
-2. 命令行:`./gradlew assembleDebug`;装机 `./gradlew installDebug`(手机常连 `192.168.1.6:5555`)。
-3. 先启动 PC 端服务(见 `../live-remote/README.md`),记下 `http://<电脑IP>:8765`。
-4. App 设置页填电脑 IP → 连接。手机和电脑须**同一 WiFi**。
+2. 在本目录用 JDK 21 运行 `./gradlew :app:assembleDebug` 构建。连接调试设备后可用 `./gradlew :app:installDebug` 安装。
+3. 需要遥控或同步曲库时，[启动电脑端服务](../live-remote/README.md#4-运行)，让两台设备处于互通的局域网。在电脑「管理」页查看 IP，默认端口为 8765。
+4. 首次启动选择直播模式。点演唱页右上角状态点打开设置，填写电脑 IP。
+   - **电脑直播**点「连接」，之后启动会尝试重连已保存的地址。
+   - **手机直播**点「同步曲库 →」再点「开始同步」。同步完成后可离线使用，日常播放无需启动电脑服务。
 
-## 现状 / TODO
+## 实现与验证记录
 
 - **已落地(2026-07-13)**:据原型用 Compose 实现三页签 + WS 客户端,`assembleDebug` 通过出 APK。
   三页签 + 队列长按拖拽 + 点歌抽屉 + 遥控 + 悬浮 QQ音乐 + 演唱↔BGM 联动 + 设置全实现;
   **演唱页卡拉OK数据已打通**(切歌时拉 `GET /song/{mid}/karaoke` → `KaraokeStage` 渲染逐字高亮 + 音准块 + KTV 圆点)。
-- **命令行构建**:先 `$env:JAVA_HOME='D:\Android Studio\jbr'`(JDK21),再 `./gradlew.bat :app:assembleDebug`。
-- **待联调**:装机连真实 pc-service 跑一遍(WS 状态/进度插值/切歌卡拉OK/拖拽重排/悬浮球);逐字与音准的
-  视觉细节按主播反馈微调。详见 [`../KARAOKE_SYSTEM.md`](../KARAOKE_SYSTEM.md) 路线图第③④步。
+- **电脑模式回归项目**包括 WebSocket 状态、播放进度插值、切歌后的歌词和音准、队列拖动重排及 BGM 悬浮球。详见 [整合方案](../KARAOKE_SYSTEM.md)。
 - **手机直播模式(2026-10-11,真机 vivo V2408A / Android 16 全部验证通过)**:引擎自测(−2 调/原调/+7 调、切轨、seek、暂停恢复,
   作者 AUX 试听音质 OK,每 1024 帧渲染 2–3 ms);PC 模式回归(连接/点歌/播停/调/seek/原唱/BGM 联动);模式切换双向;
   同步 140 首 13.2 GB 约 7 分钟(26–37 MB/s),取消→续传正确;本地点歌/队列/⏭/空队列清台/默认调(本地覆盖 +2 与 PC 清单 −2)/长按存调/
