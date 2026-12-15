@@ -6,6 +6,7 @@ import logging
 from queue import Empty, SimpleQueue
 import threading
 import tkinter as tk
+import traceback
 
 
 _LOG = logging.getLogger(__name__)
@@ -68,8 +69,10 @@ def _collect(inbox, commands, stop, protection=None):
         from mate_dy_view import listen
         listen("", emit, inbox.put, board_stop=stop, commands=commands)
     except Exception as exc:
-        _LOG.warning("场控窗口运行失败：%s，系统错误码 %s", type(exc).__name__,
-                     getattr(exc, "winerror", None) or getattr(exc, "errno", None) or "-")
+        # 异常参数可能含网页地址或消息内容，只保留类型、错误码和调用位置。
+        _LOG.warning("场控窗口运行失败：%s，系统错误码 %s\n%s", type(exc).__name__,
+                     getattr(exc, "winerror", None) or getattr(exc, "errno", None) or "-",
+                     "".join(traceback.format_tb(exc.__traceback__)).rstrip())
         inbox.put("init_error")
     finally:
         # 原生窗口的 X 也会让 listen 返回。此时命令线程可能仍在等待队列。

@@ -525,11 +525,14 @@ class StageFlow(unittest.TestCase):
             second.close.assert_called_once_with()
 
     def test_init_failure_does_not_leave_running_state(self):
-        with patch("mate_dy_view.listen", side_effect=RuntimeError("offline")):
-            with self.assertLogs("mate_stage", level="WARNING"):
+        with patch("mate_dy_view.listen", side_effect=RuntimeError("private-payload")):
+            with self.assertLogs("mate_stage", level="WARNING") as logs:
                 self.control.action("open")
                 self.control._worker.join(2)
                 self.control._poll()
+            self.assertIn("RuntimeError", logs.output[0])
+            self.assertIn("_collect", logs.output[0])
+            self.assertNotIn("private-payload", logs.output[0])
             self.assertEqual(self.control.phase, "error")
             self.assertIsNone(self.control._worker)
 

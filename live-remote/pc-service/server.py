@@ -31,6 +31,15 @@ from functools import cache
 from ipaddress import IPv4Address, IPv4Network
 from math import isfinite
 
+import service_log
+from service_log import LOG
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+_session = None
+if __name__ == "__main__":
+    _session = service_log.ServiceLog(BASE_DIR)
+    _session.install()
+
 warnings.filterwarnings("ignore")  # 屏蔽 pycaw 对未接入设备的无害 COMError 警告
 
 import comtypes
@@ -57,8 +66,8 @@ try:
     from comtypes._post_coinit.unknwn import _compointer_base as _ct_ptr_base
     _ct_ptr_base.__del__ = lambda self: None
     print("[COM] 已禁用 comtypes GC Release(防悬空 COM 指针闪退)")
-except Exception as _e:      # comtypes 版本升级找不到该私有类时不拦启动,仅提示
-    print(f"[COM] 禁用 comtypes GC Release 失败(继续运行,注意崩溃风险): {_e}")
+except Exception:      # comtypes 版本升级找不到该私有类时不拦启动,仅提示
+    LOG.exception("[COM] 禁用 comtypes GC Release 失败，继续运行")
 
 import audio_settings
 from audio_settings import current_settings
@@ -80,9 +89,6 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import JSONResponse
 
 import config
-
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-
 
 # ── Tk 对象回收：工具窗打开时暂缓循环 GC ──────────────────────────
 # 生产窗口共用一个 GUI 线程。循环 GC 仍可能由服务里的其他线程触发，导致 Tk 对象在非创建线程
@@ -142,6 +148,7 @@ def _ui_thread_main():
     enable_desktop_dpi_awareness()
     _lower_thread_priority()   # 开窗尖峰不抢播放器音频(见 DEV_LOG 二十四)
     _ui_root = app_icon.create_tk_root()
+    _ui_root.report_callback_exception = service_log.tk_exception
     _ui_root.withdraw()                     # 根本身永不显示,只做所有窗口的宿主
     import desktop_theme
     desktop_theme.install(_ui_root)
@@ -156,13 +163,15 @@ def _ui_thread_main():
         else:
             try:
                 fn()
-            except Exception as e:
-                print("[UI] 窗口任务异常:", e)
+            except Exception:
+                LOG.exception("[UI] 窗口任务异常")
         _ui_root.after(15, _drain)
 
     _ui_root.after(0, _drain)
     try:
         _ui_root.mainloop()
+        if not _quitting.is_set():
+            LOG.warning("[UI] 界面事件循环意外结束")
     finally:
         _ui_root = None
         _ui_thread_id = None
@@ -209,8 +218,8 @@ def _tk_win_close_guard(root, on_closed):
         done["v"] = True
         try:
             on_closed()
-        except Exception as ex:
-            print("[UI] 关窗善后异常:", ex)
+        except Exception:
+            LOG.exception("[UI] 关窗善后异常")
         if _ui_root is not None:
             _ui_root.after_idle(_finish_window_gc)
         else:
@@ -224,8 +233,8 @@ def _prewarm_qqmusic():
     不再让扫描窗在 Tk 线程上同步等这一串导入(那正是"打开扫描窗要卡好几秒"的主因)。"""
     try:
         import qqmusic_import  # noqa: F401
-    except Exception as e:
-        print("[QQ] 预热导入失败(打开 QQ 页签时再试):", e)
+    except Exception:
+        LOG.exception("[QQ] 预热导入失败，打开 QQ 页签时再试")
 
 
 def _tk_window_thread(fn):
@@ -244,18 +253,6 @@ def _tk_window_thread(fn):
             _tk_gc_exit()
     return _runner
 STATIC_DIR = os.path.join(BASE_DIR, "static")
-
-# pythonw(无窗口)下 sys.stdout/stderr 为 None,print 和 uvicorn 日志会报错导致后台线程起不来。
-# 重定向到日志文件,既不报错,出问题也能查 server.log。
-if sys.stdout is None or sys.stderr is None:
-    try:
-        _logf = open(os.path.join(BASE_DIR, "server.log"), "a", encoding="utf-8")
-        if sys.stdout is None:
-            sys.stdout = _logf
-        if sys.stderr is None:
-            sys.stderr = _logf
-    except Exception:
-        pass
 
 # ── 全局状态(推给手机)──────────────────────────────────
 STATE = {
@@ -436,8 +433,8 @@ def _save_persist():
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False)
             os.replace(tmp, PERSIST_PATH)
-    except Exception as e:
-        print(f"[PERSIST] 写入失败: {e}")
+    except Exception:
+        LOG.exception("[PERSIST] 写入失败")
 
 
 def _restore_persist():
@@ -447,7 +444,10 @@ def _restore_persist():
     try:
         with open(PERSIST_PATH, encoding="utf-8") as f:
             data = json.load(f)
+    except FileNotFoundError:
+        return
     except Exception:
+        LOG.exception("[PERSIST] 缓存读取失败，使用默认设置")
         return
     if not isinstance(data, dict):
         return
@@ -601,8 +601,8 @@ def _pycaw_call(fn, *args):
     """把一个 pycaw 操作调度到专用 MTA 线程执行并等结果。异常/超时返回 None,绝不让 COM 崩主进程。"""
     try:
         return _pycaw_exec.submit(fn, *args).result(timeout=8)
-    except Exception as e:
-        print(f"[VOL] pycaw 调用异常: {e}")
+    except Exception:
+        LOG.exception("[VOL] pycaw 调用异常")
         return None
 
 
@@ -673,8 +673,8 @@ def _resolve_qq_sessions():
     try:
         # 只在本轮枚举中复用归属结果，避免 Windows 将退出进程的 PID 分给其他应用。
         return qq_audio.session_volumes(_qq_route, cache(_is_qq_pid))
-    except Exception as e:
-        print(f"[VOL] 枚举播放设备失败: {e}")
+    except Exception:
+        LOG.exception("[VOL] 枚举播放设备失败")
         return []
 
 
@@ -904,6 +904,8 @@ _now_mid = None         # 正在唱的 mid(None=空闲)
 async def _capture_loop():
     global _loop
     _loop = asyncio.get_running_loop()
+    if _session:
+        _loop.set_exception_handler(service_log.async_exception)
     if current_settings().studio_mode == "vst3":
         _poll_bridge()
 
@@ -911,6 +913,7 @@ async def _capture_loop():
 @app.on_event("shutdown")
 async def _release_bridge():
     global _loop, _bridge_timer, _bridge_snapshot
+    LOG.info("[WS] 遥控服务正在关闭")
     _loop = None
     if _bridge_timer is not None:
         _bridge_timer.cancel()
@@ -919,23 +922,34 @@ async def _release_bridge():
     _bridge.close()
 
 
+def _start_child(name, args, *, cancelled=None, **options):
+    # 强制 UTF-8。诊断只读 stderr，stdout 留给播放器和媒体会话的协议。
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    if _session:
+        env["PYTHONFAULTHANDLER"] = "1"
+    proc = subprocess.Popen(
+        args, stderr=subprocess.PIPE if _session else subprocess.DEVNULL,
+        text=True, encoding="utf-8", errors="replace", env=env, **options)
+    if _session:
+        service_log.watch_child(proc, name, lambda: _quitting.is_set() or (cancelled and cancelled.is_set()))
+    return proc
+
+
 def start_smtc_reader():
     """启动 winrt 子进程,后台线程读它的 stdout(歌名/进度),更新状态并推给手机。"""
     def worker():
         global _smtc_proc
         helper = os.path.join(BASE_DIR, "smtc_helper.py")
-        _env = dict(os.environ, PYTHONIOENCODING="utf-8")   # 子进程 std 流强制 UTF-8(BGM 中文歌名)
-        while True:
+        while not _quitting.is_set():
             try:
-                _smtc_proc = subprocess.Popen(
-                    [sys.executable, helper],
+                _smtc_proc = _start_child(
+                    "SMTC", [sys.executable, helper],
                     stdin=subprocess.PIPE,   # 父进程经 stdin 下发有方向的传输控制(_smtc_send)
-                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
                     creationflags=0x08000000,  # CREATE_NO_WINDOW
-                    text=True, encoding="utf-8", errors="replace", env=_env,
                 )
-            except Exception as e:
-                print(f"[BGM] 启动 winrt 子进程失败: {e}")
+            except Exception:
+                LOG.exception("[BGM] 启动 winrt 子进程失败")
                 return
             for line in _smtc_proc.stdout:
                 line = line.strip()
@@ -978,9 +992,11 @@ def start_smtc_reader():
                     _reassert_bgm_vol()   # 自动切歌 → 抢回用户音量(不然新歌 100% 炸响)
             # 子进程退出了,稍等重启(time 用模块级导入;函数内**绝不能** import time,
             # 否则 time 变函数局部名,上面 time.monotonic() 会 UnboundLocalError 崩掉读取线程)
-            time.sleep(2)
+            if not _quitting.is_set():
+                LOG.warning("[SMTC] 输出管道关闭，2 秒后重启")
+                _quitting.wait(2)
 
-    threading.Thread(target=worker, daemon=True).start()
+    threading.Thread(target=worker, daemon=True, name="smtc-reader").start()
 
 
 def _broadcast():
@@ -1248,8 +1264,8 @@ async def _receive_commands(ws):
         raw = await ws.receive_text()
         try:
             _handle_cmd(json.loads(raw))
-        except Exception as e:
-            print(f"[WS] 处理指令出错: {e}  raw={raw!r}")
+        except Exception:
+            service_log.private_exception("[WS] 处理指令出错")
         # receive_text 在已有缓冲数据时可能不会让出循环，给状态发送任务一次运行机会。
         await asyncio.sleep(0)
 
@@ -1338,7 +1354,11 @@ def get_lan_ip():
 
 def run_server():
     import uvicorn
-    uvicorn.run(app, host=config.HOST, port=config.PORT, log_level="warning")
+    LOG.info("[WS] 正在启动遥控服务 端口=%d", config.PORT)
+    uvicorn.run(app, host=config.HOST, port=config.PORT, log_level="warning",
+                log_config=None, access_log=False)
+    if not _quitting.is_set():
+        LOG.warning("[WS] 遥控服务线程意外结束")
 
 
 # 绿幕样式控制:STATE 键 → 播放器 IPC 命令名(字体大小命令名是 *_font,其余同名)
@@ -1481,7 +1501,7 @@ def _player_reader(proc):
                     k_advance_paused()
                 _threadsafe_broadcast()
     except Exception:
-        pass
+        LOG.exception("[PLAYER] 读取播放器管道失败")
     finally:
         if proc is _player_proc:
             # 进程异常退出可能没有最后一帧暂停状态，场控也要结束演唱保护。
@@ -1490,7 +1510,7 @@ def _player_reader(proc):
 
 def _report_audio_error(message):
     global _last_import_mid
-    print(f"[PLAYER] {message}")
+    LOG.error("[PLAYER] %s", message)
     if _tray_icon is not None:
         _last_import_mid = None
         try:
@@ -1504,14 +1524,10 @@ def start_player(*, show_on_start=False):
     global _player_proc
     send = _player_write if show_on_start else _player_send
     try:
-        # PYTHONIOENCODING=utf-8:强制子进程 std 流用 UTF-8(否则 Windows 默认 GBK,STATE/VIS 中文歌名
-        # 会让下面 encoding="utf-8" 的读取在第一行就 UnicodeDecodeError 崩掉读取线程 → 管道写满 → 播放器
-        # GUI 卡死无响应)。errors="replace":父进程侧再加一层兜底,任何杂字节也绝不崩读取循环。
-        _env = dict(os.environ, PYTHONIOENCODING="utf-8")
         output = current_settings().player
         device_args = ["--auto-output"] if output is None else [f"--output-name={output}"]
-        _player_proc = subprocess.Popen(
-            [config.PLAYER_PYTHON, config.PLAYER_PATH,
+        _player_proc = _start_child(
+            "PLAYER", [config.PLAYER_PYTHON, config.PLAYER_PATH,
              *device_args, "--library-dir", config.KARAOKE_LIBRARY_DIR,
              "--res-dir", config.WESING_RES_DIR,
              "--hidden", "--paused", "--no-smtc"],
@@ -1519,11 +1535,10 @@ def start_player(*, show_on_start=False):
             # 开工具窗(前台加成 + 建控件 CPU 尖峰)不再挤到它的 Python 音频回调/GIL 持有线程
             # (优先级反转是"开窗瞬间伴奏咯噔"的根因,见 DEV_LOG 二十四)
             creationflags=0x08000000 | 0x00008000,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, encoding="utf-8", errors="replace", bufsize=1, env=_env,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=1,
         )
         _set_player_flags(player_visible=False, k_playing=False)
-        threading.Thread(target=_player_reader, args=(_player_proc,), daemon=True).start()
+        threading.Thread(target=_player_reader, args=(_player_proc,), daemon=True, name="player-reader").start()
         # 把持久缓存里的演唱音量、音准线显隐、歌词字体、顶端歌单下发过去(重启继承播放器默认值)
         send("vol " + str(int(STATE.get("k_vol", 100))))
         send("pitch " + ("1" if STATE.get("pitch_visible", True) else "0"))
@@ -1546,8 +1561,8 @@ def start_player(*, show_on_start=False):
         # 礼物图标缺缓存会下载，让它独立补齐，以免拖慢服务就绪或冷启打开歌词。
         _gift_delivery_exec.submit(_push_gifts, STATE["gifts"])
         print("[PLAYER] 已拉起 K歌播放器" + ("(显示歌词)" if show_on_start else "(隐藏)"))
-    except Exception as e:
-        print(f"[PLAYER] 启动失败: {e}")
+    except Exception:
+        LOG.exception("[PLAYER] 启动失败")
 
 
 def _set_player_flags(**updates):
@@ -1593,8 +1608,8 @@ def _toggle_studio_visible():
     want = not STATE.get("studio_visible", True)
     try:
         changed = (studio_win.show if want else studio_win.hide)()
-    except Exception as exc:
-        print(f"[STUDIO] 切换窗口失败：{exc}")
+    except Exception:
+        LOG.exception("[STUDIO] 切换窗口失败")
         return STATE["studio_visible"]
     if changed:
         STATE["studio_visible"] = want
@@ -1668,8 +1683,8 @@ def _refresh_desktop_remote_url():
     def refresh():
         try:
             ip = get_lan_ip()
-        except Exception as exc:
-            print(f"[UI] 刷新局域网遥控地址失败：{exc}")
+        except Exception:
+            LOG.exception("[UI] 刷新局域网遥控地址失败")
             ip = None
         _ui_post(lambda: _update_desktop_remote_url(ip))
 
@@ -1779,8 +1794,8 @@ def _on_lib_import(mid, meta, count):
         msg = f"《{name}》已入库,曲库现有 {count} 首。点此可改名"
     try:
         _tray_icon.notify(msg, "K歌曲库 · 导入成功")
-    except Exception as e:
-        print(f"[LIB] 入库通知失败: {e}")
+    except Exception:
+        LOG.exception("[LIB] 入库通知失败")
 
 
 def _text_dialog(container, title, subtitle, icon, fields, save):
@@ -1864,8 +1879,8 @@ def _push_gifts(items):
         return
     try:
         resolved = gifts.resolve(items)
-    except Exception as e:
-        print(f"[GIFTS] 解析失败: {e}")
+    except Exception:
+        LOG.exception("[GIFTS] 解析失败")
         return
     payload = "gifts " + json.dumps(resolved, ensure_ascii=False)
     with _gift_delivery_lock:
@@ -1971,8 +1986,8 @@ def _open_rename_dialog(mid):
             root.resizable(False, False)
             _build_edit_form(root, mid, on_saved=None)
             _tk_win_close_guard(root, on_closed=lambda: None)
-        except Exception as ex:
-            print(f"[LIB] 改名对话框失败: {ex}")
+        except Exception:
+            LOG.exception("[LIB] 改名对话框失败")
 
     _ui_post(_dlg)
 
@@ -2006,8 +2021,8 @@ def _open_performer_dialog():
 
             _text_dialog(root, "演唱者", "名称将显示在歌曲开头的绿幕标题卡上", "mic",
                          [("主播名", STATE.get("performer", "八门官上"))], save)
-        except Exception as ex:
-            print(f"[PERF] 演唱者对话框失败: {ex}")
+        except Exception:
+            LOG.exception("[PERF] 演唱者对话框失败")
             if root is not None:
                 _safe_destroy(root)
 
@@ -2095,28 +2110,30 @@ def _open_pair_dialog(parent, on_connected):
 
 
 _preview_proc = None
+_preview_cancel = threading.Event()
 
 
 def _preview(cand):
     """扫描窗口「试听」:子进程拉起 preview_play.py 播该曲伴奏(独立的试听设备和音量)
     + 带进度条的歌词窗(空格暂停、←→ 步进、Esc 退出)。再次试听先关闭上一首。
     cand['src_root']/'mid' 指向已转换好的四件套(手机=暂存目录,PC=WeSing 缓存)。"""
-    global _preview_proc
+    global _preview_proc, _preview_cancel
     if _preview_proc is not None and _preview_proc.poll() is None:
         try:
+            _preview_cancel.set()  # 主动切换试听时的非零退出码不算崩溃。
             _preview_proc.terminate()
         except Exception:
-            pass
+            LOG.exception("[SCAN] 结束上一次试听失败")
     try:
         settings = current_settings()
-        _preview_proc = subprocess.Popen(
-            [config.PLAYER_PYTHON, config.PREVIEW_PLAY_PATH, cand["src_root"], cand["mid"],
+        _preview_cancel = threading.Event()
+        _preview_proc = _start_child(
+            "PREVIEW", [config.PLAYER_PYTHON, config.PREVIEW_PLAY_PATH, cand["src_root"], cand["mid"],
              "--volume", str(settings.preview_volume / 100), f"--output-name={settings.preview}"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            creationflags=0x08000000,       # CREATE_NO_WINDOW(抑制控制台;Tk 预览窗照常显示)
-            env=dict(os.environ, PYTHONIOENCODING="utf-8"))
-    except Exception as e:
-        print("[SCAN] 试听启动失败:", e)
+            cancelled=_preview_cancel, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            creationflags=0x08000000)       # CREATE_NO_WINDOW(抑制控制台;Tk 预览窗照常显示)
+    except Exception:
+        LOG.exception("[SCAN] 试听启动失败")
         raise
 
 
@@ -2128,6 +2145,7 @@ def _window_background(work):
         try:
             pending.set_result(work())
         except Exception as exc:
+            service_log.private_exception("[UI] 窗口后台任务失败")
             pending.set_exception(exc)
 
     threading.Thread(target=_run, daemon=True).start()
@@ -2277,7 +2295,7 @@ def _open_scan_window():
                         library.import_candidate(song, title, artist)
                         completed.add(song["mid"])
                     except Exception as exc:
-                        print(f"[SCAN] 入库失败 {song['mid']} {exc}")
+                        service_log.private_exception("[SCAN] 入库失败")
                         failures.append(str(exc))
                 if completed:
                     _on_lib_change()
@@ -2673,8 +2691,8 @@ def _open_library_browser(selftest=False):
 
                 root.after(600, _auto)
                 root.mainloop()
-        except Exception as exc:
-            print(f"[LIB] 曲库管理窗失败: {exc}")
+        except Exception:
+            LOG.exception("[LIB] 曲库管理窗失败")
             if not selftest:
                 try:
                     root.destroy()
@@ -2698,9 +2716,9 @@ def _player_write(cmd):
     try:
         proc.stdin.write(cmd + "\n")
         proc.stdin.flush()
-    except (OSError, ValueError) as e:
-        if cmd == "toggle":
-            print(f"[PLAYER] 发送显隐指令失败: {e}")
+    except (OSError, ValueError):
+        if not _quitting.is_set():
+            LOG.exception("[PLAYER] 写入播放器管道失败")
 
 
 def _player_send(cmd):
@@ -3156,10 +3174,10 @@ def _open_gift_window(selftest=False):
                     refresh_btn.configure(state="normal")
                     try:
                         _reload_cat(pending.result())
-                    except Exception as ex:
+                    except Exception:
                         _filter()
                         count.configure(text="未能载入目录")
-                        print(f"[GIFT] 载入目录失败：{ex}")
+                        LOG.exception("[GIFT] 载入目录失败")
                 if icon_job is not None and icon_job[1].done():
                     gid, pending = icon_job
                     icon_job = None
@@ -3262,8 +3280,8 @@ def _open_gift_window(selftest=False):
                     root.after(300, root.destroy)
                 root.after(600, _auto)
                 root.mainloop()
-        except Exception as ex:
-            print(f"[GIFT] 礼物配置窗失败: {ex}")
+        except Exception:
+            LOG.exception("[GIFT] 礼物配置窗失败")
             if not selftest:
                 try:
                     root.destroy()
@@ -3440,8 +3458,8 @@ def _open_style_window(selftest=False):
                           (STATE.get("lyric_pt"), STATE.get("setlist_margin")), flush=True)
                     root.after(300, root.destroy)
                 root.after(600, _auto); root.mainloop()
-        except Exception as ex:
-            print("[STYLE] 样式窗失败: %s" % ex)
+        except Exception:
+            LOG.exception("[STYLE] 样式窗失败")
             if not selftest:
                 try:
                     root.destroy()
@@ -3520,8 +3538,22 @@ def _finish_audio_before_exit():
     if _fading:
         try:
             _pycaw_exec.submit(lambda: None).result(timeout=config.FADE_SECONDS + 5)
-        except (TimeoutError, RuntimeError) as exc:
-            print(f"[VOL] 等待渐变结束失败 {exc!r}")
+        except (TimeoutError, RuntimeError):
+            LOG.exception("[VOL] 等待渐变结束失败")
+
+
+def _windows_close_request(wparam, flags):
+    LOG.info("[系统] Windows 请求结束会话 WM_QUERYENDSESSION flags=0x%08X", flags & 0xffffffff)
+    return 1  # 与 Windows 默认窗口过程一致。收到请求不代表最终会退出。
+
+
+def _windows_close_result(confirmed, flags):
+    if not confirmed:
+        LOG.info("[系统] Windows 已取消结束会话")
+    elif _session:
+        reason = "注销" if flags & 0x80000000 else "关闭应用" if flags & 1 else "结束会话"
+        _session.finish(f"Windows 确认{reason} WM_ENDSESSION flags=0x{flags & 0xffffffff:08X}")
+    return 0
 
 
 def run_tray(url, *, open_stage=False):
@@ -3531,14 +3563,18 @@ def run_tray(url, *, open_stage=False):
     image = app_icon.tray_image()
 
     def _really_quit(icon):
+        LOG.info("[TRAY] 用户确认退出，正在收尾")
         _finish_audio_before_exit()
-        icon.stop()
+        # icon.stop() 可让主线程先于此处返回，先完成子进程清理并记下退出原因。
         for p in (_smtc_proc, _player_proc, _preview_proc):
             try:
                 if p is not None:
                     p.terminate()
             except Exception:
-                pass
+                LOG.exception("[TRAY] 结束子进程失败")
+        if _session:
+            _session.finish("用户确认托盘退出")
+        icon.stop()
         os._exit(0)
 
     quit_confirm_lock = threading.Lock()
@@ -3570,8 +3606,8 @@ def run_tray(url, *, open_stage=False):
                         _really_quit(icon)
                     finally:
                         _import_io_lock.release()
-            except Exception as e:
-                print(f"[TRAY] 退出确认失败：{e}")
+            except Exception:
+                LOG.exception("[TRAY] 退出确认失败")
             finally:
                 quit_confirm_lock.release()
 
@@ -3653,6 +3689,8 @@ def run_tray(url, *, open_stage=False):
 
     _tray_icon._message_handlers[WM_TRAY_REFRESH] = _on_tray_refresh
     _tray_icon._message_handlers[0x400 + 11] = _on_tray_notify   # WM_NOTIFY(pystray 托盘回调)
+    _tray_icon._message_handlers[win32con.WM_QUERYENDSESSION] = _windows_close_request
+    _tray_icon._message_handlers[win32con.WM_ENDSESSION] = _windows_close_result
 
     def _tray_setup(icon):
         global _tray_hwnd
@@ -3693,6 +3731,7 @@ def main():
     if not options.headless:
         app_icon.set_taskbar_identity()
     if _port_in_use(config.PORT):
+        LOG.warning("无法绑定端口 %d，跳过启动", config.PORT)
         try:
             ctypes.windll.user32.MessageBoxW(
                 0,
@@ -3700,8 +3739,13 @@ def main():
                 "在托盘里运行了。\n\n请先在右下角托盘图标上右键→退出,再启动这一个。",
                 "直播遥控", 0x40)
         except Exception:
-            pass
-        return
+            LOG.exception("无法显示端口占用提示")
+        return f"端口 {config.PORT} 已占用或不可用"
+
+    if _session:
+        _session.track(psutil.Process().create_time())
+    LOG.info("运行模式=%s 展开场控=%s 恢复暂停=%s", "无托盘" if options.headless else "托盘",
+             options.open_stage, bool(options.resume_paused))
 
     _restore_persist()   # 先恢复上次的场景/静音记录/演唱音量,再起各子系统
     _start_studio()
@@ -3737,29 +3781,29 @@ def main():
         # 服务器仍跑后台线程(与正常路径一致,避免主线程 uvicorn 与 COM/pycaw 冲突段错误),
         # 主线程仅阻塞等待(替代托盘)。供无界面/自动化测试。
         print("[headless] 无托盘模式,服务后台线程运行(Ctrl+C 退出)", flush=True)
-        threading.Thread(target=run_server, daemon=True).start()
-        try:
-            threading.Event().wait()
-        except KeyboardInterrupt:
-            pass
-        return
+        threading.Thread(target=run_server, daemon=True, name="uvicorn").start()
+        threading.Event().wait()
+        return "无托盘模式结束"
 
-    # 脱离控制台:关掉黑窗口不会杀掉服务(托盘继续挂着,只能从托盘退出)。
-    # banner 已打印可见;之后的输出转入 server.log。
+    # 启动信息已同时显示和写入日志。脱离控制台后继续使用同一个日志处理器。
     try:
-        sys.stdout.flush()
-        sys.stderr.flush()
-        _logf = open(os.path.join(BASE_DIR, "server.log"), "a", encoding="utf-8")
-        sys.stdout = _logf
-        sys.stderr = _logf
+        if _session:
+            _session.detach_console()
         ctypes.windll.kernel32.FreeConsole()
     except Exception:
-        pass
+        LOG.exception("脱离控制台失败")
 
     # 服务跑在后台线程,托盘跑主线程。winrt 已移到子进程,pystray+pycaw 同为 STA,安全。
-    threading.Thread(target=run_server, daemon=True).start()
+    threading.Thread(target=run_server, daemon=True, name="uvicorn").start()
     run_tray(url, open_stage=options.open_stage)
+    return "托盘消息循环意外结束"
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        _session.finish(main())
+    except KeyboardInterrupt:
+        _session.finish("键盘中断 Ctrl+C")
+    except SystemExit as exc:
+        _session.finish(f"命令行参数或程序请求退出 SystemExit={exc.code}")
+        raise

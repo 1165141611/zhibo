@@ -2,8 +2,11 @@
 __pycache__/
 *.pyc
 *.log
+pc-service/server.log.*
+pc-service/server.running.json
 pc-service/state_cache.json
 # 抖音礼物目录缓存 + 下载的图标 PNG(gifts.py 可再生)
 pc-service/gift_cache/
 pc-service/.mate-venv/
 pc-service/.mate-webview/
+pc-service/.shortcut-icons/
