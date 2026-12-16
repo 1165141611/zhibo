@@ -1,9 +1,121 @@
-"""把按时间从旧到新排列的互动栏识别结果转为增量事件。"""
+"""看板互动记录与浮窗识别结果的增量处理。"""
 
 import re
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass
 from difflib import SequenceMatcher
+from queue import Empty
+from time import monotonic
+
+
+def event_batch(inbox):
+    """按原顺序消费，约每 5 毫秒或最多 512 项把控制权交回 Tk。"""
+    deadline = monotonic() + .005
+    for i in range(512):
+        try:
+            item = inbox.get_nowait()
+        except Empty:
+            break
+        yield item
+        if i % 16 == 15 and monotonic() >= deadline:
+            break
+
+
+class BoardRefresh:
+    """低频互动直接画。连刷时合并相邻批次，空闲轮询送出最后一帧。"""
+
+    def __init__(self):
+        self._next = 0
+        self._pending = False
+
+    def due(self, changes, *, force=False):
+        if not force and not changes and not self._pending:
+            return False
+        now = monotonic()
+        if not force and changes and (changes > 1 or self._pending) and now < self._next:
+            self._pending = True
+            return False
+        self._pending = False
+        self._next = now + .050
+        return True
+
+
+class DyRows(deque):
+    """每栏只索引仍在本栏的抖音礼物或待补标评论。管理员评论在两栏独立淘汰。"""
+
+    def __init__(self, rows=(), maxlen=80):
+        super().__init__(maxlen=maxlen)
+        self.by_viewer = {}
+        self.extend(rows)
+
+    def __reduce__(self):
+        # 复制历史时只复制行，按新行重建索引。
+        return type(self), (list(self), self.maxlen)
+
+    def clear(self):
+        self.by_viewer.clear()
+        super().clear()
+
+    def _discard(self, row, end):
+        viewer = row.get("viewer")
+        matches = self.by_viewer.get(viewer)
+        if matches and matches[end] is row:
+            matches.pop(end)
+            if not matches:
+                del self.by_viewer[viewer]
+        return row
+
+    def pop(self):
+        return self._discard(super().pop(), 0)
+
+    def popleft(self):
+        return self._discard(super().popleft(), -1)
+
+    def _track(self, row, left):
+        # 索引与本栏顺序相反，常用的队首新消息在列表尾部追加。
+        if self.maxlen == 0:
+            return
+        if len(self) == self.maxlen:
+            if left:
+                self._discard(self[-1], 0)
+            else:
+                self._discard(self[0], -1)
+        viewer = row.get("viewer")
+        if viewer and row.get("source") == "dy-bot" and (
+                row["kind"] == "gift" or row["kind"] == "comment" and not row.get("both_in_web")):
+            matches = self.by_viewer.setdefault(viewer, [])
+            if left:
+                matches.append(row)
+            else:
+                matches.insert(0, row)
+
+    def appendleft(self, row):
+        self._track(row, True)
+        super().appendleft(row)
+
+    def append(self, row):
+        self._track(row, False)
+        super().append(row)
+
+    def extend(self, rows):
+        for row in rows:
+            self.append(row)
+
+    def extendleft(self, rows):
+        for row in rows:
+            self.appendleft(row)
+
+
+def board_history(*, dy):
+    """仅抖音推送带有可靠的管理员标识。各栏独立淘汰旧行。"""
+    if dy:
+        return {kind: DyRows() for kind in ("comment", "gift", "admin")}
+    return {kind: deque(maxlen=80) for kind in ("comment", "gift")}
+
+
+def comment_rows(events):
+    """两处共用同一条管理员评论，补图和演唱保护只需处理一次。"""
+    return {id(row): row for kind in ("comment", "admin") for row in events.get(kind, ())}.values()
 
 
 @dataclass(frozen=True)

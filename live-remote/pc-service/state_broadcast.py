@@ -12,7 +12,11 @@ class StateBroadcaster:
 
     @staticmethod
     def _encode(state):
-        return json.dumps({"type": "state", **state}, separators=(",", ":"))
+        snapshot = {"type": "state", **state}
+        # 手机只需 song_vote 的控制信息，绿幕的自定义文案和大小留在电脑端。
+        for key in ("vote_scale", "vote_title", "vote_subtitle"):
+            snapshot.pop(key, None)
+        return json.dumps(snapshot, separators=(",", ":"))
 
     def publish(self, state):
         if not self._pending:

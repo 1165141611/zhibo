@@ -21,6 +21,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.liveremote.model.AppState
+import com.example.liveremote.model.VoteAction
 import com.example.liveremote.ui.components.HoldToConfirmButton
 import com.example.liveremote.ui.components.IrKeyButton
 import com.example.liveremote.ui.components.rememberIrFlash
@@ -45,6 +46,7 @@ fun RemoteScreen(
     onPitch: () -> Unit,
     onSetlist: () -> Unit,
     onGifts: () -> Unit,
+    onSongVote: (VoteAction, String) -> Unit,
     onOpenSettings: () -> Unit,
     irGroups: List<com.example.liveremote.ir.IrBlaster.Group> = emptyList(),   // 手机模式:声卡红外键位(分组→行列)
     irEnabled: Set<String> = emptySet(),          // 已配码的键
@@ -93,8 +95,9 @@ fun RemoteScreen(
         return@Column
       }
 
+      // 预留可滚动的底部空间，让最末开关可滚到默认 BGM 悬浮球上方。
       Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())
-          .padding(start = 16.dp, end = 16.dp, bottom = 22.dp)) {
+          .padding(start = 16.dp, end = 16.dp, bottom = if (st.songVote != null) 144.dp else 22.dp)) {
         SectionLabel(if (st.studioMode == "vst3") "声卡场景 · VST3" else "声卡场景", Modifier.padding(bottom = 12.dp))
         when {
             st.studioProblem.isNotBlank() -> Text(st.studioProblem, color = C.Warn, fontSize = F.sub)
@@ -112,6 +115,8 @@ fun RemoteScreen(
                     fontSize = F.sub, modifier = Modifier.fillMaxWidth())
             }
         }
+
+        SongVoteCard(st, onSongVote)
 
         SectionLabel("窗口开关", Modifier.padding(top = 22.dp, bottom = 12.dp))
         Column(
@@ -135,7 +140,7 @@ private fun WindowRow(label: String, on: Boolean, onToggle: () -> Unit, divider:
     ) {
         Text(label, color = C.Text, fontSize = F.body)
         WeightSpacer()
-        ToggleSwitch(on, onToggle)
+        ToggleSwitch(on, onToggle, label)
     }
     if (divider) Box(Modifier.fillMaxWidth().height(1.dp).background(C.Stroke))
 }

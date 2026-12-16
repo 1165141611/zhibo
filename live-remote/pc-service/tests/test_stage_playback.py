@@ -18,7 +18,7 @@ class StagePlaybackTests(unittest.TestCase):
         self.enterContext(patch.dict(server.STATE, k_playing=False, player_visible=False, bgm_playing=True))
         self.enterContext(patch.multiple(
             server, _desktop_panel=None, _ui_post=lambda fn: fn(), _player_proc=self.proc,
-            _now_mid=None, _player_audio_error=False, _threadsafe_broadcast=Mock(),
+            _now_mid=None, _player_audio_error=False, _threadsafe_broadcast=Mock(), _layout_revision=0,
             _report_audio_error=Mock(), _save_persist=Mock(), _player_send=Mock()))
         with patch("desktop_window.DesktopPanelWindow") as panel:
             server._request_desktop_panel()

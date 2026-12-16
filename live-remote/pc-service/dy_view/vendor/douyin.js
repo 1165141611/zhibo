@@ -84,6 +84,7 @@ const User = {
   22: msg('followInfo', FollowInfo),
   23: msg('payGrade', PayGrade),
   24: msg('fansClub', FansClub),
+  32: msg('userAttr', { 2: bool('isAdmin'), 3: bool('isSuperAdmin') }),
 };
 
 const Common = {
@@ -829,6 +830,7 @@ function normalizeUser(raw, area) {
     level: toNum(raw.level),
     gender: toNum(raw.gender),
     verified: Boolean(raw.verified),
+    ...(raw.userAttr?.isAdmin || raw.userAttr?.isSuperAdmin ? { isAdmin: true } : {}),
     payLevel: toNum(grade.level),
     payIcon: [grade.newImIconWithLevel, grade.imIconWithLevel, grade.newLiveIcon,
               grade.liveIcon, grade.icon].map(imageUrl).find(Boolean) || '',

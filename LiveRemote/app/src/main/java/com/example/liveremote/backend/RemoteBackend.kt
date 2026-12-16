@@ -8,6 +8,9 @@ import com.example.liveremote.model.AppState
 import com.example.liveremote.model.Mode
 import com.example.liveremote.model.Song
 import com.example.liveremote.model.SongLyrics
+import com.example.liveremote.model.SongVote
+import com.example.liveremote.model.VoteAction
+import com.example.liveremote.model.canControlVote
 import com.example.liveremote.net.RemoteClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -67,7 +70,7 @@ class RemoteBackend(
     private val client = RemoteClient(
         onState = { j -> reduce(j) },
         onConn = { ok ->
-            clearStudioStatus(connected = ok)
+            clearRemoteStatus(connected = ok)
             if (ok) { volPullPending = true; refreshLibrary() }
         },
     )
@@ -76,14 +79,16 @@ class RemoteBackend(
     override fun stop() { client.disconnect() }
 
     // ───────────────────────── 连接 ─────────────────────────
-    private fun clearStudioStatus(connected: Boolean) {
-        _state.value = _state.value.copy(connected = connected, scene = 0,
+    private fun clearRemoteStatus(connected: Boolean) {
+        val old = _state.value
+        _state.value = old.copy(connected = connected, scene = 0,
+            songVote = old.songVote?.let { SongVote() }, // 断线立即清除旧轮次和令牌，保留禁用的操作区
             studioConnected = null, studioPending = false, studioError = "", studioOpenChannels = null)
     }
 
     fun connect(host: String) {
         prefs.edit().putString("ip", host).apply()
-        clearStudioStatus(connected = false)
+        clearRemoteStatus(connected = false)
         client.connect(host)
     }
 
@@ -142,6 +147,7 @@ class RemoteBackend(
             vocal = if (now() < vocalLockUntil) old.vocal else j.optBoolean("k_vocal", old.vocal),
             kVol = if (now() < volLockUntil) old.kVol else j.optInt("k_vol", old.kVol),
             queue = queue,
+            songVote = j.optJSONObject("song_vote")?.let { SongVote.read(it::opt) },
             studioMode = studioMode,
             studioConnected = studioConnected,
             studioOpenChannels = openChannels,
@@ -323,6 +329,17 @@ class RemoteBackend(
     fun setVolume(v: Int) {
         _state.value = _state.value.copy(bgmVol = v)
         client.send("cmd" to "bgm_vol", "value" to v)
+    }
+
+    fun controlSongVote(action: VoteAction, token: String) {
+        val st = _state.value
+        if (!st.canControlVote(action, token)) {
+            toast(if (st.connected) "点歌榜状态已变化，请重试" else "与电脑断开，操作未发送")
+            return
+        }
+        if (!client.send("cmd" to "song_vote", "action" to action.name.lowercase(), "token" to token)) {
+            toast("点歌榜操作未发送，请检查电脑连接")
+        }
     }
 
     // ───────────────────────── 窗口开关 ─────────────────────────

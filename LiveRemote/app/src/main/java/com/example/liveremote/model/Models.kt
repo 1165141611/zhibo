@@ -29,6 +29,7 @@ data class AppState(
     val kVol: Int = 100,           // 伴奏音量 0-100(手机音量键同步)
     // —— 队列 ——
     val queue: List<Song> = emptyList(),
+    val songVote: SongVote? = null,  // 旧版电脑服务和手机直播模式没有评论点歌榜
     // —— 声卡场景 ——
     val scene: Int = 0,            // 1..5(1聊天/2湿唱/3干唱/4喇叭/5闭麦),0=未知
     val studioMode: String = "midi",

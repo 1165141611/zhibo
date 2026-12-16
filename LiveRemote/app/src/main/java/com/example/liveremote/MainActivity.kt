@@ -219,6 +219,7 @@ private fun App(vm: RemoteViewModel) {
                         onStudio = vm::toggleStudio, onPlayerWin = vm::togglePlayerWindow,
                         onPitch = vm::togglePitch, onSetlist = vm::toggleSetlist,
                         onGifts = vm::toggleGifts,
+                        onSongVote = vm::controlSongVote,
                         onOpenSettings = { showSettings = true },
                         irGroups = vm.ir.groups, irEnabled = vm.ir.keyNames, irMode = irMode, onIr = vm::irSend,
                     )

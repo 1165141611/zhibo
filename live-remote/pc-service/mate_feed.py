@@ -1,8 +1,10 @@
-"""单屏看板互动栏。记录以最新在前保存，屏幕上按从旧到新的顺序排列。"""
+"""单屏看板的评论、管理员评论、点歌榜和礼物。互动记录按从旧到新的顺序排列。"""
 
 from dataclasses import dataclass, field
 from functools import lru_cache
 import re
+from time import monotonic
+import tkinter as tk
 from tkinter import font as tkfont
 from urllib.parse import urlsplit
 
@@ -67,6 +69,23 @@ def _fit(font, text, width):
     return lo
 
 
+class _FeedFont(tkfont.Font):
+    """同一字号和字重的短文本复用 Tk 实测宽度。随看板字体一起释放。"""
+
+    def __init__(self, **options):
+        super().__init__(**options)
+        self._widths = {}
+
+    def measure(self, text, displayof=None):
+        if displayof is not None or len(text) > 32:
+            return super().measure(text, displayof)
+        if text not in self._widths:
+            if len(self._widths) >= 128:
+                self._widths.pop(next(iter(self._widths)))
+            self._widths[text] = super().measure(text)
+        return self._widths[text]
+
+
 @dataclass
 class _Row:
     """同一条消息在队列中的下标会变。画布以消息对象为准，只保留可见区和滑动余量。"""
@@ -98,12 +117,14 @@ class Feed:
         self.art.on_ready = self._ready
         self._closed = False
         self.fonts = {}
-        self._size = None
+        self._sizes = {}
         self._rows = {kind: {} for kind in owner.panels}
         self._headings = {}
         self._shift = dict.fromkeys(owner.panels, 0)
+        self._arrivals = {}
         self._animating = set()
         self._bindings = []
+        self._vote_canvas = self._vote_key = None
         self.last = {}
         for kind, canvas in owner.panels.items():
             def latest(event, key=kind):
@@ -136,6 +157,17 @@ class Feed:
             self._painting.pending.add(url)
         return photo
 
+    def reset_room(self):
+        """独立看板切房不销毁窗口。丢弃上一房间的短文本和各栏行引用。"""
+        for face in self.fonts.values():
+            face._widths.clear()
+        self.last.clear()
+        self._arrivals.clear()
+        for kind, rows in self._rows.items():
+            self.owner.panels[kind].delete("feed")
+            rows.clear()
+            self._shift[kind] = 0
+
     def close(self):
         if self._closed:
             return
@@ -144,6 +176,7 @@ class Feed:
             self.art.on_ready = None
         if self._own_art:
             self.art.close()
+        self._hide_vote()
         for canvas, tag, callback in self._bindings:
             canvas.tag_unbind(tag, "<Button-1>", callback)
         for canvas in self.owner.panels.values():
@@ -160,12 +193,13 @@ class Feed:
     def font(self, size, bold=False):
         key = self.px(size), bold
         if key not in self.fonts:
-            self.fonts[key] = tkfont.Font(root=self.owner.root, family="Microsoft YaHei UI",
-                                          size=-key[0], weight="bold" if bold else "normal")
+            self.fonts[key] = _FeedFont(root=self.owner.root, family="Microsoft YaHei UI",
+                                        size=-key[0], weight="bold" if bold else "normal")
         return self.fonts[key]
 
     def scroll(self, kind, delta):
-        self.owner.offset[kind] = max(0, self.owner.offset[kind] + self.px(85) * (1 if delta > 0 else -1))
+        step = round(85 * self._sizes[kind][2])
+        self.owner.offset[kind] = max(0, self.owner.offset[kind] + (step if delta > 0 else -step))
         self.owner.draw()
 
     def picture(self, c, tag, x, y, photo):
@@ -361,6 +395,25 @@ class Feed:
         connected = kind in self.owner.ready
         c.create_rectangle(0, 0, self.w, top, fill=ui.BG, outline="", tags="heading")
         y = top // 2
+        if kind == "admin":
+            # 中间区域沿用“管”字徽章的颜色，不重复绘制人数和两侧的连接状态。
+            r = self.px(12)
+            x = self.pad + r
+            c.create_oval(x-r, y-r, x+r, y+r, fill="#F53369", outline="", tags="heading")
+            c.create_text(x, y, text="管", font=self.font(15, True), fill="white", tags="heading")
+            title_x = x + r + self.px(8)
+            title = "管理员评论" if self.w >= self.px(180) else "管理员"
+            face = self.font(19, True)
+            c.create_text(title_x, y, text=title, font=face,
+                          fill=ui.TEXT, anchor="w", tags="heading")
+            if self.owner.offset[kind]:
+                action = "回到底部 ↓"
+                if title_x + face.measure(title) + self.px(8) + self.font(13).measure(action) > self.w - self.pad:
+                    action = "↓"
+                c.create_text(self.w - self.pad, y, text=action, font=self.font(13),
+                              fill=ui.ACCENT, anchor="e", tags=("heading", "latest"))
+            c.create_line(self.pad, top - 1, self.w - self.pad, top - 1, fill=ui.LINE, tags="heading")
+            return
         title = "收到礼物" if gift else "互动评论"
         face = self.font(19, True)
         x = self.pad + face.measure(title) + self.px(13)
@@ -395,30 +448,114 @@ class Feed:
                           anchor="w", tags=("heading", "latest"))
         c.create_line(self.pad, top - 1, self.w - self.pad, top - 1, fill=ui.LINE, tags="heading")
 
+    def _hide_vote(self):
+        if self._vote_canvas is not None:
+            self._vote_canvas.destroy()
+            self._vote_canvas = self._vote_key = None
+
+    def _draw_vote(self, vote, width, height):
+        """榜单单独绘制，投票变化不触发评论重排，也不参与评论的滚动动画。"""
+        rows = tuple((r["title"], r["count"]) for r in vote["top"][:5])
+        status = "已截止" if vote["locked"] else "已暂停" if vote["paused"] else "投票中"
+        key = self.w, width, height, self.unit, vote["round"], status, rows
+        if self._vote_key == key:
+            return
+        if self._vote_canvas is None:
+            self._vote_canvas = tk.Canvas(self.owner.panels["admin"], bg=ui.BG, highlightthickness=0)
+        c = self._vote_canvas
+        c.place(x=self.w, y=0, width=width, height=height)
+        c.delete("all")
+        px = self.px
+        pad, end = px(14), width - px(14)
+        top = px(54)
+        c.create_line(0, 0, 0, height, fill=ui.LINE)
+        c.create_line(pad, top - 1, end, top - 1, fill=ui.LINE)
+        face, small = self.font(19, True), self.font(14)
+        label = "点歌 TOP 5"
+        note = f'第 {vote["round"]} 轮 · {status}'
+        room = end - pad - face.measure(label) - px(8)
+        if small.measure(note) > room:
+            note = status
+        stacked = small.measure(note) > room
+        c.create_text(pad, px(14) if stacked else top // 2, anchor="w", text=label, font=face, fill=ui.TEXT)
+        c.create_text(pad if stacked else end, px(41) if stacked else top // 2, anchor="w" if stacked else "e",
+                      text=note, font=small, fill=ui.ACCENT if status == "投票中" else ui.WARN)
+        if not rows:
+            c.create_text(width // 2, (top + height) // 2, text="暂无投票", font=self.font(16), fill=ui.MUTED)
+        step = (height - top) / 5
+        r = px(12)
+        start = pad + 2 * r + px(8)
+        count_face = self.font(16, True)
+        best = max(1, rows[0][1]) if rows else 1
+        # 按榜首票数预留一列，窄屏把整列下移，所有进度条始终共用同一个满格宽度。
+        limit = end - count_face.measure(f"{best} 票") - px(8)
+        compact = limit - start < px(64)
+        bar_x, bar_end = (pad, limit) if compact else (start, end)
+        available = (end if compact else limit) - start
+        for i, (title, count) in enumerate(rows):
+            color = ui.WARN if i == 0 else ui.ACCENT
+            y = round(top + (i + .5) * step) - px(15 if compact else 8)
+            bar_y = y + px(30 if compact else 22)
+            c.create_oval(pad, y - r, pad + 2 * r, y + r, fill=ui.WARN if i == 0 else ui.BUTTON, outline="")
+            c.create_text(pad + r, y, text=str(i + 1), font=count_face, fill=ui.INK if i == 0 else ui.TEXT)
+            c.create_text(end, bar_y if compact else y, anchor="e", text=f"{count} 票", font=count_face, fill=color)
+            title = " ".join(title.split())
+            if face.measure(title) > available:
+                title = title[:_fit(face, title, available - face.measure("…"))] + "…"
+            c.create_text(start, y, anchor="w", text=title, font=face, fill=ui.WARN if i == 0 else ui.TEXT)
+            if bar_end > bar_x:
+                c.create_line(bar_x, bar_y, bar_end, bar_y, width=px(5), fill=ui.LINE, capstyle="round")
+                c.create_line(bar_x, bar_y, bar_x + (bar_end - bar_x) * count / best, bar_y,
+                              width=px(5), fill=color, capstyle="round", tags="progress")
+        self._vote_key = key
+
     def draw(self, donor_label):
         if self._closed:
             return
-        self.w, h = self.owner.width, self.owner.h
-        self.unit = max(.54, min(self.w / 370, h / 875))
-        self.pad = self.px(17)
-        top, floor = self.px(54), h - self.px(5)
-        if self._size != (self.w, h):
-            self._size = self.w, h
-            self.art.prepare(self.px(29))
-            self.fonts.clear()
-            self.last.clear()
-            self._headings.clear()
+        w, h = self.owner.width, self.owner.h
+        side = w, h, max(.54, min(w / 370, h / 875))
+        sizes = dict.fromkeys(self.owner.panels, side)
+        vote_width = 0
+        if "admin" in sizes:
+            left, _, right, bottom = self.owner.preview_rect
+            width, height = right - left, h - bottom
+            vote = self.owner.song_vote
+            if vote and vote.get("visible") and width >= 140 and height >= 100:
+                vote_width = width // 2
+                width -= vote_width
+                scale = min(max(.54, width / 245), height / 390, h / 875)
+            else:
+                self._hide_vote()
+                scale = max(.54, min(width / 370, height / 390, h / 875))
+            sizes["admin"] = width, height, scale
+        if sizes != self._sizes:
+            if self._sizes.get("comment") != side:
+                self.art.prepare(round(29 * side[2]))
+                self.fonts.clear()
             for kind, rows in self._rows.items():
+                if sizes[kind] == self._sizes.get(kind):
+                    continue
+                self.last.pop(kind, None)
+                self._headings.pop(kind, None)
+                self._arrivals.pop(kind, None)
                 self._shift[kind] = 0
                 for row in rows.values():
                     row.hide(self.owner.panels[kind])
                 rows.clear()
+            self._sizes = sizes
         for kind, c in self.owner.panels.items():
-            self._column(c, kind, top, floor, donor_label)
+            self.w, height, self.unit = sizes[kind]
+            panel_width = self.w + vote_width if kind == "admin" else self.w
+            if panel_width < 140 or height < 100:
+                continue
+            self.pad = self.px(17)
+            self._column(c, kind, self.px(54), height - self.px(5), donor_label)
+            if kind == "admin" and vote_width:
+                self._draw_vote(vote, vote_width, height)
 
     def _column(self, c, kind, top, floor, donor_label):
         events = self.owner.events[kind]
-        if kind == "comment" and self.owner.hide_online:
+        if kind in ("comment", "admin") and self.owner.hide_online:
             # 先排除演唱前已在列表里的命中行，滚动范围、行号和动画都只按可见内容计算。
             events = [event for event in events if not event.get("_hidden")]
         wanted = self.owner.offset[kind]
@@ -471,8 +608,13 @@ class Feed:
         prev, prev_y = self.last.get(kind, (None, 0))
         old_shift = self._shift[kind]
         shift = old_shift if events and prev is events[0] and not offset else 0
-        if len(positions) > 1 and prev is events[1] and not offset and prev_y > positions[1]:
-            shift = min(self.px(88), prev_y - positions[1] + old_shift)
+        if events and prev is not None and prev is not events[0]:
+            # 持续刷屏时直接就位，避免每次新消息都重启整栏十余次的滑入重绘。
+            now = monotonic()
+            quiet = now - self._arrivals.get(kind, 0) >= .20
+            self._arrivals[kind] = now
+            if quiet and len(positions) > 1 and prev is events[1] and not offset and prev_y > positions[1]:
+                shift = min(self.px(88), prev_y - positions[1] + old_shift)
         for row, y in zip(rows.values(), positions):
             if y >= floor:
                 row.hide(c)
@@ -487,7 +629,9 @@ class Feed:
             self._animating.add(kind)
             self.owner._later(16, lambda: self._slide(kind))
 
-        empty = "" if rows else self.owner.error or ("暂无评论" if kind == "comment" else "暂无礼物")
+        empty = "" if rows else self.owner.error or {
+            "comment": "暂无评论", "gift": "暂无礼物", "admin": "暂无管理员评论",
+        }[kind]
         online = ""
         if kind == "comment" and self.owner.dy and not self.owner.hide_online:
             n = self.owner.online

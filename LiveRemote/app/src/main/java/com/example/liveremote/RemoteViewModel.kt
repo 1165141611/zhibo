@@ -19,6 +19,7 @@ import com.example.liveremote.model.AppState
 import com.example.liveremote.model.Mode
 import com.example.liveremote.model.Song
 import com.example.liveremote.model.SongLyrics
+import com.example.liveremote.model.VoteAction
 import com.example.liveremote.sync.SyncManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -265,6 +266,7 @@ class RemoteViewModel(app: Application) : AndroidViewModel(app) {
     fun togglePitch() { remote?.togglePitch() }
     fun toggleSetlist() { remote?.toggleSetlist() }
     fun toggleGifts() { remote?.toggleGifts() }
+    fun controlSongVote(action: VoteAction, token: String) { remote?.controlSongVote(action, token) }
 
     override fun onCleared() {
         focusLinker.disable()

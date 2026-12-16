@@ -59,7 +59,7 @@
 
 | 模式 | 底部页签 | 遥控页内容 |
 |---|---|---|
-| 电脑直播 | 演唱、队列、遥控 | 声卡状态与窗口开关 |
+| 电脑直播 | 演唱、队列、遥控 | 声卡状态、评论点歌与窗口开关 |
 | 手机直播，有红外发射器 | 演唱、队列、遥控 | DBS 二代声卡红外面板 |
 | 手机直播，无红外发射器 | 演唱、队列 | 隐藏 |
 
@@ -101,6 +101,11 @@
 
 - 吸顶标题「遥控」。右上胶囊显示电脑连接状态或「红外 → 声卡」，点击进入设置。
 - **电脑直播**在「演唱」切换场景。「遥控」页优先显示连接异常提示。MIDI 就绪后提供长按 2 秒「归位」，VST3 显示等待确认、已开启通道或四路已闭麦。多条通道开启时列出名称并标注「多开」。
+- **评论点歌**卡片位于声卡状态和窗口开关之间。只在电脑直播模式且服务提供 `song_vote` 时显示。「开启点歌榜」使用同款显隐开关。下方显示轮次、投票状态、第一名和必要的操作提示。「后续队列」显示电脑等待队列的前三首，长行截断，空时显示「暂无其他歌曲」。当前曲单独在演唱和队列页展示。
+  - 标题固定，内容区可上下滚动，显示点歌卡片时底部留出 144dp 可滚动空间，便于将最后一行开关滚到默认 BGM 悬浮球上方。
+  - 关闭开关暂停收票，重新打开沿用同一轮。已有榜单可在场控断开时收起和查看。开首轮和重置都要求场控已连接且有可投歌曲。
+  - 两个并排按钮高至少 48dp。左侧在显示榜单且有第一名时可点「截止投票」，收到截止回报后变为「设为下一首」，安排成功后置灰显示「已设为下一首」。右侧「重置开新轮」弹窗说明清票、重置额度、自动开榜和保留下一首，确认才发指令。
+  - 手机与电脑断开时清除令牌并禁用操作。切换轮次、令牌变化或失去重置条件时关闭旧确认框。开关、按钮和队列以电脑回传为准。
 - **窗口开关**依次控制 Studio One、滚动歌单、悬浮绿幕、音准线和礼物菜单。开关尺寸 50×30dp，开启为青色，关闭为 `#2A2E39`，白色滑块直径 24dp。
 - **手机直播**仅显示声卡红外面板。按 `assets/ir_codes.json` 分组，未录码键置灰，已录码键按下时短暂高亮。红外操作没有设备状态回读。
 
@@ -136,6 +141,7 @@
 | 逐字歌词与音准线 | `GET /song/{mid}/karaoke` 的 `lines` 和 `notes` | 只读，按 `k_pos` 本地插值 |
 | 声卡场景与状态 | WS `scene`、`studio_mode`、`studio_connected`、`studio_pending`、`studio_muted`、`studio_error` | `scene` 发送场景 ID，MIDI 归位用 `reset_scene` |
 | 等待队列与当前歌曲 | WS `queue`、`now` | `kqueue_add`、`kqueue_remove`、`kqueue_move`、`kqueue_next`、`kqueue_clear` |
+| 评论点歌榜 | WS `song_vote` 的 `connected`（场控连接）、`available`（有可投歌曲）、`visible`、`locked`、`round`、`title`、`scheduled`、`hint`、`token` | `song_vote` 原样带回最新 `token`，每次只发送一个 `action`，取值为 `show`、`hide`、`lock`、`schedule` 或 `reset` |
 | 点歌抽屉曲库 | `GET /library` | `kqueue_add`{mid} |
 | BGM 悬浮面板 | WS `bgm_title`、`bgm_artist`、`bgm_pos`、`bgm_dur`、`bgm_playing`、`bgm_vol` | `bgm` 携带 `action`，`bgm_vol` 携带 `value` |
 | 窗口开关 | WS `studio_visible`、`setlist_visible`、`player_visible`、`pitch_visible`、`gifts_visible` | `studio_toggle`、`setlist_toggle`、`player_toggle`、`pitch_toggle`、`gifts_toggle` |

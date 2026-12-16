@@ -16,6 +16,21 @@ class PreviewLayoutTests(unittest.TestCase):
     def test_wide_source_still_leaves_room_for_both_panels(self):
         self.assertEqual(preview_rect((0, 0, 4000, 1000), 1920, 1200), (140, 0, 1780, 410))
 
+    def test_admin_panel_tracks_space_below_portrait_and_wide_previews(self):
+        board = Monitor.__new__(Monitor)
+        board.w, board.h = 2560, 1440
+        board.thumb, board.draw = Mock(), Mock()
+        board.panels = {kind: Mock() for kind in ("comment", "gift", "admin")}
+        for source in ((0, 0, 1080, 1920), (0, 0, 4000, 1000)):
+            with self.subTest(source=source):
+                board.source = Mock(preview=source)
+                board.layout()
+                left, _, right, bottom = board.preview_rect
+                board.panels["admin"].place.assert_called_with(
+                    x=left, y=bottom, width=right - left, height=board.h - bottom)
+                board.panels["comment"].place.assert_called_with(x=0, y=0, width=left, height=board.h)
+                board.panels["gift"].place.assert_called_with(x=right, y=0, width=left, height=board.h)
+
     def test_panels_and_temporary_zoom(self):
         board = Monitor.__new__(Monitor)
         board.w, board.h = 1920, 1080

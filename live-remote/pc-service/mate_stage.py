@@ -1,12 +1,14 @@
 """Windows 控制台的场控会话。网页按需启动，面板和全屏看板共用一份本机互动记录。"""
 
-from collections import deque
 from contextlib import suppress
 import logging
-from queue import Empty, SimpleQueue
+from queue import SimpleQueue
 import threading
 import tkinter as tk
 import traceback
+
+from mate_events import BoardRefresh, board_history, comment_rows, event_batch
+from song_vote import VoteCommand
 
 
 _LOG = logging.getLogger(__name__)
@@ -81,14 +83,16 @@ def _collect(inbox, commands, stop, protection=None):
 
 
 class StageControl:
-    def __init__(self, owner, on_state, protection=None):
+    def __init__(self, owner, on_state, protection=None, votes=None):
         self.owner = owner
         self.on_state = on_state
         self.protection = protection or SingingProtection()
+        self.votes = votes
         self._active_terms = None
         self.phase = "idle"
         self.hint = ""
-        self.history = {"comment": deque(maxlen=80), "gift": deque(maxlen=80)}
+        self.history = board_history(dy=True)
+        self._refresh = BoardRefresh()
         self.comments = self.gifts = 0
         self.online = None
         self._worker = self._timer = self.board = None
@@ -115,6 +119,8 @@ class StageControl:
                 self._art = ArtCache(self.owner._root(), None)
                 self.phase, self.hint = "starting", ""
                 self._inbox, self._commands = SimpleQueue(), SimpleQueue()
+                if self.votes:
+                    self.votes.inbox = self._inbox
                 self._stop = threading.Event()
                 self._worker = threading.Thread(target=_collect, daemon=True, name="dy-stage",
                                                 args=(self._inbox, self._commands, self._stop, self.protection))
@@ -139,12 +145,16 @@ class StageControl:
 
     def _close_board(self):
         """只关闭预览，网页仍继续接收互动。Esc 已关闭时不重复销毁。"""
+        self._refresh = BoardRefresh()
         board, self.board = self.board, None
         if board is not None and not board.closed:
             board.close()
 
     def _clear(self):
         self._close_board()
+        if self.votes:
+            self.votes.clear()
+            self.votes.flush()
         for rows in self.history.values():
             rows.clear()
         self.comments = self.gifts = 0
@@ -175,6 +185,7 @@ class StageControl:
                 window = tk.Toplevel(self.owner._root())
                 self.board = Monitor(window, source, history=self.history,
                                      pinned_windows=self.owner.pinned_windows, art=self._art, online=self.online,
+                                     song_vote=self.votes.board if self.votes else None,
                                      hide_online=self._active_terms is not None)
             window.lift()
             window.focus_force()
@@ -193,7 +204,10 @@ class StageControl:
         self.hint = "预览暂时不可用，请检查直播伴侣"
 
     def _receive(self, item):
+        """按序更新会话。返回本条互动是否需要重新绘制，控制消息另行处理。"""
         if item is None:
+            if self.votes:
+                self.votes.inbox = None
             self._clear()
             self._release_art()
             self._worker = None
@@ -202,20 +216,27 @@ class StageControl:
             return
         if self.phase in ("stopping", "error"):
             return
-        if isinstance(item, dict):
+        if isinstance(item, VoteCommand):
+            self.votes.apply(item)
+        elif isinstance(item, dict):
             if item["kind"] == "online":
-                if self.phase == "connected":
-                    self.online = item["count"]
-                return
+                if self.phase != "connected" or self.online == item["count"]:
+                    return False
+                self.online = item["count"]
+                return True
             if item["kind"] == "comment":
                 active = self.protection.active_terms()
                 received = item.pop("_terms_at_receipt", active)
-                if self.protection.matches(item, received):
-                    return
+                blocked = self.protection.matches(item, received)
+                if self.votes:
+                    self.votes.comment(item, blocked=blocked)
+                item.pop("_vote_id", None)
+                if blocked:
+                    return False
                 if received != active and self.protection.matches(item, active):
                     item["_hidden"] = True
             from mate_monitor import record_event
-            column = record_event(self.history, item)
+            record_event(self.history, item, offset=self.board.offset if self.board else None)
             if self._art:
                 if item["kind"] == "palette":
                     self._art.prefetch(item["emotes"].values())
@@ -225,14 +246,11 @@ class StageControl:
                         urls.append(item["gift_image"])
                     if urls:
                         self._art.prefetch(urls, priority=True)
-            if not column:
-                return
             if item["kind"] == "gift":
                 self.gifts += item["count"]
             elif item["kind"] == "comment":
                 self.comments += 1
-            if self.board and not item.get("_hidden"):
-                self.board.offset[column] = 0
+            return True
         elif item == "reset":
             self._clear()
         elif item == "board":
@@ -241,9 +259,12 @@ class StageControl:
             self._close_board()
         elif item == "init_error":
             self.phase, self.hint = "error", ""
+            self._clear()
             self._stop.set()
         elif item in ("room", "ready", "connected", "profile", "not_in_room", "disconnected"):
             self.phase = {"not_in_room": "profile", "ready": "room"}.get(item, item)
+            if self.votes:
+                self.votes.connect(self.phase == "connected")
             if self.phase != "connected":
                 self.online = None
             self.hint = ""
@@ -262,19 +283,17 @@ class StageControl:
 
     def _drain(self):
         if self.board and self.board.closed:
-            self.board = None
-        changed = False
-        # 每次限制处理数量，密集互动时仍留出时间响应切页和关闭按钮。
-        for _ in range(256):
-            try:
-                item = self._inbox.get_nowait()
-            except Empty:
-                break
-            self._receive(item)
-            changed = True
+            self._close_board()
+        changes, control = 0, False
+        for item in event_batch(self._inbox):
+            if self._receive(item):
+                changes += 1
+            elif not isinstance(item, dict):
+                control = True
             if item is None:
                 break
-        self.refresh_board(changed)
+        # 只合并互动绘制，保护、连接状态和投票指令仍逐批同步。
+        self.refresh_board(control, interactions=changes)
         self._publish()
 
     def _sync_protection(self):
@@ -283,22 +302,26 @@ class StageControl:
             return False
         self._active_terms = terms
         # 开唱前已有的评论只临时隐藏。切换保护或修改词表时才重查，保留点歌等原始记录。
-        for row in self.history["comment"]:
+        for row in comment_rows(self.history):
             if self.protection.matches(row, terms):
                 row["_hidden"] = True
             else:
                 row.pop("_hidden", None)
         return True
 
-    def refresh_board(self, changed=False):
+    def refresh_board(self, changed=False, *, interactions=0):
         """没有新互动时也要响应开唱、暂停、结束以及保护设置的变化。"""
         changed = self._sync_protection() or changed
-        if changed and self.board and not self.board.closed:
+        if self.votes:
+            changed = self.votes.flush() or changed
+        if self.board and not self.board.closed and self._refresh.due(interactions, force=changed):
             from mate_monitor import PREVIEW_ERRORS
             connected = self.phase == "connected"
             self.board.ready = {"gift", "comment"} if connected else set()
             self.board.online = self.online if connected else None
             self.board.hide_online = self._active_terms is not None
+            if self.votes:
+                self.board.song_vote = self.votes.board
             self.board.error = "" if connected else _HINTS[self.phase]
             try:
                 self.board.draw()
@@ -313,5 +336,7 @@ class StageControl:
             self._timer = None
         if self._worker is not None:
             self._stop.set()
+        if self.votes:
+            self.votes.inbox = None
         self._clear()
         self._release_art()

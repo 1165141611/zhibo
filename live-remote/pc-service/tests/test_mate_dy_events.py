@@ -46,6 +46,55 @@ class DyEventsTest(unittest.TestCase):
         self.assertIsNotNone(self.feed.decode(message()))
         self.assertIsNone(self.feed.decode(message()))
 
+    def test_admin_flag_is_per_comment_and_requires_boolean(self):
+        user = dict(id="123", nickname="管理员")
+        row = self.feed.decode(message(user=dict(user, isAdmin=True)))
+        self.assertIs(row["is_admin"], True)
+        self.assertEqual(row["song"], "成都")
+        for i, flag in enumerate((False, "true", 1, None)):
+            row = self.feed.decode(message(id=f"c{i}", user=dict(user, isAdmin=flag), content="管"))
+            self.assertNotIn("is_admin", row)
+        for kind in ("like", "follow", "gift"):
+            row = self.feed.decode(message(id=kind, type=kind, user=dict(user, isAdmin=True),
+                                           like=dict(count=1), gift=dict(name="花", count=1)))
+            self.assertNotIn("is_admin", row)
+
+    def test_admin_badge_matches_only_validated_badge_assets(self):
+        badge = "https://p3-webcast.douyinpic.com/badge-test.png"
+        grade = "https://p3-webcast.douyinpic.com/grade.png"
+        key = "8efbf8dbdaea61bd88f5986e0f2a7a2a"
+        with patch("mate_art.asset_key", side_effect=lambda url: key if url == badge else "other"):
+            row = self.feed.decode(message(user=dict(badges=[grade, badge])))
+            self.assertIs(row["is_admin"], True)
+            self.assertEqual(row["badges"], [grade, badge])
+            ordinary = self.feed.decode(message(id="b", user=dict(badges=[grade], payIcon=badge)))
+            self.assertNotIn("is_admin", ordinary)
+        for i, invalid in enumerate(("cached:" + key, "https://example.invalid/badge.png", key)):
+            with patch("mate_art.asset_key") as lookup:
+                row = self.feed.decode(message(id=f"i{i}", user=dict(badges=[invalid])))
+                lookup.assert_not_called()
+                self.assertNotIn("is_admin", row)
+
+    def test_repeated_images_are_validated_per_session_and_keep_new_signatures(self):
+        from mate_art import asset_key, image_url
+        base = "https://p3-webcast.douyinpic.com/badge.png?s="
+        with patch("mate_art.asset_key", wraps=asset_key) as keys, patch("mate_art.image_url", wraps=image_url) as check:
+            first = self.feed.decode(message(user=dict(badges=[base + "1"])))
+            before = check.call_count
+            second = self.feed.decode(message(id="b", user=dict(badges=[base + "1", {}, []])))
+            self.assertIs(first["badges"][0], second["badges"][0])
+            self.assertEqual(check.call_count, before)
+            self.assertEqual(keys.call_count, 1)
+            other = self.feed.decode(message(id="c", user=dict(badges=[base + "2"])))
+            self.assertEqual(other["badges"], [base + "2"])
+            DyEvents("123").decode(message(user=dict(badges=[base + "1"])))
+            self.assertEqual(keys.call_count, 3)
+        for i in range(520):
+            self.feed.decode(message(id=str(i + 1), user=dict(badges=[base + str(i)])))
+        self.assertEqual(len(self.feed._images), 512)
+        self.assertEqual(self.feed._is_admin_badge.cache_info().currsize, 128)
+        self.assertNotIn(base + "1", self.feed._images)
+
     def test_shared_key_and_invalid_ids(self):
         key = b"x" * 32
         front = DyEvents("123", key=key)

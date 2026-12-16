@@ -147,7 +147,7 @@ class _WordEditor(tk.Toplevel):
 
 class DesktopPanelView(tk.Frame):
     def __init__(self, parent, *, url, invoke, on_toggle_pin, scale=1.0, can_activate=None,
-                 pinned_windows=None, protection=None, save_protection=None):
+                 pinned_windows=None, protection=None, save_protection=None, votes=None):
         from mate_stage import SingingProtection, StageControl
 
         ui.install(parent)
@@ -192,7 +192,7 @@ class DesktopPanelView(tk.Frame):
         self.update_chrome(False)
         self._last_state = None
         self.render({})
-        self._stage = StageControl(self, self._render_stage, self._protection)
+        self._stage = StageControl(self, self._render_stage, self._protection, votes)
         self._render_stage({})
 
     def _px(self, n):

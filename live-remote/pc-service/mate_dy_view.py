@@ -13,6 +13,7 @@ import threading
 from time import monotonic
 
 from mate_dy_events import DyEvents, sticker_update
+from mate_events import board_history
 
 ROOT = Path(__file__).resolve().parent
 VIEW = ROOT / "dy_view"
@@ -162,6 +163,9 @@ class HostMessages:
                     return  # 保持命令行已有的两类事件约定
                 if self.update_images and event["kind"] == "comment":
                     from mate_palette import attach_emotes
+                    # 复用本场密钥匿名化消息 ID，计票时可去除超出短期重发窗口的旧消息。
+                    # 保留 8 字节摘要即可，无需为每条评论长期持有十六进制字符串。
+                    event["_vote_id"] = bytes.fromhex(self.stream.feed.viewer_id(item.get("id")))
                     attach_emotes(event, self.palette.items)
                 if self.update_images and event["kind"] == "gift":
                     # 独立模式等用户打开看板时可能已积攒多条消息，按接收时间判断是否相邻。
@@ -237,22 +241,68 @@ class BoardSession:
         self.start_board = threading.Event()
         self.worker = threading.Thread(target=self._run, daemon=True)
         self.error = None
+        self._history = board_history(dy=True)
+        self._online = None
+        self._waiting_status = None
+        self._warm_icons = {}
+
+    def _emit(self, msg):
+        # 首次点击前只有接收线程写历史，避免在等候期间积压整场互动。
+        if self._history is None:
+            self.queue.put(msg)
+        elif msg["kind"] == "online":
+            self._online = msg["count"]
+        else:
+            from mate_monitor import record_event
+            record_event(self._history, msg)
+            if msg["kind"] == "palette":
+                # 同一表情只预热最新签名。目录更新时优先保留刚收到的条目。
+                from mate_palette import _LIMIT as palette_limit
+                for name, url in msg["emotes"].items():
+                    self._warm_icons.pop(name, None)
+                    self._warm_icons[name] = url
+                while len(self._warm_icons) > palette_limit:
+                    del self._warm_icons[next(iter(self._warm_icons))]
+
+    def _connection(self, message):
+        if self._history is None:
+            self.queue.put(message)
+        else:
+            self._waiting_status = message
 
     def _status(self, state):
+        if state in ("reset", "profile", "ready", "disconnected", "not_in_room"):
+            self._online = None
         if state == "board":
+            # 后续互动和换房都排在交接之后。接收线程不再修改已交给 Tk 的历史。
+            if self._history is not None:
+                if self._waiting_status is not None:
+                    self.queue.put(self._waiting_status)
+                    self._waiting_status = None
+                if self._warm_icons:
+                    self.queue.put(dict(kind="palette", emotes=self._warm_icons))
+                    self._warm_icons = {}
+                if any(self._history.values()) or self._online is not None:
+                    self.queue.put(dict(kind="history", rows=self._history, online=self._online))
+                self._history = None
             self.commands.put("board_open")
             self.start_board.set()
         elif state == "close_board" and self.start_board.is_set():
             # 独立模式与 Esc 一致，关闭看板时也结束网页会话。
             self.stop.set()
         elif state == "reset":
-            self.queue.put({"kind": "reset"})
+            if self._history is not None:
+                self._history = board_history(dy=True)
+                self._waiting_status = None
+                self._warm_icons.clear()
+            else:
+                self.queue.put({"kind": "reset"})
         elif state == "profile":
-            self.queue.put("开播后刷新个人主页，点击头像进入直播间。")
+            self._connection("开播后刷新个人主页，点击头像进入直播间。")
         elif state == "connected":
-            self.queue.put({"gift", "comment"})
+            self._connection({"gift", "comment"})
         elif state in ("ready", "disconnected", "not_in_room"):
-            self.queue.put("等待互动推送，请检查独立窗口是否已登录本场直播。")
+            self._connection("等待互动推送，请检查独立窗口是否已登录本场直播。")
         elif state == "init_error":
             self.error = RuntimeError("独立窗口初始化失败，请检查 Microsoft Edge WebView2 运行时。")
             self.stop.set()
@@ -260,7 +310,7 @@ class BoardSession:
 
     def _run(self):
         try:
-            listen(self.room, self.queue.put, self._status, board_stop=self.stop, commands=self.commands)
+            listen(self.room, self._emit, self._status, board_stop=self.stop, commands=self.commands)
         except Exception as error:
             self.error = error
         finally:

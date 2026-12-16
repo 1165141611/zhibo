@@ -304,6 +304,23 @@ test('评论和礼物保留勋章顺序及等级，粉丝团仅传展示字段�
   assert.equal(answer.content, '音乐🎵');
 });
 
+test('普通与表情评论按本条用户属性识别管理员，不混入禁言、认证和其他互动', async () => {
+  const actor = attr => [...user(1n), ...bytes(32, attr)];
+  const admin = actor(integer(2, 1));
+  const superAdmin = actor(integer(3, 1));
+  const ordinary = [...actor([...integer(1, 1), ...integer(2, 0), ...integer(3, 0)]),
+                    ...integer(12, 1), ...bytes(21, icon('badge.png'))];
+  const result = await displayEvents(
+    message('WebcastChatMessage', [...bytes(2, admin), ...bytes(3, '点歌')]),
+    message('WebcastEmojiChatMessage', [...bytes(2, superAdmin), ...bytes(5, '🎵')]),
+    message('WebcastChatMessage', [...bytes(2, ordinary), ...bytes(3, '管')]),
+    message('WebcastEmojiChatMessage', [...bytes(2, user(1n)), ...bytes(5, '🎵')]),
+    message('WebcastLikeMessage', [...integer(2, 1), ...bytes(5, admin)]));
+  assert.deepEqual(result.map(e => e.user.isAdmin), [true, true, undefined, undefined, undefined]);
+  assert.deepEqual(result[1].user, {id:'1', nickname:'同名听众', isAdmin:true});
+  assert.equal(result[1].content, '🎵');
+});
+
 test('保留混排表情原文、图片映射和纯贴纸的替代文字', async () => {
   const plain = '🎤[捂脸] 来一首[鼓掌]';
   const [mixed, sticker, fallback] = await displayEvents(

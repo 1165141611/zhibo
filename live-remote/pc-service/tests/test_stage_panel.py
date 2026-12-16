@@ -21,10 +21,11 @@ class StagePanelTests(unittest.TestCase):
         self.root.withdraw()
         self.addCleanup(self.root.destroy)
         self.invoke, self.allowed = Mock(), Mock(return_value=True)
+        votes = Mock()
         with patch("mate_stage.StageControl") as factory:
             self.view = DesktopPanelView(self.root, url="", invoke=self.invoke,
-                                         on_toggle_pin=Mock(), can_activate=self.allowed)
-        factory.assert_called_once_with(self.view, self.view._render_stage, self.view._protection)
+                                         on_toggle_pin=Mock(), can_activate=self.allowed, votes=votes)
+        factory.assert_called_once_with(self.view, self.view._render_stage, self.view._protection, votes)
         self.control = factory.return_value
         self.update = factory.call_args.args[1]
         self.buttons = self.view._stage_buttons

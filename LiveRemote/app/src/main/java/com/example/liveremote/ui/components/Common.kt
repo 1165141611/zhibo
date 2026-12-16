@@ -31,6 +31,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
@@ -38,6 +39,12 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -121,15 +128,21 @@ fun ProgressBar(
     }
 }
 
-/** 开关(窗口显隐)。 */
+/** 受电脑状态控制的显隐开关。 */
 @Composable
-fun ToggleSwitch(on: Boolean, onToggle: () -> Unit) {
+fun ToggleSwitch(on: Boolean, onToggle: () -> Unit, label: String, enabled: Boolean = true) {
     Box(
         Modifier
             .size(width = 50.dp, height = 30.dp)
+            .alpha(if (enabled) 1f else .4f)
+            .semantics {
+                role = Role.Switch
+                toggleableState = ToggleableState(on)
+                contentDescription = label
+            }
             .clip(RoundedCornerShape(15.dp))
             .background(if (on) C.Accent else C.Stroke2)
-            .noRippleClick { onToggle() }
+            .noRippleClick(enabled, onToggle)
             .padding(3.dp),
         contentAlignment = if (on) Alignment.CenterEnd else Alignment.CenterStart,
     ) {

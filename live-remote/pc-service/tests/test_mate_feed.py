@@ -1,13 +1,14 @@
-"""用内存图片和隐藏 Tk 画布检查两栏，无需开播。"""
+"""用内存图片和隐藏 Tk 画布检查互动栏，无需开播。"""
 
-from collections import deque
 import tkinter as tk
+from queue import SimpleQueue
 import unittest
 from unittest.mock import Mock, patch
 
 from mate_dy_events import DyEvents, sticker_update
+from mate_events import BoardRefresh, board_history
 from mate_feed import Feed, fragments, placements
-from mate_monitor import donor_label, record_event
+from mate_monitor import Monitor, donor_label, record_event
 
 
 URL = "https://p3-webcast.douyinpic.com/static/"
@@ -50,7 +51,9 @@ class Ordering(unittest.TestCase):
         self.assertEqual(other["viewer"], event["viewer"])
 
 
-class CanvasTests(unittest.TestCase):
+class _CanvasCase(unittest.TestCase):
+    dy = False
+
     def setUp(self):
         try:
             window = tk.Tk()
@@ -58,9 +61,10 @@ class CanvasTests(unittest.TestCase):
             self.skipTest(str(exc))
         window.withdraw()
         self.addCleanup(window.destroy)
-        events = {"comment": deque(maxlen=80), "gift": deque(maxlen=80)}
-        self.owner = Mock(root=window, width=704, h=1440, ready=set(events), events=events,
-                          offset=dict.fromkeys(events, 0), error="", dy=False, online=None, hide_online=False,
+        events = board_history(dy=self.dy)
+        self.owner = Mock(root=window, width=704, h=1440, ready={"gift", "comment"}, events=events,
+                          preview_rect=(704, 0, 1856, 864), offset=dict.fromkeys(events, 0),
+                          error="", dy=self.dy, online=None, hide_online=False, song_vote=None,
                           panels={k: tk.Canvas(window, width=704, height=1440) for k in events})
         self.feed = Feed(self.owner)
         self.owner.draw.side_effect = lambda: self.feed.draw(donor_label)
@@ -68,15 +72,161 @@ class CanvasTests(unittest.TestCase):
         self.icon = tk.PhotoImage(master=window, width=40, height=32)
         self.feed.art.get = Mock(return_value=self.icon)
 
-    def event(self, kind, text):
+    def event(self, kind, text, **extra):
         record_event(self.owner.events, dict(kind=kind, text=text, name="昵称", count=3, snapshot=False,
                      gift_image=URL+"heart", badges=[URL+"grade", URL+"fans"], pay_level=23,
-                     club={"level":12}, emotes={"[比心]":URL+"emote"}))
+                     club={"level":12}, emotes={"[比心]":URL+"emote"}, **extra))
 
     @staticmethod
     def labels(canvas, tag):
         return {canvas.itemcget(i, "text"): i for i in canvas.find_withtag(tag) if canvas.type(i) == "text"}
 
+
+class AdminCanvasTests(_CanvasCase):
+    dy = True
+
+    def test_room_reset_drops_measured_nicknames_and_comments(self):
+        self.event("comment", "上一房间", is_admin=True)
+        self.owner.draw()
+        faces = tuple(self.feed.fonts.values())
+        self.assertTrue(any("上一房间" in f._widths for f in faces))
+        self.assertTrue(any("昵称" in f._widths for f in faces))
+        self.owner.feed = self.feed
+        self.owner._refresh = BoardRefresh()
+        self.owner.queue = SimpleQueue()
+        self.owner.queue.put({"kind": "reset"})
+        self.owner.queue.put({"gift", "comment"})
+        self.owner.queue.put(dict(kind="comment", snapshot=False, text="新房间", name="新观众"))
+        Monitor.poll(self.owner)
+        for face in faces:
+            self.assertNotIn("上一房间", face._widths)
+            self.assertNotIn("昵称", face._widths)
+        self.assertFalse(self.owner.panels["admin"].find_withtag("feed"))
+        self.assertIn("新房间", self.labels(self.owner.panels["comment"], "feed"))
+
+    def test_vote_board_toggle_status_and_independent_updates(self):
+        for i in range(24):
+            self.event("comment", str(i), is_admin=True)
+        self.owner.draw()
+        admin = self.owner.panels["admin"]
+        left = self.owner.panels["comment"]
+        left_items = left.find_all()
+        full = admin.bbox("event0")
+        self.assertIsNone(self.feed._vote_canvas)
+        vote = self.owner.song_vote = dict(visible=True, locked=False, paused=False, round=2, top=[])
+        self.owner.draw()
+        chart = self.feed._vote_canvas
+        self.assertIn("暂无投票", self.labels(chart, "all"))
+        self.assertLess(admin.bbox("event0")[2], int(chart.place_info()["x"]))
+        self.feed.scroll("admin", 120)
+        before = self.owner.offset["admin"], admin.find_all()
+        vote["top"].append(dict(title="晴天", count=12))
+        for locked, paused, label in ((False, False, "投票中"), (False, True, "已暂停"), (True, True, "已截止")):
+            vote.update(locked=locked, paused=paused)
+            self.owner.draw()
+            labels = self.labels(chart, "all")
+            self.assertIn(f"第 2 轮 · {label}", labels)
+            self.assertIn("晴天", labels)
+            self.assertIn("12 票", labels)
+            self.assertNotIn("暂无投票", labels)
+            self.assertEqual(before, (self.owner.offset["admin"], admin.find_all()))
+        self.feed.scroll("admin", -120)
+        vote["visible"] = False
+        self.owner.draw()
+        self.assertFalse(chart.winfo_exists())
+        self.assertEqual(admin.bbox("event0"), full)
+        self.assertEqual(left.find_all(), left_items)
+
+    def test_vote_top_five_fit_narrow_preview_with_protection(self):
+        self.event("comment", "演唱时隐藏", is_admin=True, _hidden=True)
+        self.owner.hide_online = True
+        top = [dict(title="超长歌名" * 40, count=n) for n in (10000, 5000, 40, 8, 1)]
+        self.owner.song_vote = dict(visible=True, locked=False, paused=False, round=1, top=top)
+        for width, height in ((1152, 576), (365, 432), (243, 288), (160, 280)):
+            with self.subTest(width=width):
+                self.owner.preview_rect = (704, 0, 704 + width, self.owner.h - height)
+                self.owner.draw()
+                admin = self.owner.panels["admin"]
+                self.assertNotIn("演唱时隐藏", self.labels(admin, "feed"))
+                chart = self.feed._vote_canvas
+                self.assertEqual(int(chart.place_info()["x"]) + int(chart.place_info()["width"]), width)
+                labels = self.labels(chart, "all")
+                self.assertIn("点歌 TOP 5", labels)
+                self.assertIn("5", labels)
+                self.assertTrue(any(s.endswith("…") for s in labels))
+                gold = chart.itemcget(labels["10000 票"], "fill")
+                self.assertNotEqual(gold, chart.itemcget(labels["5000 票"], "fill"))
+                bars = [chart.coords(i) for i in chart.find_withtag("progress")]
+                self.assertEqual(len(bars), 5)
+                self.assertAlmostEqual(bars[0][2] - bars[0][0], 2 * (bars[1][2] - bars[1][0]))
+                bounds = []
+                for item in chart.find_all():
+                    if chart.type(item) != "text":
+                        continue
+                    x, y, right, bottom = chart.bbox(item)
+                    self.assertGreaterEqual(min(x, y), 0)
+                    self.assertLessEqual(right, width // 2)
+                    self.assertLessEqual(bottom, height)
+                    for x0, y0, x1, y1 in bounds:
+                        self.assertTrue(right <= x0 or x >= x1 or bottom <= y0 or y >= y1)
+                    bounds.append((x, y, right, bottom))
+                before = chart.find_all()
+                self.owner.draw()
+                self.assertEqual(before, chart.find_all())
+
+    def test_admin_heading_and_protected_history(self):
+        self.owner.online = 12
+        self.event("comment", "普通评论")
+        self.event("comment", "暂时隐藏", is_admin=True)
+        self.event("comment", "正常提醒", is_admin=True)
+        self.owner.draw()
+        left, admin = self.owner.panels["comment"], self.owner.panels["admin"]
+        heading = self.labels(admin, "heading")
+        self.assertEqual(set(heading), {"管", "管理员评论"})
+        self.assertLess(admin.bbox(heading["管"])[2], admin.bbox(heading["管理员评论"])[0])
+        self.assertIn("在线 12 人", self.labels(left, "heading"))
+        self.assertNotIn("普通评论", self.labels(admin, "feed"))
+        self.owner.events["comment"][1]["_hidden"] = True
+        self.owner.hide_online = True
+        self.owner.draw()
+        for panel in (left, admin):
+            self.assertNotIn("暂时隐藏", self.labels(panel, "feed"))
+            self.assertIn("正常提醒", self.labels(panel, "event0"))
+        self.owner.hide_online = False
+        self.owner.draw()
+        self.assertIn("暂时隐藏", self.labels(admin, "event1"))
+
+    def test_long_admin_comment_wraps_below_preview_and_scrolls_independently(self):
+        for i in range(25):
+            self.event("comment", str(i), is_admin=True)
+        text = "下一首请唱" * 16
+        self.event("comment", text, is_admin=True)
+        admin = self.owner.panels["admin"]
+        for left, right in ((704, 1856), (1037, 1523)):
+            self.owner.width = left
+            self.owner.preview_rect = (left, 0, right, 864)
+            self.owner.draw()
+            x, _, end, bottom = admin.bbox("event0")
+            self.assertGreaterEqual(x, 0)
+            self.assertLessEqual(end, right - left)
+            self.assertLessEqual(bottom, self.owner.h - 864)
+            parts = [admin.itemcget(i, "text") for i in admin.find_withtag("event0") if admin.type(i) == "text"]
+            self.assertIn(text, "".join(parts))
+        self.feed.scroll("admin", 120)
+        self.assertGreater(self.owner.offset["admin"], 0)
+        self.assertEqual(self.owner.offset["comment"], 0)
+        heading = self.labels(admin, "heading")
+        latest = heading["回到底部 ↓"]
+        self.assertIn("latest", admin.gettags(latest))
+        self.assertLess(admin.bbox(heading["管理员评论"])[2], admin.bbox(latest)[0])
+        self.assertLessEqual(admin.bbox(latest)[2], right - left)
+        self.feed.scroll("comment", 120)
+        self.feed.scroll("admin", -120)
+        self.assertGreater(self.owner.offset["comment"], 0)
+        self.assertEqual(self.owner.offset["admin"], 0)
+
+
+class CanvasTests(_CanvasCase):
     def test_online_changes_only_comment_heading(self):
         self.event("comment", "点歌")
         self.event("gift", "小心心")
@@ -398,3 +548,42 @@ class CanvasTests(unittest.TestCase):
         self.owner.draw()
         self.assertIsNotNone(c.bbox("event0"))
         self.assertIsNone(c.bbox("event79"))
+
+    def test_text_width_cache_is_per_font_and_bounded(self):
+        self.owner.draw()
+        face = self.feed.font(22, True)
+        from tkinter import font as tkfont
+        measure = tkfont.Font.measure
+        with patch.object(tkfont.Font, "measure", autospec=True, side_effect=measure) as calls:
+            width = face.measure("同样的礼物")
+            self.assertEqual(face.measure("同样的礼物"), width)
+            self.assertEqual(calls.call_count, 1)
+            self.assertLess(self.feed.font(12).measure("同样的礼物"), width)
+            self.assertEqual(calls.call_count, 2)
+        for i in range(300):
+            face.measure(str(i))
+        long = "超长评论" * 80
+        self.assertEqual(face.measure(long), measure(face, long))
+        self.assertNotIn(long, face._widths)
+        self.assertLessEqual(len(face._widths), 128)
+        self.owner.width = 368
+        self.owner.draw()
+        self.assertIsNot(self.feed.font(22, True), face)
+
+    def test_continuous_arrivals_stop_sliding_and_quiet_period_restores_it(self):
+        self.event("comment", "第一条")
+        self.owner.draw()
+        with patch("mate_feed.monotonic", return_value=100) as clock:
+            self.event("comment", "第二条")
+            self.owner.draw()
+            self.assertGreater(self.feed._shift["comment"], 0)
+            clock.return_value += .08
+            self.event("comment", "第三条")
+            self.owner.draw()
+            self.assertEqual(self.feed._shift["comment"], 0)
+            self.owner._later.call_args.args[1]()
+            self.assertNotIn("comment", self.feed._animating)
+            clock.return_value += .21
+            self.event("comment", "第四条")
+            self.owner.draw()
+            self.assertGreater(self.feed._shift["comment"], 0)

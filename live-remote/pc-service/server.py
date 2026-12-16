@@ -27,7 +27,7 @@ import gc
 import queue
 import concurrent.futures
 from dataclasses import replace
-from functools import cache
+from functools import cache, wraps
 from ipaddress import IPv4Address, IPv4Network
 from math import isfinite
 
@@ -81,7 +81,11 @@ import gifts
 import phone_sync
 from desktop_dpi import enable_desktop_dpi_awareness, set_editor_geometry
 import app_icon
-from green_screen_style import DEFAULT_GREEN_SCREEN_STYLE  # karaoke_data 已加入播放器目录
+from green_screen_style import (
+    DEFAULT_GREEN_SCREEN_LAYOUT, DEFAULT_GREEN_SCREEN_STYLE, VOTE_TEXT_LIMITS, clean_vote_text,
+)
+from song_title import viewer_title
+from song_vote import SongVote, ballot
 from state_broadcast import StateBroadcaster
 
 from fastapi import FastAPI, WebSocket
@@ -254,6 +258,11 @@ def _tk_window_thread(fn):
     return _runner
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 
+# 榜单位置仅保存在电脑端，其他坐标沿用原有的遥控状态字段。
+_layout_defaults = {key: DEFAULT_GREEN_SCREEN_LAYOUT[key] for key in ("setlist_y", "gift_x", "gift_y")}
+_layout_lock = threading.Lock()
+_layout_revision = 0
+
 # ── 全局状态(推给手机)──────────────────────────────────
 STATE = {
     "scene": None,             # 当前声卡场景 id
@@ -279,12 +288,10 @@ STATE = {
     "k_font": 0,               # 歌词字体索引(播放器 Q 键循环,跨重启缓存)
     "setlist": [],             # 歌单 mid 列表(曲库管理页勾选,跨重启缓存;推给播放器顶端滚动字幕)
     "setlist_visible": True,   # 顶端歌单显隐(播放器 O 键,跨重启缓存)
-    "setlist_y": 24,           # 顶端歌单竖直位置(播放器 Ctrl+↑↓,跨重启缓存)
     # ── 礼物菜单(绿幕左侧竖排"礼物→权益"引导条;托盘配置窗选礼物+自定义文字)──
     "gifts": [],               # [{id, text}] 按显示顺序(配置窗选,跨重启缓存;_push_gifts 解析成图标推播放器)
     "gifts_visible": True,     # 礼物菜单显隐(播放器 G 键 / 手机遥控,跨重启缓存)
-    "gift_x": 24,              # 礼物条左上角 x(播放器鼠标拖动,跨重启缓存)
-    "gift_y": 300,             # 礼物条左上角 y(同上)
+    **_layout_defaults,
     **DEFAULT_GREEN_SCREEN_STYLE,
     "player_x": None, "player_y": None,   # K歌播放器窗口桌面位置(拖动记忆,跨重启缓存)
     "performer": "八门官上",   # 演唱者(主播名):开头标题卡"演唱:<名>";托盘可改,跨重启缓存
@@ -402,6 +409,17 @@ _persist_lock = threading.Lock()
 # 用默认空值覆盖掉用户真实 state_cache.json(曾把 setlist 清空)"。生产 main() 必先 _restore_persist。
 _persist_ready = False
 _desktop_preferences = {}
+_song_vote_pos = list(DEFAULT_GREEN_SCREEN_LAYOUT["song_vote_pos"])
+
+
+def _valid_coordinate(value):
+    return type(value) is int and 0 <= value <= 32767
+
+
+def _vote_position(value):
+    if isinstance(value, list) and len(value) == 2 and all(map(_valid_coordinate, value)):
+        return value
+    return None
 
 
 def _save_persist():
@@ -418,11 +436,10 @@ def _save_persist():
                 "k_font": int(STATE.get("k_font", 0)),
                 "setlist": list(STATE.get("setlist", [])),
                 "setlist_visible": bool(STATE.get("setlist_visible", True)),
-                "setlist_y": int(STATE.get("setlist_y", 24)),
+                **{key: int(STATE[key]) for key in _layout_defaults},
+                "song_vote_pos": _song_vote_pos,
                 "gifts": list(STATE.get("gifts", [])),
                 "gifts_visible": bool(STATE.get("gifts_visible", True)),
-                "gift_x": int(STATE.get("gift_x", 24)),
-                "gift_y": int(STATE.get("gift_y", 300)),
                 **{key: STATE[key] for key in DEFAULT_GREEN_SCREEN_STYLE},
                 "player_x": STATE.get("player_x"),
                 "player_y": STATE.get("player_y"),
@@ -439,7 +456,7 @@ def _save_persist():
 
 def _restore_persist():
     """启动时恢复上次的场景/静音记录/演唱音量(文件缺失或损坏则保持默认)。"""
-    global _persist_ready, _desktop_preferences
+    global _persist_ready, _desktop_preferences, _song_vote_pos
     _persist_ready = True            # 走过恢复流程(哪怕文件缺失=首次运行),之后才允许写盘
     try:
         with open(PERSIST_PATH, encoding="utf-8") as f:
@@ -454,6 +471,12 @@ def _restore_persist():
     panel_preferences = data.get("desktop_panel")
     if isinstance(panel_preferences, dict):
         _desktop_preferences = panel_preferences
+    # 旧版缓存中显式的 null 表示自动跟随。缺项或损坏则使用新布局。
+    if "song_vote_pos" in data and data["song_vote_pos"] is None:
+        _song_vote_pos = None
+    else:
+        _song_vote_pos = (_vote_position(data.get("song_vote_pos"))
+                          or list(DEFAULT_GREEN_SCREEN_LAYOUT["song_vote_pos"]))
     _midi.restore(current_settings(), data)
     if data.get("k_vol") is not None:
         try:
@@ -479,11 +502,6 @@ def _restore_persist():
         STATE["setlist"] = [str(m) for m in data["setlist"]]
     if data.get("setlist_visible") is not None:
         STATE["setlist_visible"] = bool(data["setlist_visible"])
-    if data.get("setlist_y") is not None:
-        try:
-            STATE["setlist_y"] = int(data["setlist_y"])
-        except Exception:
-            pass
     if isinstance(data.get("gifts"), list):          # 礼物菜单内容(拉起播放器后统一推,见 start_player)
         valid = []
         for gift in data["gifts"]:
@@ -496,12 +514,9 @@ def _restore_persist():
         STATE["gifts"] = valid
     if data.get("gifts_visible") is not None:
         STATE["gifts_visible"] = bool(data["gifts_visible"])
-    for _k in ("gift_x", "gift_y"):
-        if data.get(_k) is not None:
-            try:
-                STATE[_k] = int(data[_k])
-            except Exception:
-                pass
+    for key, default in _layout_defaults.items():
+        value = data.get(key)
+        STATE[key] = value if _valid_coordinate(value) else default
     for key in DEFAULT_GREEN_SCREEN_STYLE:
         value = _style_value(key, data.get(key))
         if value is not None:
@@ -898,6 +913,7 @@ WM_TRAY_REFRESH = 0x400 + 20
 NIN_BALLOONUSERCLICK = 0x0405   # 用户点了气泡通知(经托盘回调消息 lParam 送达)
 _queue = []             # 点歌等待队列(mid 列表)
 _now_mid = None         # 正在唱的 mid(None=空闲)
+_queue_lock = threading.RLock()
 
 
 @app.on_event("startup")
@@ -1153,6 +1169,11 @@ async def _drive_bgm(direction=None):
 
 def _handle_cmd(data):
     cmd = data.get("cmd")
+    if cmd == "song_vote":
+        # 与评论同队列排队，截止、清票不会越过之前已收到的评论。处理完再回传新状态。
+        if not _song_vote.submit(data.get("action"), data.get("token")):
+            _broadcast()
+        return
     if cmd == "scene":
         sid = data.get("id")
         # 兼容早期客户端的单个数字字符串，避免把 true 或 1.9 误当成开麦。
@@ -1369,8 +1390,9 @@ _GP_CMD = {
     "setlist_color": "setlist_color", "setlist_margin": "setlist_margin",
     "lyric_pt": "lyric_font", "lyric_outline": "lyric_outline",
     "lyric_color": "lyric_color", "lyric_margin": "lyric_margin",
+    "vote_scale": "vote_scale", **{key: key for key in VOTE_TEXT_LIMITS},
 }
-# STATE 键 → (kind, lo, hi):kind 'f'=float / 'i'=int / 'c'=颜色(#rrggbb)
+# STATE 键 → (kind, lo, hi)，f 浮点、i 整数、c 颜色、s 单行文字
 _GP_RANGE = {
     "gift_scale": ("f", 0.4, 2.0), "gift_outline": ("f", 0.0, 3.0), "gift_gap": ("i", 0, 24),
     "gift_color": ("c", 0, 0),
@@ -1378,11 +1400,15 @@ _GP_RANGE = {
     "setlist_color": ("c", 0, 0), "setlist_margin": ("i", 0, 320),
     "lyric_pt": ("i", 16, 56), "lyric_outline": ("f", 0.0, 10.0),
     "lyric_color": ("c", 0, 0), "lyric_margin": ("i", 0, 320),
+    "vote_scale": ("f", 0.4, 1.5),
+    **{key: ("s", 0, limit) for key, limit in VOTE_TEXT_LIMITS.items()},
 }
 
 
 def _style_value(key, value):
     kind, lo, hi = _GP_RANGE[key]
+    if kind == "s":
+        return clean_vote_text(key, value)
     if kind == "c":
         color = value.strip().lower() if isinstance(value, str) else ""
         if len(color) not in (4, 7) or not color.startswith("#"):
@@ -1401,12 +1427,14 @@ def _style_value(key, value):
 
 
 def _style_command(key, value):
+    if key in VOTE_TEXT_LIMITS:
+        return f"{_GP_CMD[key]} {json.dumps(value, ensure_ascii=False)}"
     arg = f"{value:.3f}" if _GP_RANGE[key][0] == "f" else str(value)
     return f"{_GP_CMD[key]} {arg}"
 
 
 def set_style(key, value, save=True):
-    """拖动时预览样式，松手或选色后保存。"""
+    """拖动时预览样式，松手、选色或确认文字后保存。"""
     if key not in _GP_RANGE:
         return
     value = _style_value(key, value)
@@ -1420,8 +1448,14 @@ def set_style(key, value, save=True):
 
 
 def restore_default_style():
-    STATE.update(DEFAULT_GREEN_SCREEN_STYLE)
-    _player_send("style_reset")
+    """同时恢复四页样式和画布内位置，不改变显示开关、礼物内容和当前投票。"""
+    global _song_vote_pos, _layout_revision
+    with _layout_lock:
+        STATE.update(DEFAULT_GREEN_SCREEN_STYLE)
+        STATE.update(_layout_defaults)
+        _song_vote_pos = list(DEFAULT_GREEN_SCREEN_LAYOUT["song_vote_pos"])
+        _layout_revision += 1
+        _player_send(f"style_reset {_layout_revision}")
     _save_persist()
     _threadsafe_broadcast()
 
@@ -1430,7 +1464,7 @@ def restore_default_style():
 def _player_reader(proc):
     """读播放器 stdout:VIS:0/1(可见性)、STATE {json}(进度/播放/调/原唱)。
     更新服务状态并推给客户端，同时处理唱完自动切歌。"""
-    global _player_audio_error
+    global _player_audio_error, _song_vote_pos
     prev_playing = False
     try:
         for line in proc.stdout:
@@ -1455,27 +1489,33 @@ def _player_reader(proc):
                 pitch_before = STATE.get("pitch_visible")
                 font_before = STATE.get("k_font")
                 slv_before = STATE.get("setlist_visible")
-                sly_before = STATE.get("setlist_y")
+                # 启动回填或恢复默认尚在管道中时，旧帧仍可更新播放进度，但不能写回旧坐标。
+                layout_changed = False
+                with _layout_lock:
+                    if proc is _player_proc and st.get("layout_revision", 0) == _layout_revision:
+                        for key in _layout_defaults:
+                            if _valid_coordinate(st.get(key)) and st[key] != STATE[key]:
+                                STATE[key] = st[key]
+                                layout_changed = True
+                        position = _vote_position(st.get("song_vote_pos"))
+                        if position is not None and position != _song_vote_pos:
+                            _song_vote_pos = position
+                            layout_changed = True
                 gv_before = STATE.get("gifts_visible")
-                gx_before = STATE.get("gift_x")
-                gy_before = STATE.get("gift_y")
                 px_before = STATE.get("player_x")
                 py_before = STATE.get("player_y")
                 playing = st["playing"] is True and not st.get("audio_error")
-                # 这 12 项样式只能由服务端修改，忽略 IPC 处理前送出的旧样式回报。
+                # 样式只能由服务端修改，忽略 IPC 处理前送出的旧样式回报。
                 STATE.update({
                     "k_pos": st["pos"], "k_dur": st["dur"], "k_playing": playing,
                     "k_key": st["key"], "k_vocal": st["vocal"], "k_mid": st["mid"],
                     "k_vol": st.get("vol", STATE.get("k_vol", 100)),
-                    # 回读音准线/字体/歌单显隐+位置:让播放器 P/Q/O/Ctrl+↑↓ 也同步缓存(同 key/vocal)
+                    # 回读音准线、字体、歌单显隐，让播放器 P/Q/O 也同步缓存。
                     "pitch_visible": st.get("pitch", STATE.get("pitch_visible", True)),
                     "k_font": st.get("font", STATE.get("k_font", 0)),
                     "setlist_visible": st.get("setlist_show", STATE.get("setlist_visible", True)),
-                    "setlist_y": st.get("setlist_y", STATE.get("setlist_y", 24)),
-                    # 回读礼物菜单显隐(G 键)+ 位置(鼠标拖动):同步缓存 + 推手机
+                    # 回读礼物菜单显隐(G 键)
                     "gifts_visible": st.get("gifts_show", STATE.get("gifts_visible", True)),
-                    "gift_x": st.get("gift_x", STATE.get("gift_x", 24)),
-                    "gift_y": st.get("gift_y", STATE.get("gift_y", 300)),
                     # 播放器窗口桌面位置(拖动记忆,跨重启缓存;仅缓存,不推手机——纯 PC 侧信息)
                     "player_x": st.get("win_x", STATE.get("player_x")),
                     "player_y": st.get("win_y", STATE.get("player_y")),
@@ -1485,10 +1525,8 @@ def _player_reader(proc):
                         or STATE.get("pitch_visible") != pitch_before
                         or STATE.get("k_font") != font_before
                         or STATE.get("setlist_visible") != slv_before
-                        or STATE.get("setlist_y") != sly_before
+                        or layout_changed
                         or STATE.get("gifts_visible") != gv_before
-                        or STATE.get("gift_x") != gx_before
-                        or STATE.get("gift_y") != gy_before
                         or STATE.get("player_x") != px_before
                         or STATE.get("player_y") != py_before):
                     _save_persist()
@@ -1497,8 +1535,10 @@ def _player_reader(proc):
                 ended = (prev_playing and not playing and not st.get("audio_error")
                          and st["dur"] > 0 and st["pos"] >= st["dur"] - 800)
                 prev_playing = playing
-                if ended and _now_mid is not None and st.get("mid") == _now_mid:
-                    k_advance_paused()
+                if ended:
+                    with _queue_lock:
+                        if _now_mid is not None and st.get("mid") == _now_mid:
+                            k_advance_paused()
                 _threadsafe_broadcast()
     except Exception:
         LOG.exception("[PLAYER] 读取播放器管道失败")
@@ -1521,7 +1561,7 @@ def _report_audio_error(message):
 
 def start_player(*, show_on_start=False):
     """拉起暂停的播放器。显隐指令触发重启时，先恢复样式再打开窗口。"""
-    global _player_proc
+    global _player_proc, _layout_revision
     send = _player_write if show_on_start else _player_send
     try:
         output = current_settings().player
@@ -1537,6 +1577,9 @@ def start_player(*, show_on_start=False):
             creationflags=0x08000000 | 0x00008000,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=1,
         )
+        with _layout_lock:
+            _layout_revision += 1
+            revision = _layout_revision
         _set_player_flags(player_visible=False, k_playing=False)
         threading.Thread(target=_player_reader, args=(_player_proc,), daemon=True, name="player-reader").start()
         # 把持久缓存里的演唱音量、音准线显隐、歌词字体、顶端歌单下发过去(重启继承播放器默认值)
@@ -1544,10 +1587,10 @@ def start_player(*, show_on_start=False):
         send("pitch " + ("1" if STATE.get("pitch_visible", True) else "0"))
         send("font " + str(int(STATE.get("k_font", 0))))
         send("setlist_show " + ("1" if STATE.get("setlist_visible", True) else "0"))
-        send("setlist_y " + str(int(STATE.get("setlist_y", 24))))
+        send(f"setlist_y {STATE['setlist_y']}")
         # 礼物菜单:显隐 + 位置 + 内容(拉起必推,绕过去重缓存)
         send("gifts_show " + ("1" if STATE.get("gifts_visible", True) else "0"))
-        send("gift_pos %d %d" % (int(STATE.get("gift_x", 24)), int(STATE.get("gift_y", 300))))
+        send(f"gift_pos {STATE['gift_x']} {STATE['gift_y']}")
         for key, default in DEFAULT_GREEN_SCREEN_STYLE.items():
             value = STATE[key]
             if value != default:
@@ -1556,6 +1599,9 @@ def start_player(*, show_on_start=False):
             send("pos %d %d" % (int(STATE["player_x"]), int(STATE["player_y"])))
         send("performer " + str(STATE.get("performer", "八门官上")))
         _push_setlist(force=True, send=send)
+        send("song_vote_pos auto" if _song_vote_pos is None else "song_vote_pos %d %d" % tuple(_song_vote_pos))
+        send(f"layout_revision {revision}")
+        _push_vote(_song_vote.board, send=send)
         if show_on_start:
             send("show")
         # 礼物图标缺缓存会下载，让它独立补齐，以免拖慢服务就绪或冷启打开歌词。
@@ -1757,6 +1803,7 @@ def _request_desktop_panel(*, toggle=False, activate=True, open_stage=False):
                 _ui_root, url=_desktop_remote["remote_url"],
                 invoke=_invoke_desktop_action,
                 is_playing=lambda: STATE["k_playing"],
+                votes=_song_vote,
                 read_state=_desktop_snapshot, preferences=_desktop_preferences,
                 save_preferences=_save_desktop_preferences, on_visibility=_set_desktop_visibility,
             )
@@ -1849,7 +1896,46 @@ def _build_edit_form(container, mid, on_saved):
                  [("歌名", meta.get("title") or ""), ("歌手", meta.get("artist") or "")], save)
 
 
-_last_setlist_pushed = None   # 上次已推给播放器的歌单(去重用)
+_last_vote_pushed = None
+
+
+def _push_vote(board, *, send=None):
+    """只把前三的歌名和票数送给本机绿幕。播放器重启时强制补发当前画面。"""
+    global _last_vote_pushed
+    overlay = {"visible": False}
+    if board["visible"]:
+        overlay.update(visible=True, locked=board["locked"], paused=board["paused"],
+                       top=board["top"][:3])
+    if send is None and overlay == _last_vote_pushed:
+        return
+    _last_vote_pushed = overlay
+    (send or _player_send)("song_vote " + json.dumps(overlay, ensure_ascii=False))
+
+
+def _publish_vote(remote, board):
+    _push_vote(board)
+    with _setlist_lock:
+        # 曲库线程可能刚刚更新歌单，不能用 Tk 的旧快照覆盖最新的可用性。
+        current = dict(remote, available=bool(_song_vote.catalog))
+        if STATE["song_vote"] == current:
+            return
+        STATE["song_vote"] = current
+    _threadsafe_broadcast()
+
+
+def _schedule_winner(mid, title):
+    # 只接受本轮锁定的曲目，不能让遥控端传入任意歌曲或把已改名的版本排进队列。
+    current = library.song_meta(mid)
+    if not current or viewer_title(current.get("title")) != title:
+        return False
+    k_enqueue(mid, first=True)
+    return True
+
+
+_song_vote = SongVote(_publish_vote, _schedule_winner)
+STATE["song_vote"] = _song_vote.remote
+_last_setlist_pushed = None
+_setlist_lock = threading.Lock()
 
 
 def _push_setlist(force=False, *, send=None):
@@ -1858,15 +1944,26 @@ def _push_setlist(force=False, *, send=None):
     (bump_play→_on_lib_change)都会重推同样内容,播放器白白重建滚动 pixmap(GUI 线程字体渲染)、
     与音频回调抢 GIL → 正在播的歌卡顿一下。播放器侧也有同样守卫,双保险。"""
     global _last_setlist_pushed
-    titles = []
-    for m in STATE.get("setlist", []):
-        t = (library.song_meta(m) or {}).get("title", "").strip()
-        if t:
-            titles.append(t)
-    if not force and titles == _last_setlist_pushed:
-        return
-    _last_setlist_pushed = titles
-    (send or _player_send)("setlist " + json.dumps(titles, ensure_ascii=False))
+    # 曲库回调和 Tk 勾选可能交错。歌单字幕和下一轮选项共用一份快照，同名换版本也得更新。
+    with _setlist_lock:
+        songs = []
+        for mid in STATE.get("setlist", []):
+            title = (library.song_meta(mid) or {}).get("title", "").strip()
+            if title:
+                songs.append((mid, title))
+        if not force and songs == _last_setlist_pushed:
+            return
+        _last_setlist_pushed = songs
+        _song_vote.catalog = ballot((mid, viewer_title(title)) for mid, title in songs)
+        # 首次打开网页前还没有场控轮询，手机也应能区分歌单为空和场控未连接。
+        available = bool(_song_vote.catalog)
+        changed = STATE["song_vote"]["available"] != available
+        if changed:
+            STATE["song_vote"] = dict(STATE["song_vote"], available=available)
+        titles = [title for _, title in songs]
+        (send or _player_send)("setlist " + json.dumps(titles, ensure_ascii=False))
+    if changed:
+        _threadsafe_broadcast()
 
 
 _gift_delivery_exec = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="player-gifts")
@@ -2752,6 +2849,15 @@ def _player_load(mid):
         _player_send("key " + str(k))
 
 
+def _queue_action(fn):
+    """串行处理手机队列操作、场控确认榜首和播放器自然结束，防止尾奏时跳歌。"""
+    @wraps(fn)
+    def run(*args, **kwargs):
+        with _queue_lock:
+            return fn(*args, **kwargs)
+    return run
+
+
 def k_advance_paused():
     """自然唱完时调用:把下一首装载到**开头并保持暂停**(等主播手动开唱),队空则清空当前曲。
     这样歌曲间歇 BGM 能顶上——手机端"演唱↔BGM 联动"看到演唱停止,**缓冲 2 秒后**自动恢复它
@@ -2767,6 +2873,7 @@ def k_advance_paused():
     _sync_queue_state()
 
 
+@_queue_action
 def k_play_next():
     """播放队列下一首(队空则空闲暂停)。静默切歌:不发 show,
     窗口显隐维持原状，由用户经主窗口或遥控手动控制。"""
@@ -2781,6 +2888,7 @@ def k_play_next():
     _sync_queue_state()
 
 
+@_queue_action
 def k_play_mid(mid):
     """从曲库直接播放某首:立即 `load+play`——**有歌在播则=切歌**(静默,不发 show)。
     不入队,`_queue` 保持不变(本首自然唱完后仍按队列续)。供曲库管理窗"播放"按钮用。"""
@@ -2793,15 +2901,20 @@ def k_play_mid(mid):
     _sync_queue_state()
 
 
-def k_enqueue(mid):
+@_queue_action
+def k_enqueue(mid, *, first=False):
     """点歌:入队;若当前空闲则把这首装到**开头并暂停**(不自动开唱),等主播手动开唱。
     与"唱完切下一首暂停"(k_advance_paused)一致:队列空时新点的第一首也不自动播,
     保持 BGM 顶着,由主播按播放键开唱。"""
     global _now_mid
     if not mid:
         return
-    library.bump_play(mid)                 # 点歌次数 +1(手机端点歌列表默认按次数倒序)
-    _queue.append(mid)
+    if first and mid in _queue:
+        # 已在等待队列时仅置顶一条，不重复加歌、计次或删掉其他手动点歌。
+        _queue.remove(mid)
+    else:
+        library.bump_play(mid)
+    _queue.insert(0 if first else len(_queue), mid)
     if _now_mid is None:
         _now_mid = _queue.pop(0)
         _player_load(_now_mid)             # load + 应用曲库存的默认调式
@@ -2820,17 +2933,20 @@ def _resume_paused(mid, position):
     _sync_queue_state()
 
 
+@_queue_action
 def k_remove(idx):
     if 0 <= idx < len(_queue):
         _queue.pop(idx)
     _sync_queue_state()
 
 
+@_queue_action
 def k_clear():
     _queue.clear()
     _sync_queue_state()
 
 
+@_queue_action
 def k_move(frm, to):
     """队列重排:把第 frm 首移到第 to 位(手机长按拖动 / 置顶)。"""
     if 0 <= frm < len(_queue) and 0 <= to < len(_queue) and frm != to:
@@ -2843,9 +2959,10 @@ def _lib_delete(mid):
     正在唱的歌(_now_mid)已把音频载进播放器内存,删文件不影响当前这遍(只是不再在库/队列)。"""
     if mid in STATE.get("setlist", []):
         set_setlist_member(mid, False)          # 出歌单 + 存盘 + 推播放器/手机
-    if mid in _queue:
-        _queue[:] = [m for m in _queue if m != mid]
-        _sync_queue_state()                     # 推队列(手机点歌抽屉)
+    with _queue_lock:
+        if mid in _queue:
+            _queue[:] = [m for m in _queue if m != mid]
+            _sync_queue_state()                     # 推队列(手机点歌抽屉)
     library.delete(mid)                         # 删文件 + 清单 + _on_lib_change(刷托盘 + 推库列表)
 
 
@@ -3295,20 +3412,20 @@ def _open_gift_window(selftest=False):
 
 
 def _open_style_window(selftest=False):
-    """调节绿幕礼物、歌单和歌词。滑杆本地跟手，预览合并发送，提交立即落盘。"""
+    """分页面编辑绿幕样式。滑杆合并预览，只在提交时向观众展示新标题。"""
 
     def _win():
         global _style_root
         try:
             import tkinter as tk
-            from tkinter import colorchooser, messagebox
+            from tkinter import colorchooser, messagebox, ttk
             import desktop_theme as ui
             from desktop_slider import Slider
 
             root = app_icon.create_tk_root() if selftest else tk.Toplevel(_ui_root)
             root.title("绿幕样式控制")
             ui.install(root)
-            set_editor_geometry(root, 500, 564, minimum=(456, 506))
+            set_editor_geometry(root, 500, 364, minimum=(456, 334))
             _style_root = root
             if not selftest:
                 def _on_closed():
@@ -3321,13 +3438,22 @@ def _open_style_window(selftest=False):
                 return ui.px(root, n)
 
             root.grid_columnconfigure(0, weight=1)
-            header = ui.header(root, "绿幕样式", "调整时实时预览，松开滑杆或选色即保存", icon="style")
+            header = ui.header(root, "绿幕样式", "拖动实时预览，文字按回车或移开焦点保存", icon="style")
             header.grid(row=0, column=0, sticky="ew")
             status = tk.Label(header, text="自动保存", fg=ui.MUTED, font=ui.font(root, 12))
             status.pack(side="right")
             sync_controls = {}
             previews = {}
             pending_values = {}
+            root.grid_rowconfigure(2, weight=1)
+            tabs = tk.Frame(root)
+            tabs.grid(row=1, column=0, sticky="ew", padx=px(16), pady=(0, px(8)))
+            style = ttk.Style(root)
+            style.layout("Green.TNotebook.Tab", [])
+            style.layout("Green.TNotebook", [("Notebook.padding", {"sticky": "nswe"})])
+            pages = ttk.Notebook(root, style="Green.TNotebook", takefocus=False)
+            pages.grid(row=2, column=0, sticky="nsew", padx=px(16))
+            tab_buttons = []
 
             def _commit(key, value):
                 if key in previews:
@@ -3371,17 +3497,27 @@ def _open_style_window(selftest=False):
                 slider.grid(row=row, column=1, sticky="ew", padx=px(8))
                 parent.grid_rowconfigure(row, weight=1)
 
-            def section(index, title, hint, icon, key):
-                root.grid_rowconfigure(index, weight=1, uniform="groups")
-                card = tk.Frame(root, bg=ui.CARD, padx=px(13), pady=px(7))
-                card.grid(row=index, column=0, padx=px(16), pady=(px(8) if index > 1 else 0, 0), sticky="nsew")
+            def _select(index):
+                # Tk 隐藏页面后仍可能把按键交给原来的输入框。
+                tab_buttons[index][0].focus_set()
+                pages.select(index)
+
+            def section(title, hint, icon, key=None):
+                index = len(tab_buttons)
+                tabs.grid_columnconfigure(index, weight=1, uniform="tabs")
+                tab = ui.button(tabs, title, lambda: _select(index), icon=icon,
+                                font=ui.font(root, 13, True), padx=px(4))
+                tab.grid(row=0, column=index, sticky="ew", padx=(px(4) if index else 0, 0))
+                tab_buttons.append((tab, icon))
+                card = tk.Frame(pages, bg=ui.CARD, padx=px(14), pady=px(12))
+                pages.add(card, text=title)
                 card.grid_columnconfigure(1, weight=1)
                 head = tk.Frame(card, bg=ui.CARD)
-                head.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, px(3)))
-                tk.Label(head, text=" " + title, image=ui.icon(root, icon, 16, ui.ACCENT), compound="left",
-                         font=ui.font(root, 14, True), fg=ui.TEXT, bg=ui.CARD).pack(side="left")
-                tk.Label(head, text=hint, fg=ui.MUTED, bg=ui.CARD,
-                         font=ui.font(root, 12)).pack(side="left", padx=px(8))
+                head.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, px(8)))
+                tk.Label(head, text=hint, fg=ui.TEXT, bg=ui.CARD,
+                         font=ui.font(root, 13, True)).pack(side="left")
+                if key is None:
+                    return card
 
                 swatch = tk.PhotoImage(master=root, width=px(14), height=px(14))
 
@@ -3404,18 +3540,82 @@ def _open_style_window(selftest=False):
                 _sync(STATE[key])
                 return card
 
-            gift = section(1, "礼物菜单", "在绿幕上拖动定位", "gift", "gift_color")
+            def text_row(parent, row, label, key):
+                limit = VOTE_TEXT_LIMITS[key]
+                var = tk.StringVar(root, value=STATE[key])
+                tk.Label(parent, text=label, bg=ui.CARD, fg=ui.MUTED).grid(row=row, column=0, sticky="w")
+                entry = tk.Entry(parent, textvariable=var, width=1)
+                entry.grid(row=row, column=1, sticky="ew", padx=px(8))
+                counter = tk.Label(parent, bg=ui.CARD, fg=ui.MUTED, font=ui.font(root, 11))
+                counter.grid(row=row, column=2, sticky="e")
+                parent.grid_rowconfigure(row, weight=1)
+
+                def _edit(*_):
+                    value = var.get()
+                    single_line = value.replace("\r", "").replace("\n", "")[:limit]
+                    if value != single_line:
+                        var.set(single_line)
+                    counter.configure(text=f"{len(single_line)}/{limit}")
+                    if single_line != STATE[key]:
+                        pending_values[key] = single_line
+                        status.configure(text="编辑中", fg=ui.ACCENT)
+                    else:
+                        pending_values.pop(key, None)
+                        if not pending_values:
+                            status.configure(text="已保存", fg=ui.OK)
+
+                trace = var.trace_add("write", _edit)
+                entry.bind("<Destroy>", lambda _: var.trace_remove("write", trace))
+                sync_controls[key] = var.set
+                counter.configure(text=f"{len(var.get())}/{limit}")
+                entry.bind("<Return>", lambda _: _commit_text(key))
+                entry.bind("<FocusOut>", lambda _: _commit_text(key))
+
+            def _commit_text(key):
+                if key in pending_values:
+                    value = clean_vote_text(key, pending_values[key])
+                    _commit(key, value)
+                    sync_controls[key](value)
+
+            gift = section("礼物菜单", "在绿幕上拖动定位", "gift", "gift_color")
             slider_row(gift, 1, "整体尺寸", "gift_scale", 5, percent=True)
             slider_row(gift, 2, "描边粗细", "gift_outline", .1)
             slider_row(gift, 3, "卡片间距", "gift_gap", 1)
-            playlist = section(2, "滚动歌单", "在绿幕上竖直拖动", "list", "setlist_color")
+            playlist = section("滚动歌单", "在绿幕上竖直拖动", "list", "setlist_color")
             slider_row(playlist, 1, "字体大小", "setlist_pt", 1)
             slider_row(playlist, 2, "描边粗细", "setlist_outline", .5)
             slider_row(playlist, 3, "左右边距", "setlist_margin", 4)
-            lyrics = section(3, "歌词", "固定在绿幕底部", "lyrics", "lyric_color")
+            lyrics = section("歌词", "固定在绿幕底部", "lyrics", "lyric_color")
             slider_row(lyrics, 1, "字体大小", "lyric_pt", 1)
             slider_row(lyrics, 2, "描边粗细", "lyric_outline", .5)
             slider_row(lyrics, 3, "左右边距", "lyric_margin", 4)
+            vote = section("点歌榜", "绿幕显示前三名，歌名最多显示 5 个字", "wave")
+            slider_row(vote, 1, "整体大小", "vote_scale", 1, percent=True)
+            text_row(vote, 2, "主标题", "vote_title")
+            text_row(vote, 3, "副标题", "vote_subtitle")
+            tk.Label(vote, text="留空恢复该行默认文字。投票暂停或截止时，副标题显示投票状态。",
+                     font=ui.font(root, 11), bg=ui.CARD, fg=ui.MUTED).grid(
+                         row=4, column=0, columnspan=3, sticky="w", pady=(px(6), 0))
+
+            def _switched(_):
+                selected = pages.index("current")
+                if selected != pages.index(vote):
+                    for key in VOTE_TEXT_LIMITS:
+                        _commit_text(key)
+                for i, (tab, icon) in enumerate(tab_buttons):
+                    bg, fg = (ui.ACTIVE, ui.ACCENT) if i == selected else (ui.CARD, ui.MUTED)
+                    tab.configure(bg=bg, fg=fg, highlightbackground=bg, activeforeground=fg,
+                                  image=ui.icon(root, icon, 15, fg))
+
+            pages.bind("<<NotebookTabChanged>>", _switched)
+            if STATE["song_vote"]["visible"]:
+                pages.select(vote)
+
+            def _next_page(_):
+                _select((pages.index("current") + 1) % len(tab_buttons))
+                return "break"
+
+            root.bind("<Control-Tab>", _next_page)
 
             def _cancel_previews():
                 for job in previews.values():
@@ -3432,8 +3632,8 @@ def _open_style_window(selftest=False):
             def _confirm_reset():
                 confirmed = messagebox.askyesno(
                     "恢复默认样式",
-                    "确定将礼物菜单、歌单和歌词的样式恢复为软件默认值吗？\n"
-                    "当前 12 项样式会被覆盖，礼物内容和位置保持不变。",
+                    "将四页样式、榜单两行标题和绿幕内的拖动位置全部恢复默认吗？\n"
+                    "礼物内容、显示开关、窗口位置和当前投票保持不变。",
                     parent=root, icon=messagebox.WARNING, default=messagebox.NO,
                 )
                 if confirmed and root.winfo_exists():
@@ -3445,8 +3645,8 @@ def _open_style_window(selftest=False):
                     status.configure(text="已恢复默认", fg=ui.OK)
 
             actions = tk.Frame(root)
-            actions.grid(row=4, column=0, sticky="ew", padx=px(16), pady=px(10))
-            ui.button(actions, "恢复默认", _confirm_reset, icon="reset").pack(side="left")
+            actions.grid(row=3, column=0, sticky="ew", padx=px(16), pady=px(10))
+            ui.button(actions, "恢复全部默认", _confirm_reset, icon="reset").pack(side="left")
             ui.button(actions, "完成", root.destroy, kind="primary", icon="check").pack(side="right")
             root.bind("<Escape>", lambda e: root.destroy())
             root.bind("<Destroy>", _finish_edits, add="+")

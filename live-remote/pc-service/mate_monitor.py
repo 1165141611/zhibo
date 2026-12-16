@@ -2,7 +2,6 @@
 
 import argparse
 import asyncio
-from collections import deque
 from contextlib import suppress
 from datetime import datetime
 from queue import SimpleQueue
@@ -16,6 +15,7 @@ import win32gui
 
 import desktop_theme as ui
 from desktop_dpi import enable_desktop_dpi_awareness
+from mate_events import BoardRefresh, DyRows, board_history, comment_rows, event_batch
 from mate_source import find_main
 from mate_thumbnail import Thumbnail, fit_rect
 
@@ -70,35 +70,52 @@ def donor_label(comment, gifts):
     if not comment.get("song"):
         return ""
     viewer = comment.get("viewer")
+    source = comment.get("source")
     if viewer:
-        if comment.get("source") == "dy-bot" and comment.get("both_in_web"):
+        if source == "dy-bot":
+            if comment.get("both_in_web"):
+                return "送礼观众 · 点歌"
+            if isinstance(gifts, DyRows):
+                return "送礼观众 · 点歌" if viewer in gifts.by_viewer else ""
+        if any(g.get("source") == source and g.get("viewer") == viewer for g in gifts):
             return "送礼观众 · 点歌"
-        if any(g.get("source") == comment.get("source") and g.get("viewer") == viewer for g in gifts):
-            return "送礼观众 · 点歌"
-    elif comment.get("source") != "dy-bot":
+    elif source != "dy-bot":
         name = comment["name"]
         if name and "*" not in name and any(g["name"] == name for g in gifts):
             return "同名送礼 · 点歌"
     return ""
 
 
-def record_event(events, msg):
-    """记录后返回所在栏。互动提示与评论共用左栏，但不参与送礼、点歌匹配。"""
+def record_event(events, msg, *, offset=None):
+    """返回主栏以便计数。管理员评论另在预览下方显示，普通消息不打断该区翻看。"""
     kind = msg["kind"]
     if kind in ("emotes", "palette"):
         from mate_palette import attach_emotes
-        for row in events["comment"]:
+        for row in comment_rows(events):
             if row.get("source") == "dy-bot":
                 attach_emotes(row, msg["emotes"])
         return
-    if kind == "gift" and msg.get("source") == "dy-bot" and msg.get("viewer"):
-        for row in events["comment"]:
-            if (row["kind"] == "comment" and row.get("source") == "dy-bot"
-                    and row.get("viewer") == msg["viewer"]):
-                row["both_in_web"] = True
-    msg["time"] = "已有" if msg["snapshot"] else datetime.now().strftime("%H:%M")
+    if kind == "gift" and msg.get("source") == "dy-bot" and (viewer := msg.get("viewer")):
+        # 送礼后从两栏待匹配记录中取出该观众，连击无需反复回扫。兼容传入普通队列的调用方。
+        for column in ("comment", "admin"):
+            rows = events.get(column, ())
+            if isinstance(rows, DyRows):
+                for row in rows.by_viewer.pop(viewer, ()):
+                    row["both_in_web"] = True
+            else:
+                for row in rows:
+                    if (row["kind"] == "comment" and row.get("source") == "dy-bot"
+                            and row.get("viewer") == viewer):
+                        row["both_in_web"] = True
+    msg["time"] = "已有" if msg["snapshot"] else datetime.now().time().isoformat(timespec="minutes")
     column = "comment" if kind in ("like", "follow") else kind
     rows = events[column]
+    if offset is not None and not msg.get("_hidden"):
+        offset[column] = 0
+    if kind == "comment" and msg.get("is_admin") is True and "admin" in events:
+        events["admin"].appendleft(msg)
+        if offset is not None and not msg.get("_hidden"):
+            offset["admin"] = 0
     if kind == "gift":
         unit = msg.get("unit_price")
         if (type(unit) is int and 0 <= unit < 9 and msg.get("viewer") and msg.get("gift_id")
@@ -128,7 +145,7 @@ def record_event(events, msg):
 
 class Monitor:
     def __init__(self, root, source, ocr=False, web=None, events_file=None, dy=None, history=None,
-                 pinned_windows=None, art=None, online=None, hide_online=False):
+                 pinned_windows=None, art=None, online=None, hide_online=False, song_vote=None):
         self.root = root
         self.source = source
         self.pinned_windows = pinned_windows
@@ -136,6 +153,7 @@ class Monitor:
         self.dy = dy is not None or history is not None
         self.online = online
         self.hide_online = hide_online
+        self.song_vote = song_vote
         self.web = web is not None or self.dy
         self.closed = False
         self.events_file = events_file
@@ -149,8 +167,9 @@ class Monitor:
         self.snapshot_donors = set()
         self.ready = set()
         self.error = ""
-        self.events = history if history is not None else {"gift": deque(maxlen=80), "comment": deque(maxlen=80)}
-        self.offset = {"gift": 0, "comment": 0}
+        self.events = history if history is not None else board_history(dy=self.dy)
+        self._refresh = BoardRefresh()
+        self.offset = dict.fromkeys(self.events, 0)
         if history is not None:
             # 控制台持有网页和消息队列，全屏窗口只负责绘制这一份历史。
             self.ready = {"gift", "comment"}
@@ -251,7 +270,13 @@ class Monitor:
         self.thumb.show(self.source.preview, self.preview_rect)
         self.width = self.preview_rect[0]
         for kind, panel in self.panels.items():
-            if self.width < 140:
+            if kind == "admin":
+                left, _, right, bottom = self.preview_rect
+                if right - left < 140 or self.h - bottom < 100:
+                    panel.place_forget()
+                else:
+                    panel.place(x=left, y=bottom, width=right - left, height=self.h - bottom)
+            elif self.width < 140:
                 panel.place_forget()
             else:
                 panel.place(x=0 if kind == "comment" else self.w - self.width, y=0,
@@ -330,9 +355,8 @@ class Monitor:
         self._later(1200, self.check)
 
     def poll(self):
-        changed = False
-        while not self.queue.empty():
-            msg = self.queue.get()
+        changes, control = 0, False
+        for msg in event_batch(self.queue):
             if msg is None:
                 self.close()
                 return
@@ -353,22 +377,29 @@ class Monitor:
                 self.online = None
             elif msg.get("kind") == "online":
                 self.online = msg["count"]
+            elif msg.get("kind") == "history":
+                self.events, self.online = msg["rows"], msg["online"]
+                self.offset = dict.fromkeys(self.events, 0)
             elif msg.get("kind") == "reset":
                 self.online = None
                 for rows in self.events.values():
                     rows.clear()
-                self.offset = {"gift": 0, "comment": 0}
+                if feed := getattr(self, "feed", None):
+                    feed.reset_room()
+                self.offset = dict.fromkeys(self.events, 0)
                 self.ready.clear()
             else:
-                column = record_event(self.events, msg)
-                if msg["kind"] == "palette":
-                    self.feed.art.prefetch(msg["emotes"].values())
-                elif column:
-                    self.offset[column] = 0
-            changed = True
-        if changed:
+                record_event(self.events, msg, offset=self.offset)
+                if msg["kind"] == "palette" and (feed := getattr(self, "feed", None)):
+                    feed.art.prefetch(msg["emotes"].values())
+            if isinstance(msg, dict) and msg.get("kind") not in ("reset", "history"):
+                changes += 1
+            else:
+                control = True
+        if self._refresh.due(changes, force=control):
             self.draw()
-        self._later(16 if self.dy else 180, self.poll)
+        delay = 16 if self.dy else 180
+        self._later(delay if self.queue.empty() else 5, self.poll)
 
     def scroll(self, kind, delta):
         if self.feed:

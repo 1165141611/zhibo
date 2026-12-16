@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from mate_dy_view import BoardSession, HostMessages, RoomFeed, bundle, console_event, listen
+from mate_events import BoardRefresh
 from mate_monitor import Monitor, donor_label
 
 
@@ -82,6 +83,7 @@ class RoomFeedTests(unittest.TestCase):
         feed = RoomFeed("123")
         monitor = Monitor.__new__(Monitor)
         monitor.root, monitor.draw = Mock(), Mock()
+        monitor._refresh = BoardRefresh()
         monitor._timers, monitor.closed = set(), False
         monitor.queue, monitor.dy, monitor.offset = SimpleQueue(), True, {}
         monitor.ready = set()
@@ -103,6 +105,82 @@ class RoomFeedTests(unittest.TestCase):
             session.close()
             self.assertFalse(session.worker.is_alive())
 
+    def test_standalone_keeps_rolling_history_while_waiting_and_hands_off_once(self):
+        session = BoardSession("123")
+        session._emit(dict(kind="comment", text="旧房间", snapshot=False, is_admin=True))
+        session._emit(dict(kind="online", count=99))
+        session._status("reset")
+        self.assertIsNone(session._online)
+        self.assertFalse(any(session._history.values()))
+        session._status("connected")
+        session._emit(dict(kind="palette", emotes={"[图]": "预热图"}))
+        for i in range(1000):
+            session._emit(dict(kind="comment", text=str(i), viewer=str(i), source="dy-bot",
+                               is_admin=i % 10 == 0, snapshot=False))
+            session._emit(dict(kind="gift", viewer=str(i), source="dy-bot", count=1,
+                               text="花", snapshot=False))
+            session._emit(dict(kind="online", count=i))
+        self.assertTrue(session.queue.empty())
+        history = session._history
+        self.assertEqual([len(rows) for rows in history.values()], [80, 80, 80])
+        self.assertTrue(history["admin"][-1]["both_in_web"])
+        session._status("board")
+        session._status("board")
+        self.assertIsNone(session._history)
+        session._emit(dict(kind="comment", text="打开后", snapshot=False))
+        self.assertEqual(history["comment"][0]["text"], "999")
+        self.assertEqual(session.queue.qsize(), 4)  # 最新连接状态、预热、历史、打开后的评论
+        monitor = Monitor.__new__(Monitor)
+        monitor.events, monitor.queue = {k: deque() for k in history}, session.queue
+        monitor.offset = dict.fromkeys(history, 0)
+        monitor.dy, monitor.ready, monitor._refresh = True, set(), BoardRefresh()
+        monitor.draw, monitor._later = Mock(), Mock()
+        monitor.poll()
+        self.assertIs(monitor.events, history)
+        self.assertEqual(monitor.online, 999)
+        self.assertEqual(history["comment"][0]["text"], "打开后")
+        self.assertEqual(history["admin"][0]["text"], "990")
+        self.assertEqual(len(history["comment"]), 80)
+        monitor.draw.assert_called_once()
+        session._status("reset")
+        monitor.poll()
+        self.assertFalse(any(history.values()))
+        self.assertIsNone(monitor.online)
+
+    def test_standalone_coalesces_reconnects_and_palette_until_first_board(self):
+        session = BoardSession("123")
+        for i in range(12):
+            session._status("connected")
+            session._emit(dict(kind="palette", emotes={"[旧]": str(i)}))
+            session._status("disconnected")
+            session._status("reset")
+        self.assertFalse(session._warm_icons)
+        self.assertIsNone(session._waiting_status)
+        session._status("ready")
+        session._status("connected")
+        session._emit(dict(kind="palette", emotes={f"[{i}]": str(i) for i in range(480)}))
+        session._emit(dict(kind="palette", emotes={"[0]": "新签名", "[新]": "新图"}))
+        session._emit(dict(kind="online", count=0))
+        self.assertTrue(session.queue.empty())
+        session._status("board")
+        session._status("disconnected")
+        session._status("reset")
+        session._status("connected")
+        session._emit(dict(kind="palette", emotes={"[其他]": "图"}))
+        self.assertEqual(session.queue.get_nowait(), {"gift", "comment"})
+        icons = session.queue.get_nowait()["emotes"]
+        self.assertEqual(len(icons), 480)
+        self.assertNotIn("[旧]", icons)
+        self.assertNotIn("[1]", icons)
+        self.assertEqual(icons["[0]"], "新签名")
+        self.assertEqual(icons["[新]"], "新图")
+        self.assertEqual(session.queue.get_nowait()["online"], 0)
+        self.assertIsInstance(session.queue.get_nowait(), str)
+        self.assertEqual(session.queue.get_nowait(), {"kind": "reset"})
+        self.assertEqual(session.queue.get_nowait(), {"gift", "comment"})
+        self.assertEqual(session.queue.get_nowait()["emotes"], {"[其他]": "图"})
+        self.assertTrue(session.queue.empty())
+
     def test_board_request_and_stop(self):
         def mock_listen(room, emit, status, *, board_stop, commands):
             status("ready")
@@ -118,7 +196,6 @@ class RoomFeedTests(unittest.TestCase):
             self.assertTrue(session.stop.is_set())
             session.close()
             self.assertFalse(session.worker.is_alive())
-            self.assertIsInstance(session.queue.get_nowait(), str)
             self.assertEqual(session.queue.get_nowait(), {"gift", "comment"})
             self.assertIsNone(session.queue.get_nowait())
 

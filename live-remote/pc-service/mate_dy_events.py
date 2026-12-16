@@ -2,12 +2,17 @@
 
 import re
 from collections import OrderedDict
+from functools import lru_cache
 from hashlib import blake2s
 from secrets import token_bytes
 from time import monotonic
 
 from mate_events import song_candidate
 from mate_web import room_number
+
+
+# 若评论只带红色「管」徽章，就用已核对的静态图标键识别，兼容 CDN 分片和签名变化。
+_ADMIN_BADGE_KEY = "8efbf8dbdaea61bd88f5986e0f2a7a2a"
 
 
 def _display_text(value, limit):
@@ -34,9 +39,13 @@ def sticker_update(event):
     return dict(kind="emotes", emotes=icons) if icons else None
 
 
-def _appearance(user, event, text):
+def _is_admin_badge(url):
+    from mate_art import asset_key
+    return asset_key(url) == _ADMIN_BADGE_KEY
+
+
+def _appearance(user, event, text, image_url, is_admin_badge):
     """只保留该条互动展示所需的内容，不传入整份用户资料。"""
-    from mate_art import image_url
     extra = {}
     level = user.get("payLevel")
     if type(level) is int and 0 < level <= 999:
@@ -47,6 +56,10 @@ def _appearance(user, event, text):
         badges = dict.fromkeys(url for raw in user["badges"][:8] if (url := image_url(raw)))
         if badges:
             extra["badges"] = list(badges)
+    if event["type"] == "chat":
+        badges = extra.get("badges", ())
+        if user.get("isAdmin") is True or any(is_admin_badge(url) for url in badges):
+            extra["is_admin"] = True
     club = user.get("fansClub")
     if isinstance(club, dict):
         level = club.get("level")
@@ -92,10 +105,24 @@ class DyEvents:
         self._seen = OrderedDict()
         self._combos = OrderedDict()
         self._catalog = None
+        self._images = {}
+        self._is_admin_badge = lru_cache(maxsize=128)(_is_admin_badge)
+
+    def _image_url(self, raw):
+        """仅在本次会话复用已验证的完整地址。签名变化仍需重新校验。"""
+        if not isinstance(raw, str):
+            return ""
+        if raw in self._images:
+            return self._images[raw]
+        from mate_art import image_url
+        if url := image_url(raw):
+            if len(self._images) >= 512:
+                self._images.pop(next(iter(self._images)))
+            self._images[url] = url
+        return url
 
     def _gift_details(self, gift, extra):
         """单价按推送优先、目录补缺。同名礼物可能属于不同价位，禁止只按名称推断。"""
-        from mate_art import image_url
         from mate_gifts import catalog_rows
 
         gid = _identifier(gift.get("id"))
@@ -116,7 +143,7 @@ class DyEvents:
         cached = match.get("diamond")
         if type(cached) is int and 0 < cached <= 2**31 - 1:
             extra.setdefault("unit_price", cached)
-        if "gift_image" not in extra and (image := image_url(match.get("icon_url"))):
+        if "gift_image" not in extra and (image := self._image_url(match.get("icon_url"))):
             extra["gift_image"] = image
 
     def viewer_id(self, uid) -> str:
@@ -192,7 +219,7 @@ class DyEvents:
             count = self._gift_delta(viewer, gift, count)
             if not count:
                 return None
-        details = _appearance(user, event, text)
+        details = _appearance(user, event, text, self._image_url, self._is_admin_badge)
         if kind == "gift":
             self._gift_details(gift, details)
         return dict(kind=kind, name=name, text=text,

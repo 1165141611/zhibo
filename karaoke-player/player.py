@@ -21,7 +21,6 @@ import sys
 import os
 import json
 import math
-import re
 import time
 import threading
 from bisect import bisect_left, bisect_right
@@ -34,8 +33,10 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from assets import Song, load_pcm
 import app_icon
 from audio_engine import AudioEngine
-from green_screen_style import DEFAULT_GREEN_SCREEN_STYLE
+from green_screen_style import (DEFAULT_GREEN_SCREEN_LAYOUT, DEFAULT_GREEN_SCREEN_STYLE,
+                                VOTE_TEXT_LIMITS, clean_vote_text)
 from smtc_publisher import SmtcPublisher
+from song_title import viewer_title as _viewer_title
 
 # ------------------------------------------------ 配置
 # 歌曲来源:优先永久曲库(pc-service 入库),回退 WeSing 缓存。IPC `load <mid>` 载入任意歌。
@@ -49,6 +50,18 @@ def song_dir_for(mid, library_dir=LIB_DIR, res_dir=RES_DIR):
     if os.path.isdir(os.path.join(library_dir, mid)):
         return library_dir
     return res_dir
+
+
+def _vote_song_title(title):
+    """绿幕榜单只取前五个字素。Qt 返回 UTF-16 偏移，不能直接按 Python 字符下标切。"""
+    encoded = _viewer_title(" ".join(title.split())).encode("utf-16-le", "ignore")
+    title = encoded.decode("utf-16-le")
+    finder = QtCore.QTextBoundaryFinder(QtCore.QTextBoundaryFinder.Grapheme, title)
+    for _ in range(5):
+        end = finder.toNextBoundary()
+        if end < 0:
+            return title
+    return encoded[:end * 2].decode("utf-16-le").rstrip()
 
 
 class _IdleSong:
@@ -98,18 +111,6 @@ class _Ctl(QtCore.QObject):
     cmd = QtCore.Signal(str)
     reset = QtCore.Signal()
     loaded = QtCore.Signal(object, str)
-
-
-def _viewer_title(t: str) -> str:
-    """观众版歌名:剥掉**结尾的** `[...]` 内部标记(如 segment_pitch 分段变调歌的
-    `[副歌-2]`——主播在托盘/手机列表看得到标记,绿幕字幕不给观众展示)。
-    只剥结尾、可叠层;歌名中间的方括号不动,防误伤真带括号的歌名。"""
-    t = (t or "").strip()
-    while True:
-        t2 = re.sub(r"\s*\[[^\[\]]*\]$", "", t).strip()
-        if t2 == t:
-            return t
-        t = t2
 
 
 class _PitchNoteIndex:
@@ -165,6 +166,8 @@ class KaraokeWindow(QtWidgets.QWidget):
                  output_name="", device=None):
         super().__init__()
         style = DEFAULT_GREEN_SCREEN_STYLE
+        layout = DEFAULT_GREEN_SCREEN_LAYOUT
+        self.layout_revision = 0                    # 最近一次已确认的布局序号
         self.song = song
         self.service_mode = service_mode            # 由服务器托管时:Esc=隐藏而非退出
         self.audio_error = ""
@@ -178,10 +181,17 @@ class KaraokeWindow(QtWidgets.QWidget):
         self.show_pitch = True                      # 音准线显隐(IPC `pitch 0/1` 控;pc-service 缓存)
         self.show_setlist = True                    # 顶端滚动歌单显隐(O 键;同 P 一起缓存)
         self.setlist_titles = []                    # 歌单歌名(pc-service 据曲库勾选推来)
-        self.setlist_y = 24                         # 歌单竖直位置(鼠标拖动/Ctrl+↑↓;缓存)
+        self.setlist_y = layout["setlist_y"]        # 歌单竖直位置(鼠标拖动/Ctrl+↑↓;缓存)
         self._setlist_pix = None                    # 滚动歌单尺寸与最近可见歌名的 pixmap
         self._setlist_drag = False                  # 是否正在竖直拖歌单(vs 拖整窗)
         self._setlist_drag_off = 0                  # 拖动时鼠标相对歌单顶的偏移(仅纵向)
+        self._song_vote = None                      # 仅保存当前展示的状态、歌名和票数
+        self._song_vote_pix = None
+        self.song_vote_pos = layout["song_vote_pos"]  # 固定坐标，旧缓存的 None 表示自动跟随
+        self._song_vote_drag = None
+        self.vote_scale = style["vote_scale"]
+        self.vote_title = style["vote_title"]
+        self.vote_subtitle = style["vote_subtitle"]
         # ── 歌单/歌词样式(绿幕样式控制窗可调:字体大小/描边粗细/描边颜色/左右边距)──
         # 歌单/歌词都是**水平居中**组件,边距 = 离窗口左右两侧的距离(=居中带宽度)。
         # 描边颜色 = 那圈黑 keyline/描边的颜色(默认黑,绿幕最干净;歌词 KTV 蓝白填充不受此控)。
@@ -198,8 +208,8 @@ class KaraokeWindow(QtWidgets.QWidget):
         # (命中检测:按在礼物条上拖它、否则拖整窗),位置/显隐经 STATE 上报 pc-service 缓存。
         self.show_gifts = True                      # 礼物菜单显隐(G 键 / IPC gifts_show;缓存)
         self.gift_items = []                        # 礼物条内容 [{icon,text}](顺序即显示顺序)
-        self.gift_x = 24                            # 礼物条左上角 x(鼠标拖动;缓存)
-        self.gift_y = 300                           # 左上角 y(默认左侧偏上,避开顶端歌单带)
+        self.gift_x = layout["gift_x"]
+        self.gift_y = layout["gift_y"]
         self.gift_scale = style["gift_scale"]
         self.gift_outline = style["gift_outline"]
         self.gift_gap = style["gift_gap"]
@@ -208,7 +218,7 @@ class KaraokeWindow(QtWidgets.QWidget):
         self._gift_drag = False                     # 是否正在拖礼物条(vs 拖整窗)
         self._gift_drag_off = (0, 0)                # 拖动时鼠标相对礼物条左上角的偏移
         self.blank = False                          # 空白态:只画全绿背景(隐藏歌词时用,捕获帧=纯绿)
-        # 未演唱态:歌曲已载入但主播还没开唱(进度 0、从未播放)。此时绿幕只出纯绿背景,
+        # 未演唱态:歌曲已载入但主播还没开唱(进度 0、从未播放)。保留歌单、礼物菜单和点歌榜,
         # 不画歌词/音准线——队列点的第一首、唱完切到的下一首都装在开头暂停(见 pc-service
         # k_enqueue / k_advance_paused),避免观众提前看到还没开唱那首的词和音高。开唱即解除。
         self._ever_played = False
@@ -293,6 +303,21 @@ class KaraokeWindow(QtWidgets.QWidget):
         self._title_card = None         # 标题卡用同族字体,字体变了要重建
         self._gift_pix = None           # 礼物卡片文字用同族字体,字体变了要重建
 
+    def _apply_layout_command(self, name, arg):
+        """确认服务启动时下发的布局，或恢复默认值。后续 STATE 带回序号，防止旧帧回写。"""
+        if arg is not None:
+            try:
+                revision = int(arg)
+            except ValueError:
+                return
+            # 重启时先同步下发新布局，管道里仍可能排着重启前的旧重置指令。
+            if revision <= 0 or revision < self.layout_revision:
+                return
+            self.layout_revision = revision
+        if name == "style_reset":
+            self._cancel_drag()
+            self._apply_style(DEFAULT_GREEN_SCREEN_STYLE | DEFAULT_GREEN_SCREEN_LAYOUT)
+
     def _apply_style(self, style):
         """一次应用样式值，只使受影响的位图缓存失效。"""
         changed = set()
@@ -316,10 +341,20 @@ class KaraokeWindow(QtWidgets.QWidget):
             self._word_cache.clear()
         if changed & {"gift_scale", "gift_outline", "gift_color"}:
             self._gift_pix = None
+        if not changed.isdisjoint(VOTE_TEXT_LIMITS):
+            self._song_vote_pix = None
         if changed and self.isVisible():
             self.update()
 
     def _apply_style_command(self, name, arg):
+        if name in VOTE_TEXT_LIMITS:
+            try:
+                text = clean_vote_text(name, json.loads(arg))
+            except ValueError:
+                return
+            if text is not None:
+                self._apply_style({name: text})
+            return
         if name in self._STYLE_COLOR_ARGS:
             color = QtGui.QColor(arg.strip())
             if color.isValid():
@@ -367,11 +402,12 @@ class KaraokeWindow(QtWidgets.QWidget):
             self._setlist_pix = None
             self._title_card = None
             self._gift_pix = None
+            self._song_vote_pix = None
 
         now = self.engine.current_ms()
         if self.engine.playing:             # 一旦开唱就记住:之后暂停在半途仍算"演唱中",照常显示
             self._ever_played = True
-        unsung = not self._ever_played      # 未演唱(载入待唱):不画歌词/音准线,只留背景
+        unsung = not self._ever_played      # 未演唱(载入待唱):不画歌词、标题卡和音准线
         # 开头标题卡阶段:开唱后前几秒(now<title_dur)居中显示 歌名/原唱/演唱,渐隐后再出歌词+音准线
         in_title = (not unsung) and self._title_dur > 0 and now < self._title_dur
         pitch_top, pitch_h, cy_top = self._layout()
@@ -385,6 +421,8 @@ class KaraokeWindow(QtWidgets.QWidget):
             self._draw_setlist(p, w)
         if self.show_gifts:                 # 礼物菜单(绿幕左侧竖排;独立拖动,pc-service 配置窗选礼物)
             self._draw_gifts(p, w, h)
+        if self._song_vote is not None:
+            self._draw_song_vote(p)
         self._draw_status(p, w, h, now)
         self._draw_hotkeys(p, w, h)
 
@@ -411,25 +449,27 @@ class KaraokeWindow(QtWidgets.QWidget):
         return self._setlist_pix
 
     def _setlist_h(self):
-        return QtGui.QFontMetrics(self.font_small).height() + 2 * self.PAD
+        fh = self._setlist_pix[1] if self._setlist_pix else QtGui.QFontMetrics(self.font_small).height()
+        return fh + 2 * self.PAD
 
     def _setlist_band(self, w):
-        """歌单水平居中带 (左x, 带宽):左右各留 setlist_margin,横向固定居中。"""
+        """歌单实际绘制区。大字号时上移避开音准线，不覆盖主播保存的位置。"""
         m = max(0, min(int(self.setlist_margin), w // 2 - 20))
-        return m, w - 2 * m
+        height = self._setlist_h()
+        top = max(0, min(self.setlist_y, self._layout()[0] - height))
+        return QtCore.QRectF(m, top, w - 2 * m, height)
 
     def _draw_setlist(self, p, w):
         """在居中带内循环绘制可见歌名，按歌名复用有界位图缓存。"""
         ent = self._setlist_entry()
         if not ent:
             return
-        period, fh, starts, entries, tiles = ent
-        y = self.setlist_y
-        bx, bw = self._setlist_band(w)
-        right = bx + bw
+        period, _, starts, entries, tiles = ent
+        band = self._setlist_band(w)
+        bx, y, right = band.left(), band.top(), band.right()
         off = (time.monotonic() * self.MARQUEE_SPEED) % period
         p.save()
-        p.setClipRect(QtCore.QRectF(bx, y, bw, fh + 2 * self.PAD))
+        p.setClipRect(band)
         x = bx - off
         while x - self.PAD < right:
             first = max(0, bisect_right(starts, bx - x - self.PAD) - 1)
@@ -466,9 +506,147 @@ class KaraokeWindow(QtWidgets.QWidget):
 
     def _move_setlist(self, d):
         """Ctrl+↑↓ 移歌单:上不越窗顶(0),下不覆盖音轨(音准带顶)。"""
-        pitch_top, _, _ = self._layout()
-        hi = max(0, pitch_top - self._setlist_h())
-        self.setlist_y = int(max(0, min(hi, self.setlist_y + d * 24)))
+        y = self._setlist_band(self.width()).top()
+        self.setlist_y = int(max(0, min(self._setlist_max_y(), y + d * 24)))
+
+    # ---------------------------------------------------- 评论点歌榜
+    _VOTE_W = 304
+    _VOTE_HEAD = 72
+    _VOTE_ROW = 36
+
+    def _apply_song_vote_command(self, name, arg):
+        try:
+            if name == "song_vote":
+                self.set_song_vote(json.loads(arg))
+            elif name == "song_vote_pos":
+                if arg == "auto":
+                    self.song_vote_pos = None
+                else:
+                    x, y = map(int, arg.split())
+                    self.song_vote_pos = (x, y)
+        except ValueError:
+            return
+
+    def set_song_vote(self, data):
+        """只接收服务给出的前三名，计票、排序和轮次都由服务负责。"""
+        if not isinstance(data, dict):
+            return
+        state = None
+        if data.get("visible") is True:
+            rows = []
+            top = data.get("top", [])
+            for item in top[:3] if isinstance(top, list) else ():
+                if not isinstance(item, dict):
+                    continue
+                title, count = item.get("title"), item.get("count")
+                if not isinstance(title, str) or type(count) is not int or count < 0:
+                    continue
+                title = _vote_song_title(title)
+                if title:
+                    rows.append((title, count))
+            # 正常投票时实时读样式，暂停/截止提示不覆盖主播编辑的副标题。
+            status = ("本轮已截止" if data.get("locked") is True else
+                      "投票已暂停" if data.get("paused") is True else None)
+            state = status, tuple(rows)
+        else:
+            self._song_vote_drag = None
+        if self._song_vote != state:
+            self._song_vote = state
+            self._song_vote_pix = None
+
+    def _song_vote_bbox(self):
+        """按固定坐标就近避让，旧自动模式跟随歌单下沿。始终为三行预留高度。"""
+        if self._song_vote is None:
+            return None
+        w, h = self._VOTE_W, self._VOTE_HEAD + 3 * self._VOTE_ROW
+        bottom = self._layout()[0] - 12
+        spans = [(0, bottom)]
+        # 直播伴侣常从歌单开始裁剪。自动跟随或坐标在歌单下方时，优先在这一区域内
+        # 等比缩小，避免放大或临时关歌单时跳出采集区。保留拖到上方的自由。
+        if self.setlist_titles:
+            # 歌单绘制范围已含描边留白，榜单标题也有上边距。允许两块外框直接相接。
+            band = self._setlist_band(self.width())
+            below = band.bottom()
+            prefer_below = self.song_vote_pos is None or self.song_vote_pos[1] >= band.top()
+            if prefer_below and bottom - below >= h * self.VOTE_SCALE_MIN:
+                spans = [(below, bottom)]
+            elif self.show_setlist and band.top() < bottom:
+                spans = [(0, band.top() - 12), (below, bottom)]
+        scale = min(self.vote_scale, self.width() / w, max(b - a for a, b in spans) / h)
+        if scale <= 0:
+            return None
+        # 同时调大歌词和歌单时，若剩余空间不足则等比缩小整榜。
+        x, y = self.song_vote_pos or (self.width() - w * scale - 24, 24)
+        choices = [max(a, min(y, b - h * scale)) for a, b in spans if b - a >= h * scale - 0.01]
+        left = max(0, min(x, self.width() - w * scale))
+        top = min(choices, key=lambda v: abs(v - y))
+        height = self._VOTE_HEAD + len(self._song_vote[1]) * self._VOTE_ROW
+        return QtCore.QRectF(left, top, w * scale, height * scale)
+
+    def _build_song_vote_pix(self):
+        """按显示内容合成一张透明位图，黑色外轮廓隔开文字与绿幕。"""
+        status, rows = self._song_vote
+        w = self._VOTE_W
+        h = self._VOTE_HEAD + len(rows) * self._VOTE_ROW
+        dpr = self.devicePixelRatioF()
+        pix = QtGui.QPixmap(math.ceil(w * dpr), math.ceil(h * dpr))
+        pix.setDevicePixelRatio(dpr)
+        pix.fill(QtCore.Qt.transparent)
+        gold = QtGui.QColor("#ffcf51")
+        white = QtGui.QColor("#ffffff")
+        black = self.COL_OUTLINE
+        font = QtGui.QFont("Microsoft YaHei")
+        font.setBold(True)
+
+        def label(text, size, x, cy, fill, *, center=False, right=False, width=None):
+            font.setPixelSize(size)
+            fm = QtGui.QFontMetricsF(font)
+            tw = fm.horizontalAdvance(text)
+            # 长文案完整放入本行。字高随字宽适度缩小，标题两端给声波和描边留位。
+            fit = width / tw if width is not None and tw > width else 1
+            tw *= fit
+            p.save()
+            p.translate(x - (tw / 2 if center else tw if right else 0), cy)
+            p.scale(fit, math.sqrt(fit))
+            p.setPen(fill)
+            p.setFont(font)
+            p.drawText(QtCore.QPointF(0, (fm.ascent() - fm.descent()) / 2), text)
+            p.restore()
+            return tw
+
+        with QtGui.QPainter(pix) as p:
+            p.setRenderHint(QtGui.QPainter.Antialiasing)
+            title_width = label(self.vote_title, 29, w / 2, 21, white, center=True, width=w - 80)
+            # 两侧的声波只用实色，避免抠像后出现绿色半透明边。
+            p.setPen(QtCore.Qt.NoPen)
+            p.setBrush(gold)
+            for sign in (-1, 1):
+                for i, length in enumerate((14, 24, 10)):
+                    x = w / 2 + sign * (title_width / 2 + 15 + 9 * i)
+                    p.drawRoundedRect(QtCore.QRectF(x - 2, 21 - length / 2, 4, length), 2, 2)
+            label(status or self.vote_subtitle, 18, w / 2, 55, white, center=True, width=w - 12)
+            for i, (title, count) in enumerate(rows):
+                color = gold if i == 0 else white
+                y = self._VOTE_HEAD + self._VOTE_ROW * (i + 0.5)
+                p.setPen(QtCore.Qt.NoPen)
+                p.setBrush(color)
+                p.drawRoundedRect(QtCore.QRectF(11, y - 12, 24, 24), 7, 7)
+                label(str(i + 1), 19, 23, y, black, center=True)
+                votes = label(f"{count} 票", 20, w - 10, y, color, right=True, width=104)
+                label(title, 22, 48, y, color, width=w - 74 - votes)
+        return self._outline_pixmap(pix, 2, black)
+
+    def _draw_song_vote(self, p):
+        rect = self._song_vote_bbox()
+        if rect is None:
+            return
+        if self._song_vote_pix is None:
+            self._song_vote_pix = self._build_song_vote_pix()
+        pix = self._song_vote_pix
+        p.save()
+        p.setRenderHint(QtGui.QPainter.SmoothPixmapTransform)
+        p.drawPixmap(rect, pix, QtCore.QRectF(pix.rect()))
+        p.restore()
 
     # ---------------------------------------------------- 礼物菜单
     def set_gifts(self, items):
@@ -533,28 +711,25 @@ class KaraokeWindow(QtWidgets.QWidget):
                 cp.drawText(QtCore.QRectF(pad + icon + gap, pad, max_tw + 2, content_h),
                             int(QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft), txt)
             cp.end()
-            # 2) 描边剪影:取内容层 alpha 填成**描边色**(opaque=绿幕干净;淡靠选浅灰,不用半透明)
-            sil = None
-            if r > 0:
-                sil = QtGui.QPixmap(content.size())
-                sil.setDevicePixelRatio(dpr)
-                sil.fill(QtCore.Qt.transparent)
-                sp = QtGui.QPainter(sil)
-                sp.drawPixmap(0, 0, content)
-                sp.setCompositionMode(QtGui.QPainter.CompositionMode_SourceIn)
-                sp.fillRect(sil.rect(), self.gift_color)
-                sp.end()
-            # 3) 合成:描边剪影 8 方向各偏移 r 画一圈(r>0 才描)+ 内容层盖上
-            pm = QtGui.QPixmap(content.size())
-            pm.setDevicePixelRatio(dpr)
-            pm.fill(QtCore.Qt.transparent)
-            p = QtGui.QPainter(pm)
-            if sil is not None:
-                for ox, oy in self._GIFT_OUTLINE_OFFS:
-                    p.drawPixmap(QtCore.QPointF(ox * r, oy * r), sil)
-            p.drawPixmap(QtCore.QPointF(0, 0), content)
-            p.end()
+            pm = self._outline_pixmap(content, r, self.gift_color)
             self._gift_pix.append((pm, card_w, card_h))
+
+    def _outline_pixmap(self, content, r, color):
+        """礼物条与点歌榜共用剪影描边，避免刷新票数时反复构造中文字形路径。"""
+        if r <= 0:
+            return content
+        sil = content.copy()
+        with QtGui.QPainter(sil) as p:
+            p.setCompositionMode(QtGui.QPainter.CompositionMode_SourceIn)
+            p.fillRect(sil.rect(), color)
+        pm = QtGui.QPixmap(content.size())
+        pm.setDevicePixelRatio(content.devicePixelRatioF())
+        pm.fill(QtCore.Qt.transparent)
+        with QtGui.QPainter(pm) as p:
+            for ox, oy in self._GIFT_OUTLINE_OFFS:
+                p.drawPixmap(QtCore.QPointF(ox * r, oy * r), sil)
+            p.drawPixmap(QtCore.QPointF(0, 0), content)
+        return pm
 
     def _draw_gifts(self, p, w, h):
         """从 (gift_x, gift_y) 竖排 blit 各礼物卡片。pixmap 预合成(见 _build_gift_pix),此处零重活。"""
@@ -588,8 +763,7 @@ class KaraokeWindow(QtWidgets.QWidget):
         """歌单水平居中带的外接矩形(鼠标竖直拖动命中检测用);显隐关或无歌名返回 None。"""
         if not self.show_setlist or not self.setlist_titles:
             return None
-        bx, bw = self._setlist_band(self.width())
-        return QtCore.QRectF(bx, self.setlist_y, bw, self._setlist_h())
+        return self._setlist_band(self.width())
 
     def _prepare_pitch(self):
         self._pitch_notes = _PitchNoteIndex(self.song.notes)
@@ -741,10 +915,8 @@ class KaraokeWindow(QtWidgets.QWidget):
         """主区域(顶端歌单下沿 ~ 底部歌词上沿)的竖直范围 (top, bottom)——标题卡据此居中,
         而非整窗居中,也不是到音准带顶(那会偏上)。直播捕获的就是歌单与底部歌词之间这整块,
         标题卡阶段歌词/音准线都不画,故下界取歌词行顶 `cy_top`,居中才落在画面中间。"""
-        if self.show_setlist and self.setlist_titles:
-            top = self.setlist_y + self._setlist_h()
-        else:
-            top = 24
+        band = self._setlist_bbox()
+        top = band.bottom() if band else 24
         _, _, cy_top = self._layout()
         return top, max(top + 1, cy_top)
 
@@ -757,10 +929,28 @@ class KaraokeWindow(QtWidgets.QWidget):
         if not ent:
             return
         area_top, area_bottom = self._main_area()
-        avail = area_bottom - area_top
-        yy = area_top + max(0.0, (avail - ent["total_h"]) * 0.5)   # 主区域正中
+        height = ent["total_h"]
+        yy = area_top + max(0.0, (area_bottom - area_top - height) * 0.5)
+        scale = 1.0
+        vote = self._song_vote_bbox()
+        if vote and yy < vote.bottom() + 12 and yy + height > vote.top() - 12:
+            below, above = vote.bottom() + 12, vote.top() - 12
+            if below + height <= area_bottom:
+                yy = below
+            elif above - height >= area_top:
+                yy = above - height
+            else:
+                # 两侧都容不下原尺寸时，只缩放开场标题，榜单和缓存坐标保持原位。
+                start, end = max(((below, area_bottom), (area_top, above)), key=lambda span: span[1] - span[0])
+                scale = (end - start) / (height + 2 * self.PAD)
+                yy = start + self.PAD * scale
         p.save()
         p.setOpacity(alpha)
+        if scale < 1:
+            p.setRenderHint(QtGui.QPainter.SmoothPixmapTransform)
+            p.translate(w * (1 - scale) / 2, yy)
+            p.scale(scale, scale)
+            yy = 0
         for pix, pw, ph, adv in ent["items"]:
             p.drawPixmap(QtCore.QPointF((w - pw) / 2 - self.PAD, yy - self.PAD), pix)
             yy += adv
@@ -908,11 +1098,13 @@ class KaraokeWindow(QtWidgets.QWidget):
     GIFT_OUTLINE_MAX = 3.0
     GIFT_SCALE_MIN = 0.4    # 尺寸下限(配置窗滑块 40%;可缩得更小)
     GIFT_SCALE_MAX = 2.0    # 尺寸上限(配置窗滑块 200%)
+    VOTE_SCALE_MIN = 0.4
     # 描边的 8 个偏移方向(×描边宽 r):内容剪影填色在各方向画一遍 = 一圈轮廓
     _GIFT_OUTLINE_OFFS = ((-1, -1), (0, -1), (1, -1), (-1, 0),
                           (1, 0), (-1, 1), (0, 1), (1, 1))
     _STYLE_COLOR_ARGS = {"gift_color", "setlist_color", "lyric_color"}
     _STYLE_NUMBER_ARGS = {
+        "vote_scale": ("vote_scale", float, VOTE_SCALE_MIN, 1.5),
         "gift_scale": ("gift_scale", float, GIFT_SCALE_MIN, GIFT_SCALE_MAX),
         "gift_outline": ("gift_outline", float, 0.0, GIFT_OUTLINE_MAX),
         "gift_gap": ("gift_gap", int, 0, GIFT_GAP_MAX),
@@ -1216,7 +1408,9 @@ class KaraokeWindow(QtWidgets.QWidget):
                   "key": self.semitone, "vocal": self.use_vocal,
                   "vol": self.engine.volume_pct, "pitch": self.show_pitch,
                   "font": self.font_idx,
+                  "layout_revision": self.layout_revision,
                   "setlist_show": self.show_setlist, "setlist_y": self.setlist_y,
+                  "song_vote_pos": self.song_vote_pos,
                   "gifts_show": self.show_gifts,
                   "gift_x": int(self.gift_x), "gift_y": int(self.gift_y),
                   "gift_scale": round(self.gift_scale, 3),
@@ -1238,9 +1432,13 @@ class KaraokeWindow(QtWidgets.QWidget):
 
     def mousePressEvent(self, e):
         if e.button() == QtCore.Qt.LeftButton:
-            # 命中检测优先级:礼物条 → 歌单(仅竖直拖) → 拖整窗(摆捕获区,原行为)
+            # 按绘制顺序从上到下命中点歌榜、礼物条、歌单，其余位置仍拖整窗。
             lp = e.position().toPoint()
             fp = QtCore.QPointF(lp)
+            vote = self._song_vote_bbox()
+            if vote is not None and vote.contains(fp):
+                self._song_vote_drag = lp - vote.topLeft().toPoint()
+                return
             gbox = self._gift_bbox()
             sbox = self._setlist_bbox()
             if gbox is not None and gbox.contains(fp):
@@ -1248,12 +1446,18 @@ class KaraokeWindow(QtWidgets.QWidget):
                 self._gift_drag_off = (lp.x() - self.gift_x, lp.y() - self.gift_y)
             elif sbox is not None and sbox.contains(fp):
                 self._setlist_drag = True            # 歌单只竖直拖(横向固定居中)
-                self._setlist_drag_off = lp.y() - self.setlist_y
+                self._setlist_drag_off = lp.y() - int(sbox.top())
             else:
                 self._drag_pos = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
 
     def mouseMoveEvent(self, e):
-        if self._gift_drag:                          # 拖礼物条:改 gift_x/gift_y(夹在窗内,不拖丢)
+        if self._song_vote_drag is not None:
+            point = e.position().toPoint() - self._song_vote_drag
+            self.song_vote_pos = point.toTuple()
+            rect = self._song_vote_bbox()
+            if rect is not None:
+                self.song_vote_pos = rect.topLeft().toPoint().toTuple()
+        elif self._gift_drag:                        # 拖礼物条:改 gift_x/gift_y(夹在窗内,不拖丢)
             lp = e.position().toPoint()
             self.gift_x = int(max(0, min(self.width() - 24, lp.x() - self._gift_drag_off[0])))
             self.gift_y = int(max(0, min(self.height() - 24, lp.y() - self._gift_drag_off[1])))
@@ -1263,10 +1467,14 @@ class KaraokeWindow(QtWidgets.QWidget):
         elif self._drag_pos is not None:
             self.move(e.globalPosition().toPoint() - self._drag_pos)
 
-    def mouseReleaseEvent(self, e):
+    def _cancel_drag(self):
         self._drag_pos = None
+        self._song_vote_drag = None
         self._gift_drag = False
         self._setlist_drag = False
+
+    def mouseReleaseEvent(self, e):
+        self._cancel_drag()
         if self.isVisible():
             self._saved_pos = (self.x(), self.y())   # 拖动结束即记住位置(下次 show 恢复)
 
@@ -1453,6 +1661,8 @@ def main():
                     win.setlist_y = int(arg)
                 except ValueError:
                     pass
+            elif c in ("song_vote", "song_vote_pos") and arg is not None:
+                win._apply_song_vote_command(c, arg)
             # 礼物菜单:内容(pc-service 配置窗选礼物+自定义文字推来)/ 显隐 / 位置
             elif c == "gifts" and arg is not None:
                 try:
@@ -1468,9 +1678,10 @@ def main():
                 except Exception:
                     pass
             # 绿幕样式恢复一次完成。单项命令走同一套更新逻辑。
-            elif c == "style_reset":
-                win._apply_style(DEFAULT_GREEN_SCREEN_STYLE)
-            elif arg is not None and (c in win._STYLE_NUMBER_ARGS or c in win._STYLE_COLOR_ARGS):
+            elif c in ("style_reset", "layout_revision"):
+                win._apply_layout_command(c, arg)
+            elif arg is not None and (c in win._STYLE_NUMBER_ARGS or c in win._STYLE_COLOR_ARGS
+                                      or c in VOTE_TEXT_LIMITS):
                 win._apply_style_command(c, arg)
             # 窗口桌面位置(pc-service 据 state_cache.json 在拉起时下发,恢复上次关闭时的位置)
             elif c == "pos" and arg is not None:

@@ -218,6 +218,7 @@
         if (activity && !e.user?.nickname && (!e.user?.id || e.user.id === '0')) continue;
         const event = {type:e.type, id:e.id, ts:e.ts, user:displayUser(e.user)};
         if (e.type === 'chat') {
+          if (e.user?.isAdmin) event.user.isAdmin = true;
           event.content = e.content;
           const icons = new Map();
           for (const item of e.emotes || []) {

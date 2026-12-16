@@ -15,11 +15,11 @@
 
 1. **演唱**是默认页，显示逐字歌词、音准线，可升降调、切换伴奏和原唱、前后跳 5 秒。电脑直播可切换五个声卡场景。手机直播支持红外时显示原音、唱歌、闪避和静音四个快捷键。
 2. **队列**可点歌、长按拖动重排等待歌曲、播放下一首或结束本首。
-3. **遥控**在电脑直播时提供 MIDI 长按归位或 VST3 连接与场景状态，以及 Studio One、滚动歌单、悬浮绿幕、音准线和礼物菜单的显隐开关。手机直播时这里是 DBS 二代声卡的红外面板。
+3. **遥控**在电脑直播时提供 MIDI 长按归位或 VST3 连接与场景状态、评论点歌榜，以及 Studio One、滚动歌单、悬浮绿幕、音准线和礼物菜单的显隐开关。手机直播时这里是 DBS 二代声卡的红外面板。
 
 各页都有可拖动的 **BGM 悬浮球**，点开可控制背景音乐和演唱联动。打开设置、同步页或点歌抽屉时暂时隐藏。
 
-**「礼物菜单」**控制绿幕上给观众看的礼物引导条。查看实际收礼、评论、在线人数和送礼观众点歌，请在 Windows「直播遥控 → 场控」打开[单屏看板](../live-remote/README.md#单屏看播windows可独立运行)。场控记录仅在电脑本机处理，不同步到安卓 App，也不会自动加入点歌队列。
+**「礼物菜单」**控制绿幕上给观众看的礼物引导条。查看实际收礼、评论、在线人数和送礼观众点歌，请在 Windows「直播遥控 → 场控」打开[单屏看板](../live-remote/README.md#单屏看播windows可独立运行)。场控记录仅在电脑本机处理。观众投票不会自动把歌加入队列。
 
 演唱页可直接打开点歌抽屉，关闭后留在原页。连点加歌时可用空格组合歌名和歌手关键词，列表会在键盘上方保留可滚动区域。
 电脑模式仅在 WebSocket 接受点歌请求后提示已发送，手机模式在本地入队后提示已加入。等待队列按可视范围渲染，拖动期间预览顺序，松手才提交。清空需确认，当前歌曲继续保留。
@@ -30,6 +30,15 @@
 原型与说明:`../UI design/App prototype development plan/`。最初 brief:[`UI_DESIGN.md`](UI_DESIGN.md)(历史留存)。
 
 > 早期安卓端用 `OverlayService` 把 WebView 叠在手机版 WeSing 上。现在两种模式都使用全屏原生 Compose，无需 scrcpy 投屏。
+
+### 评论点歌（电脑直播）
+
+1. 在电脑「管理 → 曲库管理」勾选歌单，在「场控」进入直播间并等到「已连接」。手机连上电脑后，进入 **遥控 → 评论点歌**，打开 **开启点歌榜**。旧版电脑服务没有该功能时，遥控页保留原有布局。
+2. 观众在评论区发歌名投票。手机显示轮次、投票状态、第一名和后续队列，评论、观众身份和票数留在电脑。关掉开关会收起榜单、暂停收票，重新打开可继续本轮。场控掉线时暂停收票，同房重连后可继续。
+3. 有第一名时点 **截止投票** 冻结结果，再点 **设为下一首** 才会安排榜首曲目。已有当前曲时，榜首排在后续队列最前面。空闲时直接载入榜首并保持暂停，在「演唱」或「队列」可查看当前曲。「后续队列」只列出当前曲之后的歌。
+4. 点 **重置开新轮** 并确认，会清空本轮票数和每人每首的投票额度，按电脑当前歌单自动开榜。已排好的下一首保留。场控未连接或歌单为空时不能开新轮，仍可查看已有榜单并截止投票。
+
+手机与电脑断开时操作禁用，重连后等待电脑同步。手机直播模式保持原有功能。
 
 ## 手机直播模式(2026-10-11)
 
@@ -112,6 +121,7 @@ logcat 看 `wall/pos/drift/lat/hop`(通过:|drift|<30 ms、无欠载、ended 一
 | `ui/theme/` | `Color.kt` 定义配色，`Theme.kt` 定义深色主题和字号。 |
 | `net/RemoteClient.kt` | OkHttp WebSocket 客户端:连 `/ws`、解析 `state` JSON、自动重连;HTTP `GET /library`。 |
 | `model/Models.kt` | 数据模型:`Mode`/`AppState`/`Song` 等;`LyricsJson.kt` 卡拉OK JSON 解析(远端/本地共用)。 |
+| `model/SongVote.kt`、`ui/screens/SongVoteCard.kt` | 评论点歌榜的控制状态、操作条件和遥控卡片。 |
 | `RemoteViewModel.kt` | 薄门面:按模式持有后端、聚合 state/library/lyrics/toast、转发指令;演唱↔BGM 联动边沿检测(两模式共用)。 |
 | `backend/` | `KaraokeBackend` 接口;`RemoteBackend`(PC 模式,原 ViewModel 主体);`LocalBackend`(手机模式:引擎+本地队列)。 |
 | `audio/` | 手机本地引擎:`Wsola`/`Resampler`/`PitchPipeline`(变调管线)、`PcmSource`(mmap)、`LocalEngine`(AudioTrack)、`EngineSelfTest`。 |
@@ -217,6 +227,7 @@ logcat 看 `wall/pos/drift/lat/hop`(通过:|drift|<30 ms、无欠载、ended 一
 
 ## 实现与验证记录
 
+- **评论点歌离线回归**在本目录运行 `./gradlew --offline :app:testDebugUnitTest --tests "com.example.liveremote.model.SongVoteTest" :app:assembleDebug`。使用模拟状态验证新旧服务、断线、开榜、截止、排歌和过期令牌，不连接直播间或手机。
 - **已落地(2026-07-13)**:据原型用 Compose 实现三页签 + WS 客户端,`assembleDebug` 通过出 APK。
   三页签 + 队列长按拖拽 + 点歌抽屉 + 遥控 + 悬浮 QQ音乐 + 演唱↔BGM 联动 + 设置全实现;
   **演唱页卡拉OK数据已打通**(切歌时拉 `GET /song/{mid}/karaoke` → `KaraokeStage` 渲染逐字高亮 + 音准块 + KTV 圆点)。

@@ -25,6 +25,11 @@ def gift():
                            user=dict(id="987654321098765432", nickname="听众")))
 
 
+def admin_comment(text):
+    return dict(kind="comment", source="dy-bot", is_admin=True, viewer="a", name="听众",
+                text=text, snapshot=False)
+
+
 class ProfileFlow(unittest.TestCase):
     def setUp(self):
         self.events, self.states = [], []
@@ -103,6 +108,56 @@ class ProtectionFlow(unittest.TestCase):
         self.board = stage.board = Mock(closed=False, offset={})
         self.rows = stage.history["comment"]
 
+    def test_busy_batches_yield_and_idle_flushes_even_after_blocked_messages(self):
+        stage = self.stage
+        with patch("mate_events.monotonic", return_value=100) as clock:
+            stage._poll()
+            self.board.draw.reset_mock()
+            for i in range(1100):
+                stage._inbox.put(admin_comment(str(i)))
+            clock.return_value += .1
+            stage._poll()
+            self.assertEqual(stage.comments, 512)
+            self.assertEqual(stage.owner.after.call_args.args[0], 5)
+            self.board.draw.assert_called_once()
+            stage._poll()
+            stage._poll()
+            self.board.draw.assert_called_once()
+            self.assertEqual(stage.comments, 1100)
+            self.assertEqual([row["text"] for row in self.rows], list(map(str, range(1099, 1019, -1))))
+            self.assertIs(self.rows[0], stage.history["admin"][0])
+            stage._inbox.put(dict(admin_comment("不显示"), _terms_at_receipt=("不显示",)))
+            stage._poll()
+            self.assertEqual(self.board.draw.call_count, 2)
+            stage._poll()
+            self.assertEqual(self.board.draw.call_count, 2)
+            self.assertEqual(stage.comments, 1100)
+
+    def test_time_budget_and_immediate_protection_and_disconnect_during_flood(self):
+        stage = self.stage
+        self.protection.configure(True, ["测试"])
+        stage._poll()
+        for _ in range(64):
+            stage._inbox.put(admin_comment("测试"))
+        with patch("mate_events.monotonic", side_effect=[100, 100.006, 100.006]):
+            stage._poll()
+        self.assertEqual(stage.comments, 16)
+        self.playing.set()
+        self.board.draw.reset_mock()
+        with patch("mate_events.monotonic", return_value=100.01):
+            stage._poll()
+            self.board.draw.assert_called_once()
+            self.assertTrue(self.board.hide_online)
+            self.assertTrue(all(row["_hidden"] for row in self.rows))
+            self.assertEqual(stage.comments, 16)
+            for _ in range(10):
+                stage._inbox.put(admin_comment("正常"))
+            stage._inbox.put("disconnected")
+            stage._poll()
+            self.assertEqual(len(self.rows), 26)
+            self.assertEqual(self.board.ready, set())
+            self.assertEqual(self.board.draw.call_count, 2)
+
     def test_idle_polls_refresh_existing_rows_and_latest_count_without_new_chat(self):
         self.protection.configure(True, ["测试"])
         self.stream.accept(chat())
@@ -178,6 +233,31 @@ class ProtectionFlow(unittest.TestCase):
             self.assertEqual(monitor.call_args.kwargs["online"], 42)
         self.assertEqual([row["text"] for row in self.rows], ["好听"])
 
+    def test_admin_history_follows_protection_and_survives_board_reopen_until_reset(self):
+        self.protection.configure(True, ["测试"])
+        self.stage._receive(admin_comment("测试一"))
+        for _ in range(80):  # 原评论已被刷出左栏
+            self.stage._receive(dict(kind="comment", text="好听", snapshot=False))
+        self.board.closed = True
+        self.playing.set()
+        self.stage._poll()
+        self.stage._receive(admin_comment("测试二"))
+        self.stage._receive(admin_comment("继续"))
+        with patch("mate_source.find_main", return_value=Mock()), patch("mate_stage.tk.Toplevel"), \
+                patch("mate_monitor.Monitor") as monitor:
+            monitor.return_value.closed = False
+            self.stage.action("board")
+            rows = monitor.call_args.kwargs["history"]["admin"]
+            self.assertEqual([r["text"] for r in rows if not r.get("_hidden")], ["继续"])
+        self.stage.board.offset = {"admin": 20, "comment": 10}
+        self.stage._receive(admin_comment("测试三"))
+        self.assertEqual(self.stage.board.offset, {"admin": 20, "comment": 10})
+        self.playing.clear()
+        self.stage._poll()
+        self.assertEqual([r["text"] for r in rows if not r.get("_hidden")], ["继续", "测试一"])
+        self.stage._receive("reset")
+        self.assertFalse(rows)
+
     def test_backlog_keeps_receipt_time_rules_across_pause_and_resume(self):
         self.protection.configure(True, ["测试"])
 
@@ -213,6 +293,39 @@ class StageFlow(unittest.TestCase):
         self.panel = Mock()
         self.control = StageControl(self.panel, self.notify)
         self.addCleanup(self.control.close)
+
+    def test_admin_comments_also_stay_on_left_and_count_once(self):
+        stage = self.control
+        stage.board = Mock(closed=False, offset={"comment": 10, "admin": 20, "gift": 30})
+        for kind in ("like", "follow", "gift"):
+            stage._receive(dict(admin_comment("互动"), kind=kind, count=1))
+        for invalid in (False, "false", 1):
+            stage._receive(dict(admin_comment("普通评论"), is_admin=invalid))
+        self.assertFalse(stage.history["admin"])
+        self.assertEqual(stage.board.offset["admin"], 20)
+        stage.board.offset.update(comment=10, gift=30)
+        stage._receive(admin_comment("收到"))
+        self.assertEqual(stage.board.offset, {"comment": 0, "admin": 0, "gift": 30})
+        self.assertEqual(stage.history["comment"][0]["text"], "收到")
+        self.assertEqual(stage.history["admin"][0]["text"], "收到")
+        self.assertEqual((stage.comments, stage.gifts), (4, 1))
+        for i in range(80):
+            stage._receive(admin_comment(str(i)))
+        self.assertEqual([r["text"] for r in stage.history["admin"]], [str(i) for i in reversed(range(80))])
+
+    def test_admin_request_still_receives_emotes_and_donor_mark_after_leaving_left_column(self):
+        stage = self.control
+        stage._receive(dict(admin_comment("点歌 测试曲[比心]"), song="测试曲"))
+        for _ in range(80):
+            stage._receive(dict(kind="comment", text="好听", snapshot=False))
+        stage.board = Mock(closed=False, offset={"comment": 10, "admin": 20, "gift": 30})
+        icons = {"[比心]": "https://p3-pc-sign.douyinpic.com/img/emote.png"}
+        stage._receive(dict(kind="emotes", emotes=icons))
+        stage._receive(dict(kind="gift", source="dy-bot", viewer="a", text="测试花", count=1, snapshot=False))
+        row, = stage.history["admin"]
+        self.assertEqual(row["emotes"], icons)
+        self.assertTrue(row["both_in_web"])
+        self.assertEqual(stage.board.offset, {"comment": 10, "admin": 20, "gift": 0})
 
     def test_source_vanishes_then_messages_continue_and_board_reopens(self):
         stage = self.control
