@@ -16,15 +16,19 @@ import traceback
 LOG = logging.getLogger("server")
 HEARTBEAT_SECONDS = 60
 _MAX_LINE = 8192
+_LINK = re.compile(r"(?:https?|wss?)://\S+", re.IGNORECASE)
+# 中文紧邻英文时没有正则的单词边界，如“请求Cookie：…”或“访问https://…”。
+_SECRET = re.compile(r"(?<![a-z0-9_])(cookie|authorization|access_token|refresh_token)['\"]?\s*[:=：][^\r\n]*",
+                     re.IGNORECASE)
 
 
 class _Formatter(logging.Formatter):
     def format(self, record):
         # 异常信息也可能带请求地址或认证头。先格式化堆栈，再统一去除。
         text = super().format(record)
-        text = re.sub(r"(?i)\b(?:https?|wss?)://\S+", "[链接已隐藏]", text)
-        return re.sub(r"(?im)\b(cookie|authorization|access_token|refresh_token)\b['\"]?\s*[:=][^\r\n]*",
-                      r"\1=[已隐藏]", text)
+        if "://" in text:
+            text = _LINK.sub("[链接已隐藏]", text)
+        return _SECRET.sub(r"\1=[已隐藏]", text)
 
 
 class _LogStream(io.TextIOBase):

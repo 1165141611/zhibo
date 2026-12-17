@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 from mate_dy_view import BoardSession, HostMessages, RoomFeed, bundle, console_event, listen
 from mate_events import BoardRefresh
-from mate_monitor import Monitor, donor_label
+from mate_monitor import Monitor
 
 
 UID = 2**60 + 1
@@ -71,15 +71,15 @@ class RoomFeedTests(unittest.TestCase):
             self.assertNotIn(str(UID), json.dumps([before, after]))
             self.assertIsNone(feed.event(gift()))
 
-    def test_gift_then_song_even_after_visible_history_rolls_over(self):
+    def test_console_keeps_same_account_status_without_board_history(self):
         feed = RoomFeed("123")
         self.assertFalse(feed.event(gift())["both_in_web"])
-        self.assertEqual(donor_label(feed.event(chat()), []), "送礼观众 · 点歌")
+        self.assertTrue(console_event(feed.event(chat()))["both_in_web"])
         self.assertFalse(feed.event(chat("other", UID + 1))["both_in_web"])
         self.assertNotIn("prior_gift_groups", feed.event(chat("d")))
         self.assertIsNone(feed.event(None))
 
-    def test_song_then_gift_marks_only_matching_id(self):
+    def test_gift_never_backfills_status_into_earlier_comments(self):
         feed = RoomFeed("123")
         monitor = Monitor.__new__(Monitor)
         monitor.root, monitor.draw = Mock(), Mock()
@@ -95,8 +95,9 @@ class RoomFeedTests(unittest.TestCase):
         monitor.poll()
         other, same = monitor.events["comment"]
         self.assertEqual(monitor.error, "")
-        self.assertFalse(donor_label(other, monitor.events["gift"]))
-        self.assertEqual(donor_label(same, []), "送礼观众 · 点歌")
+        self.assertFalse(other["both_in_web"])
+        self.assertFalse(same["both_in_web"])
+        self.assertTrue(monitor.events["gift"][0]["both_in_web"])
 
     def test_closing_before_board_does_not_open_full_screen(self):
         with patch("mate_dy_view.listen", return_value=None):
@@ -123,7 +124,8 @@ class RoomFeedTests(unittest.TestCase):
         self.assertTrue(session.queue.empty())
         history = session._history
         self.assertEqual([len(rows) for rows in history.values()], [80, 80, 80])
-        self.assertTrue(history["admin"][-1]["both_in_web"])
+        self.assertEqual(history["admin"][-1]["text"], "200")
+        self.assertNotIn("both_in_web", history["admin"][-1])
         session._status("board")
         session._status("board")
         self.assertIsNone(session._history)

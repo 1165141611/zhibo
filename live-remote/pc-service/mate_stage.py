@@ -8,7 +8,9 @@ import tkinter as tk
 import traceback
 
 from mate_events import BoardRefresh, board_history, comment_rows, event_batch
-from song_vote import VoteCommand
+from mate_requests import GiftRequests, RequestRules
+from song_vote import (DEFAULT_EXCLUSIONS, DEFAULT_GIFT_THRESHOLD, MAX_GIFT_THRESHOLD,
+                       SongVote, VoteCommand, exclusion_terms)
 
 
 _LOG = logging.getLogger(__name__)
@@ -17,7 +19,7 @@ _HINTS = {
     "starting": "正在打开抖音个人主页…",
     "profile": "登录后刷新个人主页，点头像进直播间",
     "room": "已进入直播间，等待互动推送",
-    "connected": "按用户 ID 标出送礼观众的点歌",
+    "connected": "送礼点歌请查看看板右下方",
     "disconnected": "等待重连，可刷新网页再试",
     "stopping": "正在关闭网页…",
     "error": "网页启动失败，请检查 WebView2",
@@ -30,9 +32,12 @@ class SingingProtection:
     def __init__(self, is_playing=None, settings=None):
         self._is_playing = is_playing or (lambda: False)
         settings = settings if isinstance(settings, dict) else {}
-        self.configure(settings.get("enabled"), settings.get("words"))
+        self.rules = RequestRules()
+        self.configure(settings.get("enabled"), settings.get("words"),
+                       exclusions=settings.get("exclusions"), gift_threshold=settings.get("gift_threshold"),
+                       gift_display_threshold=settings.get("gift_display_threshold"))
 
-    def configure(self, enabled, words):
+    def configure(self, enabled, words, *, exclusions=None, gift_threshold=None, gift_display_threshold=None):
         # 保存首次输入的写法。忽略空行、重复词和旧缓存中的无效值。
         unique = {}
         if isinstance(words, (list, tuple)):
@@ -42,9 +47,37 @@ class SingingProtection:
         self.words = tuple(unique.values())
         self.enabled = enabled is True
         self._terms = tuple(unique) if self.enabled else None
+        terms = self.rules.exclusions
+        if exclusions is not None:
+            terms = exclusion_terms(exclusions if isinstance(exclusions, (list, tuple)) else DEFAULT_EXCLUSIONS)
+
+        def threshold(value, current, default):
+            if value is None:
+                return current
+            return value if type(value) is int and 0 <= value <= MAX_GIFT_THRESHOLD else default
+
+        self.rules = RequestRules(
+            tuple(unique.items()), terms,
+            threshold(gift_threshold, self.gift_threshold, DEFAULT_GIFT_THRESHOLD),
+            threshold(gift_display_threshold, self.gift_display_threshold, 0),
+        )
+
+    @property
+    def exclusions(self):
+        return tuple(word for _, word in self.rules.exclusions)
+
+    @property
+    def gift_threshold(self):
+        return self.rules.threshold
+
+    @property
+    def gift_display_threshold(self):
+        return self.rules.display_threshold
 
     def settings(self):
-        return {"enabled": self.enabled, "words": list(self.words)}
+        return {"enabled": self.enabled, "words": list(self.words),
+                "exclusions": list(self.exclusions), "gift_threshold": self.gift_threshold,
+                "gift_display_threshold": self.gift_display_threshold}
 
     def active_terms(self):
         # None 表示当前未保护，空元组表示仅隐藏人数。
@@ -63,8 +96,10 @@ def _collect(inbox, commands, stop, protection=None):
     """工作线程只传递状态和匿名化消息，不访问 Tk 对象。"""
     def emit(item):
         # 队列积压可能跨过开唱、暂停或改词。只保留接收瞬间的不可变词表引用。
-        if protection is not None and item["kind"] == "comment":
-            item["_terms_at_receipt"] = protection.active_terms()
+        if protection is not None and item["kind"] in ("comment", "gift"):
+            item["_request_rules"] = protection.rules
+            if item["kind"] == "comment":
+                item["_terms_at_receipt"] = protection.active_terms()
         inbox.put(item)
 
     try:
@@ -83,15 +118,18 @@ def _collect(inbox, commands, stop, protection=None):
 
 
 class StageControl:
-    def __init__(self, owner, on_state, protection=None, votes=None):
+    def __init__(self, owner, on_state, protection=None, votes=None, *, review_factory=None):
         self.owner = owner
         self.on_state = on_state
         self.protection = protection or SingingProtection()
+        self._gift_display_threshold = self.protection.gift_display_threshold
         self.votes = votes
         self._active_terms = None
         self.phase = "idle"
         self.hint = ""
         self.history = board_history(dy=True)
+        self.requests = GiftRequests(votes or SongVote(None, None), review_factory)
+        self.history["request"] = self.requests.rows
         self._refresh = BoardRefresh()
         self.comments = self.gifts = 0
         self.online = None
@@ -138,9 +176,7 @@ class StageControl:
             elif self._worker is not None:
                 self._show_board()
         elif command == "stop" and self._worker:
-            self.phase, self.hint = "stopping", ""
-            self._clear()
-            self._stop.set()
+            self._finish_session()
         self._publish()
 
     def _close_board(self):
@@ -152,8 +188,8 @@ class StageControl:
 
     def _clear(self):
         self._close_board()
+        self.requests.clear()
         if self.votes:
-            self.votes.clear()
             self.votes.flush()
         for rows in self.history.values():
             rows.clear()
@@ -186,6 +222,7 @@ class StageControl:
                 self.board = Monitor(window, source, history=self.history,
                                      pinned_windows=self.owner.pinned_windows, art=self._art, online=self.online,
                                      song_vote=self.votes.board if self.votes else None,
+                                     gift_display_threshold=self.protection.gift_display_threshold,
                                      hide_online=self._active_terms is not None)
             window.lift()
             window.focus_force()
@@ -219,6 +256,8 @@ class StageControl:
         if isinstance(item, VoteCommand):
             self.votes.apply(item)
         elif isinstance(item, dict):
+            rules = item.pop("_request_rules", self.protection.rules)
+            offset = self.board.offset if self.board else None
             if item["kind"] == "online":
                 if self.phase != "connected" or self.online == item["count"]:
                     return False
@@ -228,15 +267,14 @@ class StageControl:
                 active = self.protection.active_terms()
                 received = item.pop("_terms_at_receipt", active)
                 blocked = self.protection.matches(item, received)
-                if self.votes:
-                    self.votes.comment(item, blocked=blocked)
-                item.pop("_vote_id", None)
-                if blocked:
+                fit = self.board.feed.fit_songs if self.board and not self.board.closed else None
+                if not self.requests.comment(item, blocked=blocked, rules=rules, offset=offset, fit_songs=fit):
                     return False
                 if received != active and self.protection.matches(item, active):
                     item["_hidden"] = True
             from mate_monitor import record_event
-            record_event(self.history, item, offset=self.board.offset if self.board else None)
+            record_event(self.history, item, offset=offset,
+                         gift_display_threshold=self.protection.gift_display_threshold)
             if self._art:
                 if item["kind"] == "palette":
                     self._art.prefetch(item["emotes"].values())
@@ -247,6 +285,7 @@ class StageControl:
                     if urls:
                         self._art.prefetch(urls, priority=True)
             if item["kind"] == "gift":
+                self.requests.gift(self.history["gift"][0], rules, added=item["count"])
                 self.gifts += item["count"]
             elif item["kind"] == "comment":
                 self.comments += 1
@@ -312,14 +351,23 @@ class StageControl:
     def refresh_board(self, changed=False, *, interactions=0):
         """没有新互动时也要响应开唱、暂停、结束以及保护设置的变化。"""
         changed = self._sync_protection() or changed
+        # 显示门槛始终按最新设置重筛历史。点歌门槛仍按礼物到达时的规则处理。
+        if self._gift_display_threshold != self.protection.gift_display_threshold:
+            self._gift_display_threshold = self.protection.gift_display_threshold
+            if self.board:
+                self.board.offset["gift"] = 0
+            changed = True
         if self.votes:
-            changed = self.votes.flush() or changed
+            # 榜单发布独立计时。连刷时让票数随下一个互动帧一起画，遥控命令仍立即刷新。
+            if self.votes.flush() and not interactions:
+                changed = True
         if self.board and not self.board.closed and self._refresh.due(interactions, force=changed):
             from mate_monitor import PREVIEW_ERRORS
             connected = self.phase == "connected"
             self.board.ready = {"gift", "comment"} if connected else set()
             self.board.online = self.online if connected else None
             self.board.hide_online = self._active_terms is not None
+            self.board.gift_display_threshold = self._gift_display_threshold
             if self.votes:
                 self.board.song_vote = self.votes.board
             self.board.error = "" if connected else _HINTS[self.phase]
@@ -328,15 +376,36 @@ class StageControl:
             except PREVIEW_ERRORS:
                 self._preview_failed()
 
+    def _finish_session(self):
+        """以收件队列中的标记划定本场终点。只处理终点前的互动，不再打开看板或排歌。"""
+        if self.votes:
+            self.votes.inbox = None
+        try:
+            if self._worker is None or self.phase == "stopping":
+                return
+            end = object()
+            self._inbox.put(end)
+            self._stop.set()
+            self._close_board()
+            self._release_art()
+            while (item := self._inbox.get_nowait()) is not end:
+                if item == "board" or (isinstance(item, VoteCommand) and item.action == "schedule"):
+                    continue
+                self._receive(item)
+                if item is None:
+                    break
+        finally:
+            if self._worker is not None and self.phase != "error":
+                self.phase, self.hint = "stopping", ""
+            self._clear()
+            self._release_art()
+
     def close(self):
         """面板销毁时才退出。常规隐藏、切换页面和收成悬浮球不影响看播。"""
+        if self._closed:
+            return
         self._closed = True
         if self._timer is not None:
             self.owner.after_cancel(self._timer)
             self._timer = None
-        if self._worker is not None:
-            self._stop.set()
-        if self.votes:
-            self.votes.inbox = None
-        self._clear()
-        self._release_art()
+        self._finish_session()

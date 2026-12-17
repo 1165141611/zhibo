@@ -39,8 +39,8 @@
 
 ## 三、共享环境(本机事实)
 
-- **Python**:本机服务用 `C:\Users\11651\AppData\Local\Programs\Python\Python313\python.exe`。
-  用 `python -c "import sys; print(sys.executable)"` 核对当前解释器。PATH 中另有 WindowsApps 占位项。
+- **Python**。本机命令行使用 `C:\Users\11651\AppData\Local\Programs\Python\Python313\python.exe`。
+  用 `python -c "import sys; print(sys.executable)"` 核对当前解释器。PATH 中另有 WindowsApps 占位项。[桌面快捷方式](live-remote/README.md#桌面快捷方式)用 `pythonw.exe` 直接启动 `server.py`，优先选用 `pc-service/.venv`。查进程时同时检查两个解释器和脚本路径。
 - **adb**:`D:\scrcpy-win64-v3.3.1\adb.exe`(随 scrcpy 附带)。安卓手机常连在 `192.168.1.6:5555`。
 - **声卡**:ROUTIST R2(虚拟路由多通道)+ Studio One。
   - 本机伴奏默认走 `PLAYBACK 1/2 (ROUTIST R2)`。托盘设置可指定完整输出名，播放进程在 WASAPI 中解析，禁止固定索引回退。
@@ -92,8 +92,9 @@
 | 页面和会话 | `desktop_panel.py` 创建 `mate_stage.StageControl`。「打开个人主页」才启动工作线程和独立 WebView2。登录自己的账号，开播后刷新、点头像。等到「已连接」才能打开看板。切页、收成球、Esc 关看板继续接收。关闭网页、返回个人主页或切房会清空记录。 |
 | 接收与身份 | `dy_view/RoomWindow.cs` 校验顶层直播页，`dy_view/receive.js` 和 `dy_view/vendor/douyin.js` 解析网页已有推送。`mate_dy_view.HostMessages` 处理本地管道消息，`mate_dy_events.DyEvents` 将字符串用户 ID 转成会话内标识。按同一标识关联送礼和点歌，缺 ID 不按昵称猜。只读展示，不自动回复、加歌或经遥控 WS 广播。 |
 | 合并和计数 | `DyEvents._gift_delta` 先去除重复的连击累计量。`mate_monitor.record_event` 再合并同栏相邻、同一账号、间隔 ≤ 3 秒的点赞或同款同价且单价 < 9 抖币的礼物。礼物计数累加新增件数。点赞、关注和补图都不算评论。 |
-| 管理员评论 | `mate_dy_events._appearance` 从本条评论的管理员标记或已核对的「管」徽章识别身份。左栏和视频下方共用同一条记录，分别保留最近 80 条。`mate_events.comment_rows` 为两处记录补图、同步演唱保护，`DyRows` 按匿名观众标识索引各栏，供送礼补标。 |
-| 评论点歌榜 | `song_vote.SongVote` 只在电脑计票。手机控制指令和评论共用场控收件队列，演唱保护先于计票。看板显示前五，绿幕 IPC 发前三，安卓 `/ws` 只同步控制状态和歌单里的榜首歌名，不发互动明细或票数。截止后主播确认才置顶或加入待唱队列。 |
+| 管理员评论 | `mate_dy_events._appearance` 从本条评论的管理员标记或已核对的「管」徽章识别身份。左栏和视频下方共用同一条记录，分别保留最近 80 条。`mate_events.comment_rows` 为两处记录补图、同步演唱保护。`Feed.body` 将徽章、昵称、冒号和评论排在同一行，送礼点歌只在右下区提醒。 |
+| 评论点歌榜 | `song_vote.SongVote` 只在电脑计票。手机的榜单指令和评论共用场控收件队列，演唱保护先于计票。看板显示前五，绿幕 IPC 发前三，安卓 `/ws` 的 `song_vote` 只同步控制状态和歌单里的榜首歌名，不发互动明细或票数。截止后主播确认才置顶或加入待唱队列。 |
+| 送礼点歌与复盘 | `mate_requests.GiftRequests` 读取合并后的礼物行，与榜单共用 `SongVote.comment` 的歌名、排除词和去重结果。「场控 → 互动设置 → 礼物门槛」的礼物显示与点歌门槛独立。先合并，再由 `mate_events.gift_visible` 判断上栏是否显示，不能在收消息时丢掉小额礼物。`mate_review.ReviewLog` 仅向本机 `%LOCALAPPDATA%\LiveRemote\StageReview` 写命中评论原文和判定。测试用临时目录及合成消息，不把复盘文件提交或转发。 |
 | 价格和在线人数 | `DyEvents._gift_details` 优先读推送 `gift.diamondCount`，缺失时按 ID 和名称查本机目录正价。右侧显示该行件数 × 单价，未知留空。左栏标题用实时在线人数，断线清空，零人和未知分开。 |
 | 演唱保护 | 控制台的 `mate_stage.SingingProtection` 读绿幕播放器回报的 `k_playing`，不依赖窗口显隐或场景。开启且播放时不画人数，按接收时的词表过滤评论正文。开关和词表随本机桌面偏好保存，互动和词表不进 `/ws`。 |
 | 预览和绘制 | `mate_source.py` 定位未最小化的直播伴侣，`mate_thumbnail.py` 通过 DWM 显示预览。网页默认「仅收互动」。`StageControl._poll` 在 Tk 线程分批消费队列，`BoardRefresh` 合并密集绘制，`mate_feed.py` 按行绘制，`mate_palette.py` 和 `mate_art.py` 负责表情匹配和图片缓存。工作线程不要直接操作 Tk。高峰场景使用 [bench_board.py 离线压测](live-remote/pc-service/dy_view/README.md#看板性能与离线压测)。 |

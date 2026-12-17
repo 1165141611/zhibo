@@ -5,7 +5,6 @@ import unittest
 from unittest.mock import patch
 
 from mate_dy_events import DyEvents
-from mate_monitor import donor_label
 from mate_web import listen_file
 
 
@@ -194,9 +193,16 @@ class DyEventsTest(unittest.TestCase):
         self.assertEqual(self.feed.decode(message(content="为主播点赞"))["kind"], "comment")
 
     def test_no_inferred_gifts(self):
-        for count in (None, 0, -1, "2", 1.5, True):
+        for count in (None, 0, -1, "2", 1.5, True, 2**31, 10**400):
             self.assertIsNone(self.feed.decode(message(type="gift", gift=dict(name="花", count=count))))
         self.assertEqual(self.feed.decode(message(content="送出了 花 ×2"))["kind"], "comment")
+
+    def test_bad_gift_count_does_not_consume_message_or_combo(self):
+        with patch("mate_gifts.catalog_rows", return_value=[]):
+            self.assertIsNone(self.gift("bad", 2**31, False, group="1"))
+            self.assertEqual(self.gift("bad", 2, False, group="1")["count"], 2)
+            self.assertEqual(self.gift("ok", 3, True, group="1")["count"], 1)
+            self.assertEqual(self.gift("max", 2**31-1, True, group="2")["count"], 2**31-1)
 
     def test_bounded_history(self):
         for i in range(1, 4098):
@@ -204,17 +210,14 @@ class DyEventsTest(unittest.TestCase):
         self.assertIsNone(self.feed.decode(message(id="4097")))
         self.assertIsNotNone(self.feed.decode(message(id="1")))
 
-    def test_labels_do_not_promote_nickname_to_id(self):
+    def test_same_nickname_does_not_supply_or_override_id(self):
         gift = self.feed.decode(message(id="g", type="gift", gift=dict(name="花", count=1)))
         for uid in (0, None, "另一个ID", "anonymous"):
             chat = self.feed.decode(message(id=f"c-{uid}", user=dict(id=uid, nickname="听众")))
-            self.assertEqual(donor_label(chat, [gift]), "")
+            self.assertEqual(chat["name"], gift["name"])
+            self.assertNotEqual(chat["viewer"], gift["viewer"])
         chat = self.feed.decode(message(id="matched"))
-        self.assertEqual(donor_label(chat, [gift]), "送礼观众 · 点歌")
-        self.assertEqual(donor_label(chat, [dict(gift, source="log")]), "")
-        web = dict(chat, source="web", viewer="")
-        self.assertEqual(donor_label(web, [dict(gift, source="web", viewer="")]), "同名送礼 · 点歌")
-        self.assertFalse(donor_label(dict(web, name="小**"), [dict(gift, name="小**")]))
+        self.assertEqual(chat["viewer"], gift["viewer"])
 
     def test_stream_with_history_and_partial_writes(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -498,6 +498,9 @@ class DesktopPanelWindow:
         self._view.select_stage()
         self.show(activate=True)
 
+    def close_stage(self):
+        self._view.close_stage()
+
     def show(self, *, activate=True):
         if self._visible:
             if not self._expanded:

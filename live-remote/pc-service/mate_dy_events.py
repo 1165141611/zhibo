@@ -58,7 +58,10 @@ def _appearance(user, event, text, image_url, is_admin_badge):
             extra["badges"] = list(badges)
     if event["type"] == "chat":
         badges = extra.get("badges", ())
-        if user.get("isAdmin") is True or any(is_admin_badge(url) for url in badges):
+        admin_badge = next((url for url in badges if is_admin_badge(url)), None)
+        if admin_badge:
+            extra["admin_badge"] = admin_badge
+        if user.get("isAdmin") is True or admin_badge:
             extra["is_admin"] = True
     club = user.get("fansClub")
     if isinstance(club, dict):
@@ -112,8 +115,8 @@ class DyEvents:
         """仅在本次会话复用已验证的完整地址。签名变化仍需重新校验。"""
         if not isinstance(raw, str):
             return ""
-        if raw in self._images:
-            return self._images[raw]
+        if cached := self._images.get(raw):
+            return cached
         from mate_art import image_url
         if url := image_url(raw):
             if len(self._images) >= 512:
@@ -123,8 +126,6 @@ class DyEvents:
 
     def _gift_details(self, gift, extra):
         """单价按推送优先、目录补缺。同名礼物可能属于不同价位，禁止只按名称推断。"""
-        from mate_gifts import catalog_rows
-
         gid = _identifier(gift.get("id"))
         price = gift.get("diamondCount")
         if type(price) is int and 0 <= price <= 2**31 - 1:
@@ -135,6 +136,8 @@ class DyEvents:
         if "unit_price" in extra and "gift_image" in extra:
             return
         if self._catalog is None:
+            from mate_gifts import catalog_rows
+
             self._catalog = {str(row["id"]): row for row in catalog_rows()}
         match = self._catalog.get(gid)
         if not match or match["name"].strip() != gift["name"].strip():
@@ -187,7 +190,7 @@ class DyEvents:
         elif event.get("type") == "gift" and isinstance(event.get("gift"), dict):
             gift = event["gift"]
             kind, text, count = "gift", gift.get("name"), gift.get("count")
-            if type(count) is not int or count <= 0:
+            if type(count) is not int or not 0 < count <= 2**31 - 1:
                 return None
         elif event.get("type") == "like" and isinstance(event.get("like"), dict):
             kind, text, count = "like", "为主播点赞", event["like"].get("count", 0)

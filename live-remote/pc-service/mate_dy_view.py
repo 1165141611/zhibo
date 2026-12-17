@@ -69,10 +69,11 @@ def previous_gifts(feed, since):
 class RoomFeed:
     """仅保留本次窗口内的匿名观众标识。核对日志和网页推送使用同一临时密钥。"""
 
-    def __init__(self, room, compare_since=None):
+    def __init__(self, room, compare_since=None, *, diagnostics=True):
         self.feed = DyEvents(room)
         self.known = previous_gifts(self.feed, compare_since) if compare_since else None
-        self.types = {"gift": set(), "comment": set()}
+        # 只有命令行核对需要双向交集。看板不再为每个发言者常驻一份身份记录。
+        self.types = {"gift": set(), "comment": set()} if diagnostics else None
 
     def event(self, item):
         event = self.feed.decode(dict(source="dy-live-companion", kind="event",
@@ -83,11 +84,12 @@ class RoomFeed:
         if event["kind"] in ("like", "follow"):
             return event
         ident = event["viewer"]
-        if ident:
-            self.types[event["kind"]].add(ident)
         if self.known is not None:
             event["prior_gift_groups"] = self.known.get(ident, 0)
-        event["both_in_web"] = bool(ident and ident in self.types["gift"] and ident in self.types["comment"])
+        if self.types is not None:
+            if ident:
+                self.types[event["kind"]].add(ident)
+            event["both_in_web"] = bool(ident and ident in self.types["gift"] and ident in self.types["comment"])
         return event
 
 
@@ -116,7 +118,7 @@ class HostMessages:
             return
         if self.stream:
             self.status("reset")
-        self.stream = RoomFeed(number, self.since)
+        self.stream = RoomFeed(number, self.since, diagnostics=not self.update_images)
         if self.stream.known is not None:
             known = self.stream.known
             self.status(f"先前日志共 {sum(known.values())} 组礼物，{len(known)} 个送礼账号")
@@ -233,7 +235,7 @@ def listen(room, emit, status, compare_since=None, *, board_stop=None, commands=
 class BoardSession:
     """网页登录完成、主播主动点击按钮后才打开全屏。事件只在内存队列中传递。"""
 
-    def __init__(self, room):
+    def __init__(self, room, *, requests=None):
         self.room = room
         self.queue = SimpleQueue()
         self.commands = SimpleQueue()
@@ -241,10 +243,17 @@ class BoardSession:
         self.start_board = threading.Event()
         self.worker = threading.Thread(target=self._run, daemon=True)
         self.error = None
-        self._history = board_history(dy=True)
+        self.requests = requests
+        self._history = self._new_history()
         self._online = None
         self._waiting_status = None
         self._warm_icons = {}
+
+    def _new_history(self):
+        history = board_history(dy=True)
+        if self.requests is not None:
+            history["request"] = self.requests.rows
+        return history
 
     def _emit(self, msg):
         # 首次点击前只有接收线程写历史，避免在等候期间积压整场互动。
@@ -253,8 +262,8 @@ class BoardSession:
         elif msg["kind"] == "online":
             self._online = msg["count"]
         else:
-            from mate_monitor import record_event
-            record_event(self._history, msg)
+            from mate_monitor import record_standalone_event
+            record_standalone_event(self._history, msg, self.requests)
             if msg["kind"] == "palette":
                 # 同一表情只预热最新签名。目录更新时优先保留刚收到的条目。
                 from mate_palette import _LIMIT as palette_limit
@@ -292,7 +301,9 @@ class BoardSession:
             self.stop.set()
         elif state == "reset":
             if self._history is not None:
-                self._history = board_history(dy=True)
+                if self.requests is not None:
+                    self.requests.clear()
+                self._history = self._new_history()
                 self._waiting_status = None
                 self._warm_icons.clear()
             else:
@@ -333,6 +344,8 @@ class BoardSession:
     def close(self):
         self.stop.set()
         self.worker.join(timeout=4)
+        if self.requests is not None and not self.worker.is_alive():
+            self.requests.clear()
 
 
 def console_event(event):

@@ -25,97 +25,41 @@ class BoardRefresh:
     """低频互动直接画。连刷时合并相邻批次，空闲轮询送出最后一帧。"""
 
     def __init__(self):
-        self._next = 0
-        self._pending = False
+        self._last = None
+        self._pending = 0
 
     def due(self, changes, *, force=False):
         if not force and not changes and not self._pending:
             return False
         now = monotonic()
-        if not force and changes and (changes > 1 or self._pending) and now < self._next:
-            self._pending = True
-            return False
-        self._pending = False
-        self._next = now + .050
+        self._pending += changes
+        if not force and changes and self._pending > 1 and self._last is not None:
+            # 密集时一次常替换整个可见区。只合并绘制，不延迟收件、计票或空闲末帧。
+            interval = .090 if self._pending >= 40 else .075 if self._pending >= 5 else .050
+            if now - self._last < interval:
+                return False
+        self._pending = 0
+        self._last = now
         return True
-
-
-class DyRows(deque):
-    """每栏只索引仍在本栏的抖音礼物或待补标评论。管理员评论在两栏独立淘汰。"""
-
-    def __init__(self, rows=(), maxlen=80):
-        super().__init__(maxlen=maxlen)
-        self.by_viewer = {}
-        self.extend(rows)
-
-    def __reduce__(self):
-        # 复制历史时只复制行，按新行重建索引。
-        return type(self), (list(self), self.maxlen)
-
-    def clear(self):
-        self.by_viewer.clear()
-        super().clear()
-
-    def _discard(self, row, end):
-        viewer = row.get("viewer")
-        matches = self.by_viewer.get(viewer)
-        if matches and matches[end] is row:
-            matches.pop(end)
-            if not matches:
-                del self.by_viewer[viewer]
-        return row
-
-    def pop(self):
-        return self._discard(super().pop(), 0)
-
-    def popleft(self):
-        return self._discard(super().popleft(), -1)
-
-    def _track(self, row, left):
-        # 索引与本栏顺序相反，常用的队首新消息在列表尾部追加。
-        if self.maxlen == 0:
-            return
-        if len(self) == self.maxlen:
-            if left:
-                self._discard(self[-1], 0)
-            else:
-                self._discard(self[0], -1)
-        viewer = row.get("viewer")
-        if viewer and row.get("source") == "dy-bot" and (
-                row["kind"] == "gift" or row["kind"] == "comment" and not row.get("both_in_web")):
-            matches = self.by_viewer.setdefault(viewer, [])
-            if left:
-                matches.append(row)
-            else:
-                matches.insert(0, row)
-
-    def appendleft(self, row):
-        self._track(row, True)
-        super().appendleft(row)
-
-    def append(self, row):
-        self._track(row, False)
-        super().append(row)
-
-    def extend(self, rows):
-        for row in rows:
-            self.append(row)
-
-    def extendleft(self, rows):
-        for row in rows:
-            self.appendleft(row)
 
 
 def board_history(*, dy):
     """仅抖音推送带有可靠的管理员标识。各栏独立淘汰旧行。"""
-    if dy:
-        return {kind: DyRows() for kind in ("comment", "gift", "admin")}
-    return {kind: deque(maxlen=80) for kind in ("comment", "gift")}
+    columns = ("comment", "gift", "admin") if dy else ("comment", "gift")
+    return {kind: deque(maxlen=80) for kind in columns}
 
 
 def comment_rows(events):
     """两处共用同一条管理员评论，补图和演唱保护只需处理一次。"""
     return {id(row): row for kind in ("comment", "admin") for row in events.get(kind, ())}.values()
+
+
+def gift_visible(row, threshold):
+    """只筛选右上栏的显示。0 表示显示所有礼物，含免费和价格不明的礼物。"""
+    if not threshold:
+        return True
+    unit = row.get("unit_price")
+    return type(unit) is int and unit * row["count"] > threshold
 
 
 @dataclass(frozen=True)

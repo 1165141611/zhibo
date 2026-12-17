@@ -31,6 +31,22 @@ class PreviewLayoutTests(unittest.TestCase):
                 board.panels["comment"].place.assert_called_with(x=0, y=0, width=left, height=board.h)
                 board.panels["gift"].place.assert_called_with(x=right, y=0, width=left, height=board.h)
 
+    def test_gift_requests_split_only_the_right_column_even_with_wide_preview(self):
+        board = Monitor.__new__(Monitor)
+        board.w, board.h = 2560, 1440
+        board.thumb, board.draw = Mock(), Mock()
+        board.panels = {kind: Mock() for kind in ("comment", "gift", "admin", "request")}
+        for source in ((0, 0, 4, 3), (0, 0, 1080, 1920), (0, 0, 4000, 1000)):
+            with self.subTest(source=source):
+                board.source = Mock(preview=source)
+                board.layout()
+                left, _, right, bottom = board.preview_rect
+                board.panels["comment"].place.assert_called_with(x=0, y=0, width=left, height=1440)
+                board.panels["admin"].place.assert_called_with(
+                    x=left, y=bottom, width=right - left, height=1440 - bottom)
+                board.panels["gift"].place.assert_called_with(x=right, y=0, width=left, height=864)
+                board.panels["request"].place.assert_called_with(x=right, y=864, width=left, height=576)
+
     def test_panels_and_temporary_zoom(self):
         board = Monitor.__new__(Monitor)
         board.w, board.h = 1920, 1080

@@ -1,6 +1,32 @@
 import unittest
+from unittest.mock import patch
 
-from mate_events import Reading, Tracker
+from mate_events import BoardRefresh, Reading, Tracker
+
+
+class RefreshTest(unittest.TestCase):
+    @patch("mate_events.monotonic")
+    def test_dense_updates_share_a_frame_without_delaying_commands_or_tail(self, clock):
+        refresh = BoardRefresh()
+        clock.return_value = 100
+        self.assertTrue(refresh.due(1))
+        self.assertTrue(refresh.due(1))
+        self.assertFalse(refresh.due(2))
+        clock.return_value += .051
+        self.assertTrue(refresh.due(2))
+        clock.return_value += .060
+        self.assertFalse(refresh.due(5))
+        clock.return_value += .016
+        self.assertTrue(refresh.due(5))
+        clock.return_value += .080
+        self.assertFalse(refresh.due(40))
+        clock.return_value += .011
+        self.assertTrue(refresh.due(2))
+        self.assertFalse(refresh.due(50))
+        self.assertTrue(refresh.due(0))
+        self.assertFalse(refresh.due(0))
+        self.assertTrue(refresh.due(50, force=True))
+        self.assertFalse(refresh.due(0))
 
 
 def comment(text):

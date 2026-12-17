@@ -93,6 +93,20 @@ class VoteFlow(unittest.TestCase):
         self.assertEqual(self.top(), [("晴天", 4), ("晴天娃娃", 2), ("A+B", 1), ("成都", 1)])
         self.bump.assert_not_called()
 
+    def test_limits_per_title_and_viewer_reset_together(self):
+        self.command("show")
+        for viewer in ("123", "456"):
+            for title in ("成都", "晴天"):
+                for _ in range(4):
+                    self.say("想听《" + title + "》", person=viewer)
+        self.drain()
+        self.assertEqual(self.top(), [("成都", 6), ("晴天", 6)])
+        self.command("reset")
+        self.say("成都")
+        self.say("晴天")
+        self.drain()
+        self.assertEqual(self.top(), [("成都", 1), ("晴天", 1)])
+
     def test_rollover_of_short_message_cache_does_not_recount(self):
         self.command("show")
         self.say("成都", message="99999")

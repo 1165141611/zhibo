@@ -1,6 +1,6 @@
 """直播遥控的固定尺寸面板。内容区和各操作热区均使用 96 DPI 设计坐标。"""
 import tkinter as tk
-from tkinter import ttk
+from tkinter import messagebox, ttk
 from functools import partial
 
 from PIL import Image, ImageDraw, ImageTk
@@ -107,40 +107,123 @@ class _Switch(ttk.Checkbutton):
 class _WordEditor(tk.Toplevel):
     """独立编辑草稿，面板自动收成球时仍可保存或取消。"""
 
-    def __init__(self, parent, words, save):
+    def __init__(self, parent, protection, save):
+        from song_vote import DEFAULT_EXCLUSIONS, DEFAULT_GIFT_THRESHOLD
+
         super().__init__(parent)
         self.withdraw()
         ui.install(self)
-        self.title("演唱保护")
+        self.title("互动设置与复盘")
         self.attributes("-topmost", True)
+        self._protection = protection
         self._save = save
         pad = ui.px(self, 16)
-        ui.header(self, "评论屏蔽词", "每行一个，匹配评论正文，忽略大小写。", icon="edit").pack(fill="x")
+        gap = ui.px(self, 8)
+        ui.header(self, self.title(), "按 Ctrl + 回车可将所有页签的设置保存到本机。", icon="settings").pack(fill="x")
         footer = tk.Frame(self)
         footer.pack(side="bottom", fill="x", padx=pad, pady=pad)
+        ui.button(footer, "打开复盘目录", self._open_review, icon="folder").pack(side="left")
         ui.button(footer, "保存", self._commit, kind="primary").pack(side="right")
-        ui.button(footer, "取消", self.destroy).pack(side="right", padx=ui.px(self, 8))
-        tk.Label(footer, text="留空仅隐藏人数", font=ui.font(self, 12), fg=ui.MUTED).pack(side="left")
-        body = tk.Frame(self)
-        body.pack(fill="both", expand=True, padx=pad)
-        scroll = ttk.Scrollbar(body)
-        scroll.pack(side="right", fill="y")
-        self.editor = tk.Text(body, width=32, height=8, font=ui.font(self, 14), undo=True,
-                              bd=0, padx=ui.px(self, 9), pady=ui.px(self, 7), highlightthickness=1,
-                              yscrollcommand=scroll.set)
-        scroll.configure(command=self.editor.yview)
-        self.editor.pack(fill="both", expand=True)
-        self.editor.insert("1.0", "\n".join(words))
-        self.editor.edit_reset()
+        ui.button(footer, "取消", self.destroy).pack(side="right", padx=gap)
+        # 去掉 clam 对选中页签的固定像素边距和亮边，切页时保持暗色主题的 DPI 尺寸。
+        ttk.Style(self).map("Rules.TNotebook.Tab", padding=[], lightcolor=[])
+        self.tabs = ttk.Notebook(self, style="Rules.TNotebook")
+        self.tabs.pack(fill="both", expand=True, padx=pad)
+        self.editor = self._page(
+            "演唱屏蔽词", "开启保护后，演唱时隐藏命中评论。留空仅隐藏人数。\n"
+            "命中评论始终记入复盘，标为疑似恶意。", protection.words)
+        self.exclusion_editor = self._page(
+            "点歌排除词", "含任一排除词的评论不计票，也不进入送礼点歌。\n"
+            "留空关闭过滤。匹配歌名的原评论会记入复盘。", protection.exclusions, DEFAULT_EXCLUSIONS)
+        self.gift_page = tk.Frame(self.tabs, bg=ui.CARD, padx=pad, pady=gap)
+        self.tabs.add(self.gift_page, text="礼物门槛")
+        self.display_threshold = self._threshold_row(
+            "收到礼物", "gift", protection.gift_display_threshold,
+            "填 0 显示全部。连续小额礼物合并后超过门槛就会显示。")
+        tk.Frame(self.gift_page, height=ui.px(self, 1), bg=ui.LINE).pack(fill="x", pady=gap)
+        self.threshold = self._threshold_row(
+            "送礼点歌", "music", protection.gift_threshold,
+            f"默认 {DEFAULT_GIFT_THRESHOLD} 抖币。礼物即使隐藏，达标后仍可触发点歌提醒。")
         self.bind("<Escape>", lambda event: self.destroy())
-        self.editor.bind("<Control-Return>", self._commit)
+        # 点击页签后焦点留在 Notebook，仍要响应窗口内的保存快捷键。
+        self.bind("<Control-Return>", self._commit)
         self.update_idletasks()
-        self.minsize(self.winfo_reqwidth(), self.winfo_reqheight())
+        # 小屏幕允许压缩文本区，保留完整的礼物设置和底部按钮。
+        spare = max(0, self.editor.master.winfo_reqheight() - self.gift_page.winfo_reqheight())
+        shrink = min(spare, self.editor.winfo_reqheight() // 2)
+        self.minsize(self.winfo_reqwidth(), self.winfo_reqheight() - shrink)
         self.deiconify()
         self.editor.focus_set()
 
+    def _threshold_row(self, title, icon, value, hint):
+        gap = ui.px(self, 8)
+        row = tk.Frame(self.gift_page, bg=ui.CARD)
+        row.pack(fill="x", expand=True)
+        head = tk.Frame(row, bg=ui.CARD)
+        head.pack(fill="x")
+        tk.Label(head, text="  " + title, image=ui.icon(self, icon, 16, ui.ACCENT), compound="left",
+                 bg=ui.CARD, font=ui.font(self, 14, True)).pack(side="left")
+        tk.Label(head, text="抖币", bg=ui.CARD).pack(side="right")
+        entry = ttk.Entry(head, width=10, justify="center")
+        entry.insert(0, str(value))
+        entry.pack(side="right", padx=gap)
+        entry.bind("<Control-Return>", self._commit)
+        tk.Label(head, text="合并后总价大于", bg=ui.CARD, fg=ui.MUTED).pack(side="right")
+        tk.Label(row, text=hint, bg=ui.CARD, fg=ui.MUTED, font=ui.font(self, 12)).pack(anchor="w", pady=(gap, 0))
+        return entry
+
+    def _page(self, title, hint, words, defaults=None):
+        gap = ui.px(self, 8)
+        body = tk.Frame(self.tabs, bg=ui.CARD, padx=ui.px(self, 12), pady=gap)
+        self.tabs.add(body, text=title)
+        tools = tk.Frame(body, bg=ui.CARD)
+        tools.pack(fill="x", pady=(0, gap))
+        tk.Label(tools, text=hint + "\n每行一个词，忽略大小写。", justify="left",
+                 font=ui.font(self, 12), bg=ui.CARD, fg=ui.MUTED).pack(side="left")
+        scroll = ttk.Scrollbar(body)
+        scroll.pack(side="right", fill="y")
+        editor = tk.Text(body, width=44, height=6, font=ui.font(self, 14), undo=True,
+                         bd=0, padx=gap, pady=gap, highlightthickness=1, yscrollcommand=scroll.set)
+        scroll.configure(command=editor.yview)
+        editor.pack(fill="both", expand=True)
+        editor.insert("1.0", "\n".join(words))
+        editor.edit_reset()
+        editor.bind("<Control-Return>", self._commit)
+
+        def replace(items):
+            editor.replace("1.0", "end-1c", "\n".join(items))
+            editor.focus_set()
+
+        if defaults is not None:
+            ui.button(tools, "恢复内置", partial(replace, defaults)).pack(side="right")
+        ui.button(tools, "清空", partial(replace, ()), kind="quiet").pack(side="right")
+        return editor
+
+    def _open_review(self):
+        from mate_review import open_review_folder
+
+        try:
+            open_review_folder()
+        except OSError as exc:
+            messagebox.showerror("无法打开复盘目录", str(exc), parent=self)
+
     def _commit(self, event=None):
-        self._save(self.editor.get("1.0", "end-1c").splitlines())
+        from song_vote import MAX_GIFT_THRESHOLD
+
+        thresholds = {}
+        for key, title, entry in (("gift_display_threshold", "收到礼物", self.display_threshold),
+                                  ("gift_threshold", "送礼点歌", self.threshold)):
+            value = entry.get().strip()
+            if not value.isdecimal() or len(value) > len(str(MAX_GIFT_THRESHOLD)) or int(value) > MAX_GIFT_THRESHOLD:
+                self.tabs.select(self.gift_page)
+                messagebox.showerror(title, f"请输入 0 到 {MAX_GIFT_THRESHOLD} 之间的整数。", parent=self)
+                entry.focus_set()
+                entry.selection_range(0, "end")
+                return "break"
+            thresholds[key] = int(value)
+        # 编辑期间仍可在面板上切换保护，保存时沿用当前开关。
+        self._save(self._protection.enabled, self.editor.get("1.0", "end-1c").splitlines(),
+                   exclusions=self.exclusion_editor.get("1.0", "end-1c").splitlines(), **thresholds)
         self.destroy()
         return "break"
 
@@ -148,6 +231,7 @@ class _WordEditor(tk.Toplevel):
 class DesktopPanelView(tk.Frame):
     def __init__(self, parent, *, url, invoke, on_toggle_pin, scale=1.0, can_activate=None,
                  pinned_windows=None, protection=None, save_protection=None, votes=None):
+        from mate_review import ReviewLog
         from mate_stage import SingingProtection, StageControl
 
         ui.install(parent)
@@ -192,7 +276,7 @@ class DesktopPanelView(tk.Frame):
         self.update_chrome(False)
         self._last_state = None
         self.render({})
-        self._stage = StageControl(self, self._render_stage, self._protection, votes)
+        self._stage = StageControl(self, self._render_stage, self._protection, votes, review_factory=ReviewLog)
         self._render_stage({})
 
     def _px(self, n):
@@ -266,8 +350,8 @@ class DesktopPanelView(tk.Frame):
         self._place(self._protection_switch, 6, 29, 120, 27)
         self._protection_switch.present(self._protection.enabled)
         self._edit_words = self._button(board, "", partial(self._stage_action, "words"),
-                                        148, 29, 118, 27, icon="edit")
-        self._edit_words.present("编辑屏蔽词", tone="action")
+                                        148, 29, 118, 27, icon="settings")
+        self._edit_words.present("互动设置", tone="action")
         self._stage_buttons = {
             "open": self._button(web, "", partial(self._stage_action, "open"), 10, 58, 108, 32),
             "refresh": self._button(web, "", partial(self._stage_action, "refresh"),
@@ -284,17 +368,17 @@ class DesktopPanelView(tk.Frame):
             self._update_protection(not self._protection.enabled, self._protection.words)
         elif action == "words":
             if self._word_editor is None or not self._word_editor.winfo_exists():
-                self._word_editor = _WordEditor(self, self._protection.words,
-                                                lambda words: self._update_protection(self._protection.enabled, words))
+                self._word_editor = _WordEditor(self, self._protection, self._update_protection)
             else:
                 self._word_editor.deiconify()
                 self._word_editor.lift()
-                self._word_editor.editor.focus_set()
+                self._word_editor.focus_lastfor().focus_set()
         else:
             self._stage.action(action)
 
-    def _update_protection(self, enabled, words):
-        self._protection.configure(enabled, words)
+    def _update_protection(self, enabled, words, *, exclusions=None, gift_threshold=None, gift_display_threshold=None):
+        self._protection.configure(enabled, words, exclusions=exclusions, gift_threshold=gift_threshold,
+                                   gift_display_threshold=gift_display_threshold)
         self._protection_switch.present(self._protection.enabled)
         self._stage.refresh_board()
         if self._save_protection:
@@ -404,10 +488,13 @@ class DesktopPanelView(tk.Frame):
         self._copy_timer = None
         self._copy.present("复制地址", tone="action")
 
+    def close_stage(self):
+        self._stage.close()
+
     def destroy(self):
         if self._copy_timer is not None:
             self.after_cancel(self._copy_timer)
-        self._stage.close()
+        self.close_stage()
         super().destroy()
 
     def select_stage(self):

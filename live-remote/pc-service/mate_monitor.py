@@ -15,7 +15,7 @@ import win32gui
 
 import desktop_theme as ui
 from desktop_dpi import enable_desktop_dpi_awareness
-from mate_events import BoardRefresh, DyRows, board_history, comment_rows, event_batch
+from mate_events import BoardRefresh, board_history, comment_rows, event_batch, gift_visible
 from mate_source import find_main
 from mate_thumbnail import Thumbnail, fit_rect
 
@@ -65,28 +65,7 @@ def read_once(queue, stop):
     queue.put((rows, note))
 
 
-def donor_label(comment, gifts):
-    """有用户标识时只按同一数据源的 ID 匹配。无标识时只提示同名。"""
-    if not comment.get("song"):
-        return ""
-    viewer = comment.get("viewer")
-    source = comment.get("source")
-    if viewer:
-        if source == "dy-bot":
-            if comment.get("both_in_web"):
-                return "送礼观众 · 点歌"
-            if isinstance(gifts, DyRows):
-                return "送礼观众 · 点歌" if viewer in gifts.by_viewer else ""
-        if any(g.get("source") == source and g.get("viewer") == viewer for g in gifts):
-            return "送礼观众 · 点歌"
-    elif source != "dy-bot":
-        name = comment["name"]
-        if name and "*" not in name and any(g["name"] == name for g in gifts):
-            return "同名送礼 · 点歌"
-    return ""
-
-
-def record_event(events, msg, *, offset=None):
+def record_event(events, msg, *, offset=None, gift_display_threshold=0):
     """返回主栏以便计数。管理员评论另在预览下方显示，普通消息不打断该区翻看。"""
     kind = msg["kind"]
     if kind in ("emotes", "palette"):
@@ -95,40 +74,31 @@ def record_event(events, msg, *, offset=None):
             if row.get("source") == "dy-bot":
                 attach_emotes(row, msg["emotes"])
         return
-    if kind == "gift" and msg.get("source") == "dy-bot" and (viewer := msg.get("viewer")):
-        # 送礼后从两栏待匹配记录中取出该观众，连击无需反复回扫。兼容传入普通队列的调用方。
-        for column in ("comment", "admin"):
-            rows = events.get(column, ())
-            if isinstance(rows, DyRows):
-                for row in rows.by_viewer.pop(viewer, ()):
-                    row["both_in_web"] = True
-            else:
-                for row in rows:
-                    if (row["kind"] == "comment" and row.get("source") == "dy-bot"
-                            and row.get("viewer") == viewer):
-                        row["both_in_web"] = True
     msg["time"] = "已有" if msg["snapshot"] else datetime.now().time().isoformat(timespec="minutes")
     column = "comment" if kind in ("like", "follow") else kind
     rows = events[column]
-    if offset is not None and not msg.get("_hidden"):
-        offset[column] = 0
     if kind == "comment" and msg.get("is_admin") is True and "admin" in events:
         events["admin"].appendleft(msg)
-        if offset is not None and not msg.get("_hidden"):
-            offset["admin"] = 0
     if kind == "gift":
         unit = msg.get("unit_price")
+        last = rows[0] if rows else None
+        merged = False
         if (type(unit) is int and 0 <= unit < 9 and msg.get("viewer") and msg.get("gift_id")
                 and not msg["snapshot"]):
             now = msg.setdefault("_gift_at", monotonic())
-            last = rows[0] if rows else None
             if (last and "_gift_at" in last and 0 <= now - last["_gift_at"] <= 3
                     and not last["snapshot"] and last.get("source") == msg.get("source")
                     and last.get("viewer") == msg["viewer"] and last.get("gift_id") == msg["gift_id"]
                     and last.get("unit_price") == unit and last["text"] == msg["text"]):
                 # 只累加解码器去重后的本次增量。控制台仍按每次增量计数。
                 last.update(msg, count=last["count"] + msg["count"])
-                return column
+                merged = True
+        if not merged:
+            rows.appendleft(msg)
+        # 先合并再判断。未达显示门槛的礼物仍保留在历史中，并照常参与点歌。
+        if offset is not None and gift_visible(rows[0], gift_display_threshold):
+            offset["gift"] = 0
+        return column
     if kind == "like":
         msg["_liked_at"] = now = monotonic()
         # 只合并紧邻的同账号点赞，穿插的评论和关注保持到达顺序。同名、无 ID 不合并。
@@ -143,9 +113,21 @@ def record_event(events, msg, *, offset=None):
     return column
 
 
+def record_standalone_event(events, msg, requests, *, offset=None, fit_songs=None):
+    """独立看板开窗前后均只处理一次，礼物按上栏实际合并后的记录判定。"""
+    if requests is not None and msg["kind"] == "comment":
+        if not requests.comment(msg, offset=offset, fit_songs=fit_songs):
+            return
+    record_event(events, msg, offset=offset,
+                 gift_display_threshold=requests.rules.display_threshold if requests is not None else 0)
+    if requests is not None and msg["kind"] == "gift":
+        requests.gift(events["gift"][0], added=msg["count"])
+
+
 class Monitor:
     def __init__(self, root, source, ocr=False, web=None, events_file=None, dy=None, history=None,
-                 pinned_windows=None, art=None, online=None, hide_online=False, song_vote=None):
+                 pinned_windows=None, art=None, online=None, hide_online=False, song_vote=None,
+                 gift_display_threshold=0):
         self.root = root
         self.source = source
         self.pinned_windows = pinned_windows
@@ -164,10 +146,14 @@ class Monitor:
         self.activated = False
         self.once = None
         self.snapshot_note = ""
-        self.snapshot_donors = set()
         self.ready = set()
         self.error = ""
         self.events = history if history is not None else board_history(dy=self.dy)
+        self.requests = getattr(dy, "requests", None)
+        self.gift_display_threshold = gift_display_threshold
+        if self.requests is not None:
+            self.events["request"] = self.requests.rows
+            self.gift_display_threshold = self.requests.rules.display_threshold
         self._refresh = BoardRefresh()
         self.offset = dict.fromkeys(self.events, 0)
         if history is not None:
@@ -269,6 +255,10 @@ class Monitor:
         self.preview_rect = preview_rect(self.source.preview, self.w, self.h)
         self.thumb.show(self.source.preview, self.preview_rect)
         self.width = self.preview_rect[0]
+        divider = self.h
+        if "request" in self.panels:
+            from mate_feed import right_divider
+            divider = right_divider(self.h)
         for kind, panel in self.panels.items():
             if kind == "admin":
                 left, _, right, bottom = self.preview_rect
@@ -276,11 +266,13 @@ class Monitor:
                     panel.place_forget()
                 else:
                     panel.place(x=left, y=bottom, width=right - left, height=self.h - bottom)
-            elif self.width < 140:
+            elif self.width < 140 or (kind == "request" and divider == self.h):
                 panel.place_forget()
             else:
-                panel.place(x=0 if kind == "comment" else self.w - self.width, y=0,
-                            width=self.width, height=self.h)
+                y = divider if kind == "request" else 0
+                bottom = divider if kind == "gift" else self.h
+                panel.place(x=0 if kind == "comment" else self.w - self.width, y=y,
+                            width=self.width, height=bottom - y)
         self.draw()
 
     def sync_sides(self):
@@ -365,7 +357,6 @@ class Monitor:
                 self.error = ""
             elif isinstance(msg, tuple):
                 rows, note = msg
-                self.snapshot_donors = {e["name"] for e in rows if e["kind"] == "gift"}
                 now = datetime.now().strftime("%H:%M")
                 for row in rows:
                     if row["kind"] == "comment":
@@ -382,6 +373,8 @@ class Monitor:
                 self.offset = dict.fromkeys(self.events, 0)
             elif msg.get("kind") == "reset":
                 self.online = None
+                if requests := getattr(self, "requests", None):
+                    requests.clear()
                 for rows in self.events.values():
                     rows.clear()
                 if feed := getattr(self, "feed", None):
@@ -389,8 +382,10 @@ class Monitor:
                 self.offset = dict.fromkeys(self.events, 0)
                 self.ready.clear()
             else:
-                record_event(self.events, msg, offset=self.offset)
-                if msg["kind"] == "palette" and (feed := getattr(self, "feed", None)):
+                feed = getattr(self, "feed", None)
+                record_standalone_event(self.events, msg, getattr(self, "requests", None), offset=self.offset,
+                                        fit_songs=feed.fit_songs if feed else None)
+                if msg["kind"] == "palette" and feed:
                     feed.art.prefetch(msg["emotes"].values())
             if isinstance(msg, dict) and msg.get("kind") not in ("reset", "history"):
                 changes += 1
@@ -414,16 +409,13 @@ class Monitor:
         if w < 140:
             return
         if self.feed:
-            self.feed.draw(donor_label)
+            self.feed.draw()
             return
         unit = min(w / 184, h / 580)
         pad = round(14 * unit)
-        gifts = ([{"name": name} for name in self.snapshot_donors]
-                 if self.mirror_sides else self.events["gift"])
         for kind, c in self.panels.items():
             c.delete("all")
             gift = kind == "gift"
-            accent = ui.WARN if gift else ui.ACCENT
 
             def label(x, y, text, size, color=ui.TEXT, bold=False, **kw):
                 item = c.create_text(x, y, text=text, anchor="nw", fill=color,
@@ -474,14 +466,23 @@ class Monitor:
                 if y + 5 * pad > floor:
                     break
                 y += pad
-                highlight = "" if gift else donor_label(e, gifts)
-                color = ui.WARN if highlight else accent
-                label(w - round(48 * unit), y, e["time"], 11, ui.MUTED)
-                y = label(pad, y, e["name"], 15, color, True, width=w - round(67 * unit))
-                if highlight:
-                    y = label(pad, y + 4, highlight, 13, ui.WARN)
-                body = f'{e["text"]}  ×{e["count"]}' if gift else e["text"]
-                y = label(pad, y + round(4 * unit), body, 20, ui.TEXT, True, width=w - 2 * pad)
+                if gift:
+                    # 浮窗镜像下方的日志没有徽章和礼物图片，也按单行排，保留件数。
+                    name = " ".join((e.get("name") or "观众").splitlines())
+                    title = " ".join(e["text"].splitlines())
+                    item = c.create_text(pad, y, anchor="nw", fill="#FFC0CE",
+                                         font=("Microsoft YaHei UI", -round(13 * unit), "bold"),
+                                         text=f'{name}  送出{title}  ×{e["count"]}')
+                    while c.bbox(item)[2] > w - pad and max(len(name), len(title)) > 2:
+                        if len(name) >= len(title):
+                            name = name[:len(name)//2] + "…"
+                        else:
+                            title = title[:len(title)//2] + "…"
+                        c.itemconfigure(item, text=f'{name}  送出{title}  ×{e["count"]}')
+                    y = c.bbox(item)[3]
+                else:
+                    body = f'{e.get("name") or "观众"}：{e["text"]}'
+                    y = label(pad, y, body, 16, ui.TEXT, True, width=w - 2 * pad)
                 y += pad
                 c.create_line(pad, y, w - pad, y, fill=ui.LINE)
             c.create_rectangle(0, floor, w, h, fill=ui.BG, outline="")
@@ -497,8 +498,7 @@ class Monitor:
                 if self.dy:
                     source = "dy-bot · 本机只读"
                 label(pad, floor + pad, "dy-bot 转发" if self.events_file else source, 11, ui.MUTED)
-                hint = "按同场用户 ID 匹配" if self.events_file or self.dy else "滚轮翻看 · 同名仅供参考"
-                label(pad, floor + pad + round(18 * unit), hint, 11, ui.DIM)
+                label(pad, floor + pad + round(18 * unit), "滚轮翻看", 11, ui.DIM)
 
     def close(self, event=None):
         if self.closed:
@@ -536,14 +536,20 @@ def main():
     enable_desktop_dpi_awareness()
     dy = None
     if args.dy is not None:
+        from pathlib import Path
+        import config
         from mate_dy_view import BoardSession
+        from mate_requests import standalone_requests
+        from mate_review import ReviewLog
         from mate_web import room_number
         room = room_number(args.dy) or args.dy
         if room and not (room.isascii() and room.isdecimal() and len(room) <= 24):
             parser.error("请填写抖音直播网页地址末尾的数字房间号")
         print("请在独立窗口登录并进入本场直播，然后点击右上角的「打开单屏看板」。", flush=True)
-        dy = BoardSession(room)
+        requests = standalone_requests(Path(config.BASE_DIR) / "state_cache.json", config.LIBRARY_JSON, ReviewLog)
+        dy = BoardSession(room, requests=requests)
         if not dy.open():
+            dy.close()
             return
     try:
         run_monitor(args, dy)

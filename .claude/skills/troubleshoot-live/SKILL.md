@@ -9,7 +9,7 @@ description: 排查 zhibo 项目的伴奏无声、绿幕字幕、播放器启动
 
 ## 遥控与播放器探活
 
-下列代码读取本机遥控状态。场控互动不经过这个接口，独立看板无需启动遥控服务。
+下列代码读取本机遥控状态。`song_vote` 可核对开榜和场控连接状态，接口不提供评论、礼物或票数。独立看板无需启动遥控服务。
 
 ```python
 import json
@@ -18,10 +18,13 @@ try:
     with connect('ws://127.0.0.1:8765/ws', open_timeout=4) as ws:
         m = json.loads(ws.recv(timeout=4))
     print('k_playing', m.get('k_playing'), 'k_pos', m.get('k_pos'), 'player_visible', m.get('player_visible'))
+    vote = m.get('song_vote') or {}
+    print('song_vote', {k: vote.get(k) for k in ('connected', 'available', 'round', 'visible', 'locked')})
 except Exception as e:
     print('pc-service 连不上', e)
 ```
-+ 查进程(PowerShell):`Get-CimInstance Win32_Process -Filter "Name='python.exe'"` 里找 `server.py`(pc-service)/`player.py`(K歌播放器)。
+
+在 PowerShell 用 `Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" | Select-Object ProcessId, CommandLine` 区分 `server.py`（电脑服务）和 `player.py`（K 歌播放器）。[桌面快捷方式](../../../live-remote/README.md#桌面快捷方式)直接使用 `pythonw.exe`，启动日志在 `live-remote/pc-service/server.log`。若仍弹出终端，检查快捷方式是否还指向 `run_server.bat`。直播中关闭该终端可能中断服务。
 
 ## 分支
 
@@ -34,8 +37,11 @@ except Exception as e:
 | 有预览但没互动，或「打开单屏看板」不可用 | 看「场控 → 抖音网页」状态。「服务就绪」只代表遥控服务启动。点「显示网页」检查本场直播和登录，若在个人主页，刷新后点直播头像。等待推送变成「已连接」。 |
 | 已连接但看板打不开或自动关闭 | 先恢复直播伴侣主窗口。核对 `mate_source.find_main` 是否找到预览和 `mate_thumbnail` 的 DWM 裁切。仅收互动时网页视频不播放是正常的。 |
 | 缺表情、等级或灯牌 | 让网页保持未最小化，核对该条推送自带的等级和图标、可用栏宽，再查 `mate_palette.py`、`mate_art.py`。不要清理 WebView2 登录配置。 |
-| 礼物总价或件数不符 | 先区分给观众看的绿幕礼物菜单和看板右栏。按[连击、单价和合并规则](../../../live-remote/pc-service/dy_view/README.md#礼物去重与定价)检查增量、同款 ID、3 秒间隔和单价门槛。价格未知留空。 |
-| 无送礼点歌标记 | 同一房间会话中需有可关联的用户 ID 和带点歌意图的评论。只看昵称或开播前历史不能确定。 |
+| 看不到人数或部分评论 | 先看「场控 → 直播互动」的演唱保护开关和 `k_playing`。两者都开启时隐藏人数并过滤命中屏蔽词的评论。暂停后恢复最新人数，已拦截的新评论不补回。 |
+| 礼物缺失、总价或件数不符 | 看「互动设置 → 礼物门槛 → 收到礼物」。0 显示全部，正值须由单行合并总价严格超过。按[连击、单价和合并规则](../../../live-remote/pc-service/dy_view/README.md#礼物去重与定价)核对新增件数、同款 ID、3 秒间隔和单价。 |
+| 右下方没有送礼点歌清单 | 评论区已取消送礼标记。检查独立的「送礼点歌」门槛，默认同一行须超过 20 抖币。达标后同一账号再评论歌单里的歌名才显示清单。缺账号 ID 不按昵称关联。上栏隐藏礼物和关榜不影响提醒。歌名截断为两行后本单停止追加。 |
+| 评论未计票或未进清单 | 核对[本轮歌单、投票额度](../../../live-remote/README.md#评论点歌榜)和[排除词及复盘记录](../../../live-remote/README.md#送礼点歌与复盘)。命中点歌排除词或被演唱保护拦截时，两处都不采纳。每人每曲三票的限制只影响榜单。复盘含原评论，留在本机核对。 |
+| 看板有排名，观众看不到 | 核对 `song_vote.visible`、绿幕播放器显隐和直播伴侣的窗口捕获裁剪范围。榜单位置沿用上次拖动结果，新配置默认在滚动歌单下方靠左。绿幕显示前三名，看板显示前五名。排障无需重置轮次。 |
 
 优先用[离线测试](../../../live-remote/pc-service/dy_view/README.md#验证与更新)复现。返回个人主页、换房或关闭网页会清空记录。排障不需要观众再送礼、提供登录凭据或原始消息帧。
 

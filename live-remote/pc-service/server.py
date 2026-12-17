@@ -3756,7 +3756,26 @@ def _windows_close_result(confirmed, flags):
     return 0
 
 
-def run_tray(url, *, open_stage=False):
+def _finish_stage_before_exit():
+    """先在 Tk 线程停止接收、处理已经排队的互动，再等待复盘写入。"""
+    from mate_review import close_review_logs
+
+    if _desktop_panel is not None and _ui_thread and _ui_thread.is_alive():
+        done = threading.Event()
+
+        def finish():
+            try:
+                _desktop_panel.close_stage()
+            finally:
+                done.set()
+
+        _ui_post(finish)
+        if not done.wait(5):
+            LOG.warning("[TRAY] 场控收尾超时，末尾互动可能未记录")
+    close_review_logs()
+
+
+def run_tray(url, *, open_stage=False, open_panel=False):
     global _tray_icon
     _desktop_remote["remote_url"] = url
     import pystray
@@ -3765,6 +3784,7 @@ def run_tray(url, *, open_stage=False):
     def _really_quit(icon):
         LOG.info("[TRAY] 用户确认退出，正在收尾")
         _finish_audio_before_exit()
+        _finish_stage_before_exit()
         # icon.stop() 可让主线程先于此处返回，先完成子进程清理并记下退出原因。
         for p in (_smtc_proc, _player_proc, _preview_proc):
             try:
@@ -3899,6 +3919,8 @@ def run_tray(url, *, open_stage=False):
         icon.visible = True                       # 自定义 setup 须自己置可见
         if open_stage:
             _request_desktop_panel(open_stage=True)
+        elif open_panel:
+            _request_desktop_panel(activate=True)
         elif _desktop_preferences.get("visible", True) is not False:
             _request_desktop_panel(activate=False)
 
@@ -3916,9 +3938,29 @@ def _port_in_use(port):
         s.close()
 
 
+_server_mutex = None
+
+
+def _reserve_server(port):
+    """从设备初始化前到进程退出保持唯一。端口探测结束到 uvicorn 真正监听之间仍有空档。"""
+    import win32api
+    import win32event
+    import winerror
+
+    global _server_mutex
+    # 只看同一 Windows 会话中对象是否存在，无需加锁等待。进程退出时系统自动关闭句柄。
+    handle = win32event.CreateMutex(None, False, f"Local\\LiveRemote.Server.{port}")
+    if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS:
+        handle.Close()  # 提示框停留期间不能阻止原服务退出后再次启动。
+        return False
+    _server_mutex = handle
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description="直播遥控电脑服务")
     parser.add_argument("--headless", action="store_true", help="不显示托盘")
+    parser.add_argument("--open-panel", action="store_true", help="本次启动直接展开直播遥控主窗口")
     parser.add_argument("--open-stage", action="store_true", help="本次启动展开控制台的场控页")
     parser.add_argument("--resume-paused", nargs=2, metavar=("MID", "MS"),
                         help="恢复指定歌曲及毫秒位置，不自动播放")
@@ -3930,17 +3972,17 @@ def main():
             parser.error("暂停位置必须是整数毫秒")
     if not options.headless:
         app_icon.set_taskbar_identity()
-    if _port_in_use(config.PORT):
-        LOG.warning("无法绑定端口 %d，跳过启动", config.PORT)
+    if _port_in_use(config.PORT) or not _reserve_server(config.PORT):
+        LOG.warning("服务已启动或无法绑定端口 %d，跳过启动", config.PORT)
         try:
             ctypes.windll.user32.MessageBoxW(
                 0,
-                f"端口 {config.PORT} 已被占用——很可能已经有一个『直播遥控』"
-                "在托盘里运行了。\n\n请先在右下角托盘图标上右键→退出,再启动这一个。",
+                f"『直播遥控』正在启动或已运行，也可能是端口 {config.PORT} 被占用。\n\n"
+                "单击右下角托盘图标可打开主窗口。如需重启，请先右键托盘图标选择「退出」。",
                 "直播遥控", 0x40)
         except Exception:
             LOG.exception("无法显示端口占用提示")
-        return f"端口 {config.PORT} 已占用或不可用"
+        return f"已有服务或端口 {config.PORT} 不可用"
 
     if _session:
         _session.track(psutil.Process().create_time())
@@ -3985,7 +4027,7 @@ def main():
         threading.Event().wait()
         return "无托盘模式结束"
 
-    # 启动信息已同时显示和写入日志。脱离控制台后继续使用同一个日志处理器。
+    # 桌面快捷方式用 pythonw 直接写日志。手动从终端运行时，托盘接管前释放控制台。
     try:
         if _session:
             _session.detach_console()
@@ -3995,7 +4037,7 @@ def main():
 
     # 服务跑在后台线程,托盘跑主线程。winrt 已移到子进程,pystray+pycaw 同为 STA,安全。
     threading.Thread(target=run_server, daemon=True, name="uvicorn").start()
-    run_tray(url, open_stage=options.open_stage)
+    run_tray(url, open_stage=options.open_stage, open_panel=options.open_panel)
     return "托盘消息循环意外结束"
 
 

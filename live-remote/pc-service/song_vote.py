@@ -1,5 +1,6 @@
 """场控本机的评论点歌。手机指令和评论在同一个收件队列中排序，只有 Tk 线程计票。"""
 
+from collections import defaultdict
 from dataclasses import dataclass
 import re
 from secrets import token_hex
@@ -7,8 +8,38 @@ from time import monotonic
 import unicodedata
 
 
+DEFAULT_GIFT_THRESHOLD = 20
+MAX_GIFT_THRESHOLD = 999999999
+DEFAULT_EXCLUSIONS = (
+    "不听", "不想听", "不想再听", "不要听", "不爱听", "不喜欢", "听腻了",
+    "别唱", "别再唱", "不要唱", "不要再唱", "别放", "不要放", "难听",
+)
+
+
 def _key(text):
     return "".join(unicodedata.normalize("NFKC", text).casefold().split())
+
+
+def exclusion_terms(words):
+    """保留首个写法供编辑和复盘，按与歌名相同的规则匹配。"""
+    terms = {}
+    for word in words:
+        if isinstance(word, str) and (key := _key(word)):
+            terms.setdefault(key, word.strip())
+    return tuple(terms.items())
+
+
+_DEFAULT_TERMS = exclusion_terms(DEFAULT_EXCLUSIONS)
+
+
+@dataclass(frozen=True, slots=True)
+class SongMatch:
+    title: str = ""
+    excluded: str = ""
+    counted: bool = False
+
+
+_NO_SONG = SongMatch()
 
 
 def ballot(songs):
@@ -34,6 +65,7 @@ class SongVote:
         self.inbox = None
         # 曲库线程只替换整个字典。每轮锁定一份，避免改名、增删歌曲改变已有票数。
         self.catalog = {}
+        self._matched_catalog = None
         self.clear()
         self.remote, self.board = self._snapshot()
 
@@ -48,10 +80,8 @@ class SongVote:
 
     def _reset(self, catalog):
         self._songs = catalog
-        # search 取最左匹配。同一位置先试长歌名，避免「晴天娃娃」给「晴天」加票。
-        keys = sorted(catalog, key=len, reverse=True)
-        self._matcher = re.compile("|".join(map(re.escape, keys))) if keys else None
-        self._limits = {}
+        # 按歌名分组，每份限额只保存匿名观众和票数，避免每人每曲常驻一个元组和歌名副本。
+        self._limits = defaultdict(dict)
         self._counts = {}
         self._total = 0
         self._dirty = False
@@ -103,30 +133,48 @@ class SongVote:
             return
         self._changed()
 
-    def comment(self, row, *, blocked=False):
-        """首次收到时决定投票资格。被保护拦截的评论只做匿名去重，不匹配正文。"""
+    def comment(self, row, *, blocked=False, exclusions=_DEFAULT_TERMS):
+        """只识别一次，提醒和复盘共用结果。返回 None 表示快照或重发。"""
         viewer = row.get("viewer")
         message = row.get("_vote_id")
-        if (not viewer or not message or message in self._seen_comments
-                or row.get("snapshot") or row.get("kind") != "comment"):
+        if row.get("snapshot") or row.get("kind") != "comment":
             return
-        self._seen_comments.add(message)
-        if blocked or not self.visible or self.locked or not self.connected:
-            return
-        match = self._matcher.search(_key(row["text"]))
+        if message:
+            if message in self._seen_comments:
+                return
+            self._seen_comments.add(message)
+        # 收票期间以本轮锁定歌单为准。关榜、截止及独立看板按当前勾选歌单识别。
+        voting = self.connected and self.visible and not self.locked
+        catalog = self._songs if voting else self.catalog
+        if catalog is not self._matched_catalog:
+            # search 取最左匹配。同一位置先试长歌名，避免「晴天娃娃」给「晴天」加票。
+            keys = sorted(catalog, key=len, reverse=True)
+            self._matcher = re.compile("|".join(map(re.escape, keys))) if keys else None
+            self._matched_catalog = catalog
+        text = _key(row.get("text", ""))
+        match = self._matcher.search(text) if self._matcher else None
+        for term, excluded in exclusions:
+            if term in text:
+                break
+        else:
+            excluded = ""
         if not match:
-            return
+            return SongMatch(excluded=excluded) if excluded else _NO_SONG
         key = match.group()
-        pair = viewer, key
-        used = self._limits.get(pair, 0)
+        title = catalog[key][1]
+        if blocked or excluded or not voting or not viewer or not message:
+            return SongMatch(title, excluded)
+        limits = self._limits[key]
+        used = limits.get(viewer, 0)
         if used >= 3:
-            return
-        self._limits[pair] = used + 1
+            return SongMatch(title)
+        limits[viewer] = used + 1
         # 票多在前，同票时先达到该票数的在前。序号只在真正加票时增长。
         negative, _ = self._counts.get(key, (0, 0))
         self._total += 1
         self._counts[key] = negative - 1, self._total
         self._dirty = True
+        return SongMatch(title, counted=True)
 
     def _snapshot(self):
         top = [dict(title=self._songs[key][1], count=-self._counts[key][0])

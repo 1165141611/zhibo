@@ -8,6 +8,7 @@ import tempfile
 import textwrap
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
+from uuid import uuid4
 
 import server
 
@@ -140,6 +141,9 @@ session = service_log.ServiceLog(folder)
                 raise ValueError("https://test.invalid/?signature=TOPSECRET")
             except ValueError:
                 logging.exception("Cookie: TOPSECRET")
+            print("访问https://test.invalid/?signature=TOPSECRET")
+            print("请求Cookie：TOPSECRET")
+            print("请求Authorization: Bearer TOPSECRET")
             sys.stderr.write("Cookie: " + "x" * 9000)
             sys.stderr.write("TOPSECRET\\n下一行\\n")
             session.finish("正常")
@@ -160,6 +164,35 @@ session = service_log.ServiceLog(folder)
 
 
 class EntryPointTests(unittest.TestCase):
+    def test_exit_stops_stage_on_ui_thread_before_final_review_flush(self):
+        calls = []
+        panel = Mock()
+        panel.close_stage.side_effect = lambda: calls.append("stage")
+        with patch.multiple(server, _desktop_panel=panel, _ui_thread=Mock(),
+                            _ui_post=Mock(side_effect=lambda fn: fn())), \
+                patch("mate_review.close_review_logs", side_effect=lambda: calls.append("log")):
+            server._finish_stage_before_exit()
+            server._ui_post.assert_called_once()
+            self.assertEqual(calls, ["stage", "log"])
+
+    def test_desktop_shortcut_expands_panel_even_when_last_hidden(self):
+        # 截获托盘初始化，不创建真实图标和音频线程。
+        tray = Mock()
+        tray.Icon.return_value._message_handlers = {}
+        tray.Icon.return_value.run.side_effect = lambda setup: setup(tray.Icon.return_value)
+        request = Mock()
+        with patch.dict(sys.modules, pystray=tray), patch.object(server.app_icon, "tray_image"), \
+                patch.multiple(server, _desktop_preferences={"visible": False}, _desktop_remote={},
+                               _tray_icon=None, _tray_hwnd=None, _start_ui_thread=Mock(),
+                               _request_desktop_panel=request):
+            server.run_tray("")
+            request.assert_not_called()
+            server.run_tray("", open_panel=True)
+            request.assert_called_once_with(activate=True)
+            request.reset_mock()
+            server.run_tray("", open_stage=True)
+            request.assert_called_once_with(open_stage=True)
+
     def test_untrusted_command_does_not_appear_in_traceback(self):
         ws = Mock(receive_text=AsyncMock(side_effect=['{"cmd":"bgm_vol","value":"PRIVATE"}', EOFError]))
         with self.assertLogs("server", "ERROR") as logs, self.assertRaises(EOFError):
@@ -178,8 +211,30 @@ class EntryPointTests(unittest.TestCase):
 
     def test_busy_port_does_not_track_or_start_devices(self):
         with patch.object(server, "_session") as session, patch.object(server, "_port_in_use", return_value=True), \
+                patch.object(server, "_reserve_server") as reserve, \
                 patch.object(server.ctypes.windll.user32, "MessageBoxW"), patch.object(server, "_start_studio") as studio, \
                 patch.object(sys, "argv", ["server.py", "--headless"]), self.assertLogs("server", "WARNING"):
             self.assertIn("端口", server.main())
+            reserve.assert_not_called()
             session.track.assert_not_called()
             studio.assert_not_called()
+
+    def test_duplicate_start_before_port_listens_does_not_touch_devices_or_marker(self):
+        # 专用的内核对象名，不探测真实端口，也不占用服务的互斥量。
+        port = -uuid4().int
+        self.enterContext(patch.object(server, "_server_mutex", None))
+        self.assertTrue(server._reserve_server(port))
+        first = server._server_mutex
+        with patch.object(server.config, "PORT", port), patch.object(server, "_port_in_use", return_value=False), \
+                patch.object(server.ctypes.windll.user32, "MessageBoxW") as notify, \
+                patch.object(server, "_session") as session, \
+                patch.object(server, "_restore_persist", side_effect=AssertionError) as restore, \
+                patch.object(sys, "argv", ["server.py", "--headless"]), self.assertLogs("server", "WARNING"):
+            self.assertIn("已有服务", server.main())
+            notify.assert_called_once()
+            session.track.assert_not_called()
+            restore.assert_not_called()
+            self.assertIs(server._server_mutex, first)
+        first.Close()
+        self.assertTrue(server._reserve_server(port))
+        server._server_mutex.Close()

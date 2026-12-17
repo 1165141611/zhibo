@@ -206,7 +206,7 @@ class ProtectionFlow(unittest.TestCase):
             self.stream.accept(packet)
         self.stage._poll()
         self.assertEqual([row["kind"] for row in self.rows], ["follow", "like", "comment", "comment"])
-        self.assertTrue(self.rows[2]["both_in_web"])
+        self.assertNotIn("both_in_web", self.rows[2])
         self.assertEqual(self.rows[2]["song"], "测试曲")
         self.assertEqual(self.stage.history["gift"][0]["count"], 3)
         self.protection.configure(False, self.protection.words)
@@ -305,7 +305,7 @@ class StageFlow(unittest.TestCase):
         self.assertEqual(stage.board.offset["admin"], 20)
         stage.board.offset.update(comment=10, gift=30)
         stage._receive(admin_comment("收到"))
-        self.assertEqual(stage.board.offset, {"comment": 0, "admin": 0, "gift": 30})
+        self.assertEqual(stage.board.offset, {"comment": 10, "admin": 20, "gift": 30})
         self.assertEqual(stage.history["comment"][0]["text"], "收到")
         self.assertEqual(stage.history["admin"][0]["text"], "收到")
         self.assertEqual((stage.comments, stage.gifts), (4, 1))
@@ -313,7 +313,7 @@ class StageFlow(unittest.TestCase):
             stage._receive(admin_comment(str(i)))
         self.assertEqual([r["text"] for r in stage.history["admin"]], [str(i) for i in reversed(range(80))])
 
-    def test_admin_request_still_receives_emotes_and_donor_mark_after_leaving_left_column(self):
+    def test_admin_request_after_left_rollover_updates_only_on_emotes(self):
         stage = self.control
         stage._receive(dict(admin_comment("点歌 测试曲[比心]"), song="测试曲"))
         for _ in range(80):
@@ -324,7 +324,7 @@ class StageFlow(unittest.TestCase):
         stage._receive(dict(kind="gift", source="dy-bot", viewer="a", text="测试花", count=1, snapshot=False))
         row, = stage.history["admin"]
         self.assertEqual(row["emotes"], icons)
-        self.assertTrue(row["both_in_web"])
+        self.assertNotIn("both_in_web", row)
         self.assertEqual(stage.board.offset, {"comment": 10, "admin": 20, "gift": 0})
 
     def test_source_vanishes_then_messages_continue_and_board_reopens(self):
@@ -473,16 +473,18 @@ class StageFlow(unittest.TestCase):
         for packet in (like, like, follow, follow):
             stream.accept(packet)
         self.assertEqual((stage.comments, stage.gifts), (0, 0))
-        self.assertEqual(stage.board.offset, {"comment": 0, "gift": 50})
+        self.assertEqual(stage.board.offset, {"comment": 45, "gift": 50})
         self.assertFalse(stage.history["gift"])
         new, older = stage.history["comment"]
         self.assertEqual((new["kind"], new["text"], new["song"]), ("follow", "关注了主播", ""))
         self.assertEqual((older["kind"], older["text"], older["count"]), ("like", "为主播点赞", 2))
         stream.accept(gift())
-        self.assertFalse(stage.history["gift"][0]["both_in_web"])
+        self.assertIsNone(stream.stream.types)
+        self.assertNotIn("both_in_web", stage.history["gift"][0])
         self.assertNotIn("both_in_web", new)
         stream.accept(chat())
-        self.assertTrue(stage.history["comment"][0]["both_in_web"])
+        self.assertNotIn("both_in_web", stage.history["comment"][0])
+        self.assertEqual(stage.history["comment"][0]["viewer"], stage.history["gift"][0]["viewer"])
         self.assertEqual((stage.comments, stage.gifts), (1, 3))
         cli = Mock()
         other = HostMessages("123", cli, Mock())
@@ -533,7 +535,7 @@ class StageFlow(unittest.TestCase):
         other, original = stage.history["comment"]
         self.assertEqual(original["emotes"], {"[比心]": url})
         self.assertNotIn("emotes", other)
-        self.assertTrue(original["both_in_web"])
+        self.assertNotIn("both_in_web", original)
         self.assertEqual((stage.comments, stage.gifts), (2, 3))
         self.assertEqual(stage.board.offset["comment"], 45)
         cli = Mock()
@@ -557,7 +559,8 @@ class StageFlow(unittest.TestCase):
             self.assertTrue(sent.wait(3))
             stage._poll()
             self.assertEqual((stage.phase, stage.comments, stage.gifts), ("connected", 1, 3))
-            self.assertTrue(stage.history["comment"][0]["both_in_web"])
+            self.assertFalse(stage.history["comment"][0]["both_in_web"])
+            self.assertTrue(stage.history["gift"][0]["both_in_web"])
             stage.action("open")
             stage.action("refresh")
             self.assertEqual(stage._commands.get_nowait(), "show")

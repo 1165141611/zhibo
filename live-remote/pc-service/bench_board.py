@@ -7,6 +7,7 @@ from ctypes import wintypes
 import json
 import math
 import os
+from pathlib import Path
 from queue import SimpleQueue
 import tempfile
 import threading
@@ -38,6 +39,8 @@ def packet(i, gifts):
     group, slot = divmod(i, 10)
     index = slot - (10 - gifts)
     viewer = (group if slot == 0 or 0 <= index < 2 else i) % 2048 + 1
+    if index == 2:
+        viewer = (group + 1) % 2048 + 1  # 下组第一条评论由这位送礼观众发出。
     user = dict(id=str(viewer), nickname=f"听众{viewer}🎵", badges=[GRADE, FANS],
                 payLevel=23, fansClub=dict(level=12), isAdmin=i % 23 == 0)
     event = dict(id=str(i + 1), user=user)
@@ -67,7 +70,8 @@ def run(args):
     from PIL import Image
     from mate_art import ArtCache, asset_key
     from mate_dy_view import HostMessages
-    from mate_feed import Feed
+    from mate_feed import Feed, right_divider
+    from mate_review import ReviewLog
     from mate_monitor import Monitor
     from mate_stage import StageControl
     from song_vote import SongVote, VoteCommand, ballot
@@ -91,6 +95,7 @@ def run(args):
 
     class Board:
         closed = hide_online = False
+        gift_display_threshold = 0
         painted = 0
         dy = True
         ready = {"comment", "gift"}
@@ -103,7 +108,9 @@ def run(args):
             self.offset = dict.fromkeys(events, 0)
             self.panels = {k: tk.Canvas(root, highlightthickness=0) for k in events}
             self.panels["comment"].place(x=0, y=0, width=704, height=1440)
-            self.panels["gift"].place(x=1856, y=0, width=704, height=1440)
+            split = right_divider(self.h)
+            self.panels["gift"].place(x=1856, y=0, width=704, height=split)
+            self.panels["request"].place(x=1856, y=split, width=704, height=self.h-split)
             self.panels["admin"].place(x=704, y=864, width=1152, height=576)
             self._later = root.after
             self.feed = Feed(self, art)
@@ -132,8 +139,11 @@ def run(args):
             return super()._receive(item)
 
         def _drain(self):
-            nonlocal drained
+            nonlocal drained, peak_private, sample_at
             start = perf_counter()
+            if sample_at is not None and start >= sample_at:
+                peak_private = max(peak_private, proc.memory_info().private)
+                sample_at = start + .2
             super()._drain()
             ticks.append(perf_counter() - start)
             if done.is_set() and self._inbox.empty():
@@ -146,9 +156,11 @@ def run(args):
     def no_download(*args):
         raise AssertionError("压测禁止网络下载")
 
+    sample_at = None
     votes = SongVote(lambda *a: None, lambda *a: False)
     votes.catalog = ballot((str(i), name) for i, name in enumerate(SONGS))
-    stage = Stage(root, lambda _: None, votes=votes)
+    logs = Path(os.environ["LOCALAPPDATA"]) / "StageReview"
+    stage = Stage(root, lambda _: None, votes=votes, review_factory=lambda: ReviewLog(logs))
     stage._inbox = SimpleQueue()
     stage._stop = threading.Event()
     art = stage._art = ArtCache(root, None)
@@ -173,13 +185,17 @@ def run(args):
         host.accept(packet(i, 4))
     while not stage._inbox.empty():
         stage._drain()
+    # 收件队列清空不代表末帧已经画完。两种刷新策略都要在预热相同内容后才取内存基线。
+    stage._drain()
     root.update()
+    assert board.painted == 200 and all(board.feed.last[k][0] is v[0] for k, v in stage.history.items() if v)
     if not all(c.winfo_ismapped() for c in board.panels.values()):
         raise RuntimeError("测试画布未映射")
     for rows in stage.history.values():
         rows.clear()
     stage.comments = stage.gifts = 0
-    votes.clear()
+    stage.requests.clear()
+    warmup = set(logs.glob("*.log"))
     host = HostMessages("123", emit, stage._inbox.put, update_images=True)
     host.accept(dict(status="connected"))
     stage._drain()
@@ -211,9 +227,10 @@ def run(args):
 
     if args.burst:
         produce()  # 瞬时积压只计排空时间，预填队列的生成与解码不计时。
-    queued = proc.memory_info().private
+    peak_private = queued = proc.memory_info().private
     stage._worker = threading.Thread(target=produce, daemon=True)
     cpu, start = process_time(), perf_counter()
+    sample_at = start + .2
     if not args.burst:
         stage._worker.start()
     root.after(0, stage._poll)
@@ -225,6 +242,8 @@ def run(args):
     final = proc.memory_info().private
     expected = total // 10 * args.gifts
     assert (stage.comments, stage.gifts) == (total - expected, expected)
+    diamonds = sum(donor.total for donor in stage.requests._donors.values())
+    assert diamonds == total // 10 * (min(args.gifts, 2) + 99 * max(0, args.gifts - 2))
     assert not stage._inbox.qsize()
     # 每 30720 组才重复同一观众和歌名的组合。
     counted = sum(-score[0] for score in votes._counts.values())
@@ -234,16 +253,21 @@ def run(args):
     assert all(len(v) <= v.maxlen == 80 for v in stage.history.values())
     assert rows["comment"] == min(80, stage.comments)
     assert rows["gift"] == min(80, total // 10 * max(1, args.gifts - 1))
+    if args.gifts >= 3:
+        assert rows["request"] == min(80, total // 10 - 1)
+        assert all(r["pay_level"] == 23 and r["club"]["level"] == 12 for r in stage.history["request"])
+        if rows["request"]:
+            assert stage.history["request"][0]["songs"] == [SONGS[(total // 10 - 1) % len(SONGS)]]
     admins = sum(i % 10 < 10 - args.gifts for i in range(0, total, 23))
     assert rows["admin"] == min(80, admins)
     assert stage.history["gift"][max(0, args.gifts - 2)]["count"] == min(args.gifts, 2)
-    assert next(r for r in stage.history["comment"] if r["song"])["both_in_web"]
     assert all(board.feed.last[k][0] is v[0] for k, v in stage.history.items() if v)
     items = sum(len(c.find_all()) for c in (*board.panels.values(), board.feed._vote_canvas))
     result = dict(n=total, rate=args.rate if not args.burst else "burst", gifts=stage.gifts,
-                  comments=stage.comments, votes=counted, elapsed_s=round(elapsed, 3),
+                  comments=stage.comments, votes=counted, diamonds=diamonds, elapsed_s=round(elapsed, 3),
                   cpu_s=round(cpu, 3), draws=len(draws), draw_ms=summary(draws), tick_ms=summary(ticks),
                   peak_queue=peak, history=rows, canvas_items=items,
+                  peak_delta_mib=round((max(initial, peak_private, final)-initial)/2**20, 2),
                   drain_s=round(drained-start, 3), final_delta_mib=round((final-initial)/2**20, 2))
     if args.burst:
         result["queued_mib"] = round((queued-initial)/2**20, 2)
@@ -261,6 +285,8 @@ def run(args):
                 break
         result[label + "_max_ms"] = max(samples)
     stage.close()
+    result["review_lines"] = sum(len(path.read_bytes().splitlines()) for path in set(logs.glob("*.log")) - warmup)
+    assert result["review_lines"] == total // 10
     root.destroy()
     print(json.dumps(result, ensure_ascii=False), flush=True)
 

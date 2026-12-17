@@ -9,7 +9,17 @@ from unittest.mock import Mock, call, patch
 
 from desktop_panel import DesktopPanelView
 from desktop_window import DesktopPanelWindow
+from mate_review import ReviewLog
 from mate_stage import SingingProtection
+from song_vote import DEFAULT_EXCLUSIONS, DEFAULT_GIFT_THRESHOLD, MAX_GIFT_THRESHOLD
+
+
+def find_button(container, label):
+    for widget in container.winfo_children():
+        if isinstance(widget, tk.Button) and widget["text"].strip() == label:
+            return widget
+        if button := find_button(widget, label):
+            return button
 
 
 class StagePanelTests(unittest.TestCase):
@@ -25,7 +35,8 @@ class StagePanelTests(unittest.TestCase):
         with patch("mate_stage.StageControl") as factory:
             self.view = DesktopPanelView(self.root, url="", invoke=self.invoke,
                                          on_toggle_pin=Mock(), can_activate=self.allowed, votes=votes)
-        factory.assert_called_once_with(self.view, self.view._render_stage, self.view._protection, votes)
+        factory.assert_called_once_with(self.view, self.view._render_stage, self.view._protection, votes,
+                                        review_factory=ReviewLog)
         self.control = factory.return_value
         self.update = factory.call_args.args[1]
         self.buttons = self.view._stage_buttons
@@ -111,9 +122,14 @@ class StagePanelTests(unittest.TestCase):
         panel.select_stage()
         self.assertTrue(self.focusable(switch))
         self.assertTrue(self.focusable(edit))
+        self.assertEqual(edit.cget("text"), "互动设置")
         with patch("tkinter.Toplevel.deiconify"):
             edit.invoke()
             draft = panel._word_editor
+            self.assertEqual(draft.tabs.tab(draft.gift_page, "text"), "礼物门槛")
+            self.assertIn(str(draft), draft.tabs.bindtags())
+            self.assertTrue(draft.bind("<Control-Return>"))
+            self.assertEqual(draft.display_threshold.get(), "0")
             draft.editor.insert("1.0", " 测试词 \n\nTest\ntest\n测试词")
             edit.invoke()
             self.assertIs(panel._word_editor, draft)
@@ -121,7 +137,11 @@ class StagePanelTests(unittest.TestCase):
             self.assertTrue(switch.value.get())
             self.assertEqual(panel._protection.words, ())
             draft._commit()
-            self.assertEqual(panel._protection.settings(), {"enabled": True, "words": ["测试词", "Test"]})
+            self.assertEqual(panel._protection.settings(), {
+                "enabled": True, "words": ["测试词", "Test"],
+                "exclusions": list(DEFAULT_EXCLUSIONS), "gift_threshold": DEFAULT_GIFT_THRESHOLD,
+                "gift_display_threshold": 0,
+            })
             edit.invoke()
             draft = panel._word_editor
             self.assertEqual(draft.editor.get("1.0", "end-1c"), "测试词\nTest")
@@ -134,6 +154,87 @@ class StagePanelTests(unittest.TestCase):
         self.assertEqual(self.control.refresh_board.call_count, 3)
         self.control.action.assert_not_called()
         self.invoke.assert_not_called()
+
+    def test_exclusions_and_threshold_are_drafts_independent_of_protection(self):
+        self.enterContext(patch("tkinter.Toplevel.deiconify"))
+        panel = self.view
+        panel.select_stage()
+        panel._save_protection = Mock()
+        panel._edit_words.invoke()
+        draft = panel._word_editor
+        draft.tabs.select(1)
+        exclusions = draft.exclusion_editor
+        self.assertEqual(exclusions.get("1.0", "end-1c").splitlines(), list(DEFAULT_EXCLUSIONS))
+        find_button(exclusions.master, "清空").invoke()
+        self.assertEqual(exclusions.get("1.0", "end-1c"), "")
+        exclusions.insert("1.0", " 不爱这首 \n\n不爱这首")
+        draft.tabs.select(draft.gift_page)
+        draft.display_threshold.delete(0, "end")
+        draft.display_threshold.insert(0, "10")
+        draft.threshold.delete(0, "end")
+        draft.threshold.insert(0, "0")
+        draft.tabs.select(0)
+        panel._save_protection.assert_not_called()
+        find_button(draft, "保存").invoke()
+        self.assertFalse(panel._protection.enabled)
+        self.assertEqual(panel._protection.exclusions, ("不爱这首",))
+        self.assertEqual(panel._protection.gift_threshold, 0)
+        self.assertEqual(panel._protection.gift_display_threshold, 10)
+        panel._save_protection.assert_called_once_with(panel._protection.settings())
+        panel._protection_switch.invoke()
+        panel._edit_words.invoke()
+        draft = panel._word_editor
+        exclusions = draft.exclusion_editor
+        self.assertEqual(exclusions.get("1.0", "end-1c"), "不爱这首")
+        self.assertEqual(draft.threshold.get(), "0")
+        self.assertEqual(draft.display_threshold.get(), "10")
+        draft.display_threshold.delete(0, "end")
+        find_button(draft, "恢复内置").invoke()
+        self.assertEqual(exclusions.get("1.0", "end-1c").splitlines(), list(DEFAULT_EXCLUSIONS))
+        find_button(draft, "取消").invoke()
+        self.assertEqual(panel._protection.exclusions, ("不爱这首",))
+        self.assertEqual(panel._protection.gift_display_threshold, 10)
+        panel._edit_words.invoke()
+        draft = panel._word_editor
+        find_button(draft.exclusion_editor.master, "清空").invoke()
+        draft._commit()
+        self.assertEqual(panel._protection.exclusions, ())
+
+    def test_invalid_threshold_and_review_folder_preserve_draft(self):
+        self.enterContext(patch("tkinter.Toplevel.deiconify"))
+        error = self.enterContext(patch("tkinter.messagebox.showerror"))
+        self.view.select_stage()
+        self.view._edit_words.invoke()
+        draft = self.view._word_editor
+        draft.editor.insert("1.0", "未保存")
+        folder = find_button(draft, "打开复盘目录")
+        with patch("mate_review.open_review_folder", side_effect=[None, OSError("失败")]) as open_folder:
+            folder.invoke()
+            error.assert_not_called()
+            folder.invoke()
+            self.assertEqual(open_folder.call_count, 2)
+            error.assert_called_once_with("无法打开复盘目录", "失败", parent=draft)
+        for label, entry in (("收到礼物", draft.display_threshold), ("送礼点歌", draft.threshold)):
+            for value in ("", "-1", "0.1", "abc", str(MAX_GIFT_THRESHOLD + 1)):
+                with self.subTest(label=label, value=value):
+                    error.reset_mock()
+                    draft.tabs.select(0)
+                    entry.delete(0, "end")
+                    entry.insert(0, value)
+                    self.assertEqual(draft._commit(), "break")
+                    error.assert_called_once()
+                    self.assertEqual(error.call_args.args[0], label)
+                    self.assertEqual(draft.tabs.select(), str(draft.gift_page))
+                    self.assertTrue(draft.winfo_exists())
+                    self.assertEqual(self.view._protection.words, ())
+                    self.assertEqual(self.view._protection.gift_display_threshold, 0)
+            entry.delete(0, "end")
+            entry.insert(0, str(MAX_GIFT_THRESHOLD))
+        self.control.refresh_board.assert_not_called()
+        self.assertEqual(draft._commit(), "break")
+        self.assertEqual(self.view._protection.gift_threshold, MAX_GIFT_THRESHOLD)
+        self.assertEqual(self.view._protection.gift_display_threshold, MAX_GIFT_THRESHOLD)
+        self.assertEqual(self.view._protection.words, ("未保存",))
 
     def test_desktop_preferences_round_trip_without_broadcast_or_shared_state(self):
         import server
@@ -150,7 +251,8 @@ class StagePanelTests(unittest.TestCase):
                                       save_preferences=server._save_desktop_preferences)
 
         panel = make_panel()
-        panel._view._update_protection(True, ["测试词"])
+        panel._view._update_protection(True, ["测试词"], exclusions=["测试排除"],
+                                       gift_threshold=29, gift_display_threshold=10)
         panel._persist(pinned=True)
         server._desktop_preferences = {}
         with patch("builtins.print"):
@@ -159,11 +261,19 @@ class StagePanelTests(unittest.TestCase):
         self.assertTrue(restored._preferences["pinned"])
         self.assertTrue(restored._view._protection_switch.value.get())
         self.assertEqual(restored._view._stage.protection.active_terms(), ("测试词",))
+        self.assertEqual(restored._view._stage.protection.exclusions, ("测试排除",))
+        self.assertEqual(restored._view._stage.protection.gift_threshold, 29)
+        self.assertEqual(restored._view._stage.protection.gift_display_threshold, 10)
         self.assertNotIn("singing_protection", server.STATE)
+        self.assertNotIn("gift_display_threshold", str(server.STATE))
         self.assertNotIn("测试词", str(server.STATE))
+        self.assertNotIn("测试排除", str(server.STATE))
         server._threadsafe_broadcast.assert_not_called()
         for bad in (None, "旧格式", {"enabled": "false", "words": "整行"}):
-            self.assertEqual(SingingProtection(settings=bad).settings(), {"enabled": False, "words": []})
+            self.assertEqual(SingingProtection(settings=bad).settings(), {
+                "enabled": False, "words": [], "exclusions": list(DEFAULT_EXCLUSIONS),
+                "gift_threshold": DEFAULT_GIFT_THRESHOLD, "gift_display_threshold": 0,
+            })
 
     def test_dpi_header_and_stage_fit(self):
         panel = self.view
