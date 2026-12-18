@@ -2,6 +2,8 @@
 
 项目协作规则、设备约束及验证习惯统一写在 [CLAUDE.md](CLAUDE.md)。先读该文件和[项目首页](README.md)，再按改动范围查看对应文档。历史排障记录见 [DEV_LOG](live-remote/DEV_LOG.md)，当前行为以代码和各端使用说明为准。
 
+**代用户启动或重启正式电脑端时，必须通过当前桌面的资源管理器独立启动。** 在仓库根目录执行 `python -X utf8 live-remote/pc-service/launch_desktop.py`，按[电脑端启停规则](CLAUDE.md#电脑端启停)核对进程归属。不要从 Codex、终端或后台任务直接拉起常驻的 `server.py`。
+
 | 要改的功能 | 从这里开始 |
 |---|---|
 | Windows 场控、直播伴侣预览、评论与收礼 | [使用流程](live-remote/README.md#单屏看播windows可独立运行) · [事件、会话、缓存与离线测试](live-remote/pc-service/dy_view/README.md) |

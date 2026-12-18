@@ -83,6 +83,15 @@
 - 音频类改动:用无声 headless 测试查数值(RMS/主频/连续性/时钟),再让作者试听。
 - GUI 类改动:后台启动进程 + 读日志确认没崩,再让作者看窗口。
 
+### 电脑端启停
+
+代用户启动或重启正式电脑端时，**必须由当前登录桌面的 `explorer.exe` 独立启动**。曾两次在 Codex 更新期间收到 Windows 关闭请求或被记为无响应后关闭。隐藏终端、直接运行 `pythonw.exe` 或直接调用新建的 `Shell.Application.ShellExecute` 都不能保证进程归属。
+
+1. 先检查 `python.exe` 和 `pythonw.exe` 的脚本路径、8765 监听进程和当前服务状态。已有服务时不要重复启动。重启会中断遥控、播放器和试听，丢失当前场控会话。遵守用户指定的重启时机，重启前记录需恢复的暂停位置，优先走托盘确认退出，等旧进程和端口释放。
+2. 在仓库根目录执行 `python -X utf8 live-remote/pc-service/launch_desktop.py`。默认展开主窗口，可按需加 `--open-stage` 或 `--resume-paused MID MS`。脚本通过桌面窗口的 `Document.Application` 委托资源管理器启动。不要用 `Start-Process`、`Popen`、`run_server.bat` 或直接运行 `server.py` 代替。此规则适用于正式常驻服务，独立的离线测试照常运行。
+3. 核对脚本报告的桌面 PID、端口所属 PID 和本项目脚本路径。常规父链为 `explorer.exe → pythonw.exe server.py`，项目虚拟环境允许多一层其自身的 `pythonw.exe`。启动脚本退出后再只读检查 [WebSocket 首帧](.claude/skills/troubleshoot-live/SKILL.md#遥控与播放器探活)、播放器子进程和本次 PID 的 `server.log`。不为验证播放歌曲或切音轨。
+4. 如果无法连接桌面、超时或归属不符，先核查现有进程和日志，不自动改用当前终端直启、重复拉起或强杀。向用户说明实际状态。
+
 ### Windows 场控
 
 代码路径相对 `live-remote/pc-service/`。控制台的「场控」给主播看本机预览和互动。「管理 → 礼物配置」编辑绿幕上给观众看的静态菜单，也能刷新共用的本机礼物目录。
