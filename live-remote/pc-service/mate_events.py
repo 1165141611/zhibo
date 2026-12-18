@@ -27,6 +27,11 @@ class BoardRefresh:
     def __init__(self):
         self._last = None
         self._pending = 0
+        self._finished = 0
+
+    def drawn(self):
+        # 画布本身在慢机上可能耗尽整个刷新周期。给下一轮收件留出时间，避免每批都重绘。
+        self._finished = monotonic()
 
     def due(self, changes, *, force=False):
         if not force and not changes and not self._pending:
@@ -36,7 +41,7 @@ class BoardRefresh:
         if not force and changes and self._pending > 1 and self._last is not None:
             # 密集时一次常替换整个可见区。只合并绘制，不延迟收件、计票或空闲末帧。
             interval = .090 if self._pending >= 40 else .075 if self._pending >= 5 else .050
-            if now - self._last < interval:
+            if now - self._last < interval or now - self._finished < .035:
                 return False
         self._pending = 0
         self._last = now

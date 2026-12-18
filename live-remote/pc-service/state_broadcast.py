@@ -12,10 +12,12 @@ class StateBroadcaster:
 
     @staticmethod
     def _encode(state):
+        # 手机只需 song_vote 和 gift_fly 的控制信息，绿幕文案、尺寸和飘屏样式留在电脑。
+        # 先复制多线程共享的 STATE，再筛选，避免逐项遍历时读到另一帧的字段。
         snapshot = {"type": "state", **state}
-        # 手机只需 song_vote 的控制信息，绿幕的自定义文案和大小留在电脑端。
-        for key in ("vote_scale", "vote_title", "vote_subtitle"):
-            snapshot.pop(key, None)
+        for key in tuple(snapshot):
+            if key.startswith(("vote_", "fly_")):
+                del snapshot[key]
         return json.dumps(snapshot, separators=(",", ":"))
 
     def publish(self, state):

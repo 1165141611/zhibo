@@ -793,6 +793,10 @@ const GIFT_NAME_BY_ID = {
   6103: "仙侣奇缘",
   6104: "假笑",
   6105: "兔耳朵",
+  // 本机礼物目录中的同名三档。仅补名称，图标和单价必须按各自 ID 查。
+  6937: "点亮粉丝团",
+  6938: "点亮粉丝团",
+  6939: "点亮粉丝团",
   21051: "万圣快乐"
 };
 
@@ -904,10 +908,11 @@ function decodeGift(data, method) {
   const gift = data.gift || {};
   const count = toNum(data.repeatCount) || toNum(data.comboCount) || toNum(data.groupCount) || 1;
   const completed = Boolean(toNum(data.repeatEnd));
-  const giftId = toId(firstText(data.giftId, gift.id));
-  const rawName = firstText(gift.name, gift.describe, '');
-  const mappedName = GIFT_NAME_BY_ID[giftId];
-  const name = (rawName && rawName !== '礼物' ? rawName : '') || mappedName || rawName || '礼物';
+  // 两处 ID 都是原始 uint64。外层为 0 时仍可能有内层 ID，非零且冲突则不查表。
+  const giftId = data.giftId && gift.id && data.giftId !== gift.id
+    ? '' : toId(data.giftId || gift.id || '');
+  const rawName = firstText(gift.name?.trim(), gift.describe?.trim());
+  const name = rawName && rawName !== '礼物' ? rawName : GIFT_NAME_BY_ID[giftId] || '礼物';
   const imageList = gift.image && Array.isArray(gift.image.urlList) ? gift.image.urlList : [];
   return {
     ...event,

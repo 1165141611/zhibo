@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 from mate_dy_events import DyEvents, sticker_update
 from mate_events import BoardRefresh, board_history
-from mate_feed import Feed, fragments, placements
+from mate_feed import Feed, _gift_icons, fragments, placements
 from mate_monitor import Monitor, record_event
 from mate_requests import Donor
 
@@ -20,9 +20,11 @@ class Ordering(unittest.TestCase):
     def test_short_and_full_lists(self):
         self.assertEqual(placements("comment", [80, 100], 50, 450, 0), ([370, 270], 0))
         self.assertEqual(placements("gift", [80, 100], 50, 450, 0), ([150, 50], 0))
-        self.assertEqual(placements("request", [80, 100], 50, 450, 0), ([150, 50], 0))
-        for kind in ("comment", "gift", "request"):
-            rows = [60, 200, 100, 120]
+        self.assertEqual(placements("request", [80, 100], 50, 450, 0), ([50, 130], 0))
+        rows = [60, 200, 100, 120]
+        self.assertEqual(placements("request", rows, 50, 450, 0), ([50, 110, 310, 410], 0))
+        self.assertEqual(placements("request", rows, 50, 450, 300), ([-30, 30, 230, 330], 80))
+        for kind in ("comment", "gift"):
             self.assertEqual(placements(kind, rows, 50, 450, 0), ([390, 190, 90, -30], 0))
             self.assertEqual(placements(kind, rows, 50, 450, 300), ([470, 270, 170, 50], 80))
 
@@ -88,6 +90,15 @@ class _CanvasCase(unittest.TestCase):
     def labels(canvas, tag):
         return {canvas.itemcget(i, "text"): i for i in canvas.find_withtag(tag) if canvas.type(i) == "text"}
 
+    def _click_latest(self, c, label="回到底部 ↓"):
+        # 隐藏画布也需先创建原生句柄，鼠标事件才会命中标签绑定。
+        c.winfo_id()
+        item = self.labels(c, "heading")[label]
+        left, top, right, bottom = c.bbox(item)
+        for event in ("<Motion>", "<Button-1>", "<ButtonRelease-1>"):
+            c.event_generate(event, x=(left + right) // 2, y=(top + bottom) // 2)
+        self.assertNotIn(label, self.labels(c, "heading"))
+
 
 class RequestCanvasTests(_CanvasCase):
     dy = True
@@ -96,7 +107,7 @@ class RequestCanvasTests(_CanvasCase):
     def request(self, songs, name="张三", gift="小心心"):
         row = dict(kind="request", name=name, time="20:15", gift_name=gift, count=21,
                    amount=21, donor=Donor(total=21), songs=songs, text="")
-        self.owner.events["request"].appendleft(row)
+        self.owner.events["request"].append(row)
         return row
 
     def assert_header(self, c, body, tag="event0"):
@@ -127,6 +138,7 @@ class RequestCanvasTests(_CanvasCase):
                              (1856, y, 704, height))
             self.assertEqual(self.feed._sizes[kind][:2], (704, height))
         self.assertIn("暂无送礼点歌", self.labels(requests, "heading"))
+        self.assertIn("0 份待唱", self.labels(requests, "heading"))
         self.assertIn("退出看板  Esc", self.labels(gifts, "heading"))
         untouched = [c for k, c in self.owner.panels.items() if k != "request"] + [self.feed._vote_canvas]
         before = [c.find_all() for c in untouched]
@@ -149,8 +161,10 @@ class RequestCanvasTests(_CanvasCase):
         self.assertIn("本次 44 抖币", self.labels(requests, "event0"))
         self.request(["晴天"])
         self.owner.draw()
-        self.assertIn("晴天", self.labels(requests, "event0"))
-        self.assertIn("成都 · 南方姑娘 · 成都", self.labels(requests, "event1"))
+        self.assertIn("2 份待唱", self.labels(requests, "heading"))
+        self.assertIn("成都 · 南方姑娘 · 成都", self.labels(requests, "event0"))
+        self.assertIn("晴天", self.labels(requests, "event1"))
+        self.assertLess(requests.bbox("event0")[1], requests.bbox("event1")[1])
         self.assertEqual(before, [c.find_all() for c in untouched])
 
     def test_request_badges_fallback_and_real_images_with_no_duplicate_admin(self):
@@ -196,7 +210,7 @@ class RequestCanvasTests(_CanvasCase):
         others = c.find_withtag("event1")
         first["donor"].total += 5
         self.owner.draw()
-        for tag, title in (("event0", "晴天"), ("event2", "成都")):
+        for tag, title in (("event0", "成都"), ("event2", "晴天")):
             labels = self.labels(c, tag)
             self.assertTrue({title, "累计 47 抖币", "本次 21 抖币"} <= labels.keys())
             self.assertNotIn("累计 42 抖币", labels)
@@ -261,12 +275,12 @@ class RequestCanvasTests(_CanvasCase):
         first, second = "春" * length, "夏" * length
         row = self.request([first, second])
         self.owner.draw()
-        labels = self.labels(c, "event0")
+        labels = self.labels(c, "event1")
         self.assertIn(first + "\n" + second, labels)
         self.assertFalse(row.get("truncated"))
         row["songs"].append("第三首")
         self.owner.draw()
-        text = next(s for s in self.labels(c, "event0") if s.startswith(first))
+        text = next(s for s in self.labels(c, "event1") if s.startswith(first))
         top, bottom = text.split("\n")
         self.assertEqual(top, first)
         self.assertTrue(bottom.startswith("夏") and bottom.endswith("..."))
@@ -310,8 +324,8 @@ class RequestCanvasTests(_CanvasCase):
         send("gift", "测试花")
         send("comment", "晴天")
         self.owner.draw()
-        self.assertTrue({"晴天", "累计 42 抖币", "本次 21 抖币"} <= self.labels(c, "event0").keys())
-        self.assertTrue({text, "累计 42 抖币", "本次 21 抖币"} <= self.labels(c, "event1").keys())
+        self.assertTrue({text, "累计 42 抖币", "本次 21 抖币"} <= self.labels(c, "event0").keys())
+        self.assertTrue({"晴天", "累计 42 抖币", "本次 21 抖币"} <= self.labels(c, "event1").keys())
 
     def test_extra_long_title_shows_only_start_and_preserves_overflow_on_redraw(self):
         row = self.request(["开头" + "特别长" * 100 + "结尾", "后来的歌"])
@@ -338,14 +352,15 @@ class RequestCanvasTests(_CanvasCase):
     def test_song_wrapping_narrow_columns_and_independent_scrolling(self):
         for i in range(80):
             self.event("gift", str(i))
-        for i in range(32):
-            self.request([f"旧歌{i}"])
         c = self.owner.panels["request"]
         for width in (140, 320, 704):
             with self.subTest(width=width):
                 self.owner.width = width
                 self.owner.offset["gift"] = self.owner.offset["request"] = 0
+                self.owner.events["request"].clear()
                 row = self.request(["成都", "南方姑娘", "理想", "三十岁的女人"] * 20)
+                for i in range(32):
+                    self.request([f"后来的歌{i}"])
                 self.owner.draw()
                 x, top, end, bottom = c.bbox("event0")
                 self.assertGreaterEqual(x, 0)
@@ -359,12 +374,15 @@ class RequestCanvasTests(_CanvasCase):
                 self.assert_header(c, labels[body])
                 self.assertTrue(row["truncated"])
                 self.assertLess(len(row["songs"]), 80)
-                self.feed.scroll("request", 120)
+                self.feed.scroll("request", -120)
                 self.assertGreater(self.owner.offset["request"], 0)
                 self.assertEqual(self.owner.offset["gift"], 0)
-                self.assertIn("回到底部 ↓", self.labels(c, "heading"))
+                heading = self.labels(c, "heading")
+                action = "回到顶部 ↑" if "回到顶部 ↑" in heading else "↑"
+                self.assertLess(c.bbox(heading["送礼点歌"])[2], c.bbox(heading[action])[0])
+                self.assertLess(c.bbox(heading[action])[2], c.bbox(heading["33 份待唱"])[0])
                 self.feed.scroll("gift", 120)
-                self.feed.scroll("request", -120)
+                self.feed.scroll("request", 120)
                 self.assertGreater(self.owner.offset["gift"], 0)
                 self.assertEqual(self.owner.offset["request"], 0)
                 self.assertIn(body, self.labels(c, "event0"))
@@ -372,14 +390,90 @@ class RequestCanvasTests(_CanvasCase):
                 heading = self.labels(gifts, "heading")
                 self.assertLess(gifts.bbox(heading["回到底部 ↓"])[2], gifts.bbox(heading["退出看板  Esc"])[0])
 
+    def test_first_request_stays_at_top_and_edits_do_not_reset_scrolling(self):
+        c = self.owner.panels["request"]
+        first = self.request(["成都"], name="最早")
+        for i in range(15):
+            self.request([f"歌{i}"])
+        self.owner.draw()
+        top = c.bbox("event0")
+        self.assertIn("成都", self.labels(c, "event0"))
+        self.assertIsNone(c.bbox("event15"))
+        self.request(["晴天"])
+        first["songs"].append("鼓楼")
+        self.owner.draw()
+        self.assertEqual(c.bbox("event0")[:2], top[:2])
+        self.assertIn("成都 · 鼓楼", self.labels(c, "event0"))
+        self.assertIsNone(c.bbox("event16"))
+        self.assertFalse(self.owner._later.called)
+        self.feed.scroll("request", -120)
+        offset = self.owner.offset["request"]
+        before = c.bbox("event2")
+        self.request(["新歌"])
+        self.owner.events["request"][2]["songs"].append("小雨中")
+        self.owner.draw()
+        self.assertIn("歌1 · 小雨中", self.labels(c, "event2"))
+        self.assertEqual(c.bbox("event2")[:2], before[:2])
+        self.assertEqual(self.owner.offset["request"], offset)
+        self._click_latest(c, "回到顶部 ↑")
+        self.assertEqual(c.bbox("event0")[:2], top[:2])
+        self.assertEqual(self.owner.offset["request"], 0)
+
+    def test_pending_total_exceeds_draw_window_and_removal_fills_vacancy(self):
+        class Pending(deque):
+            total = 87
+
+        c = self.owner.panels["request"]
+        rows = self.owner.events["request"] = Pending()
+        for i in range(80):
+            self.request([f"歌{i}"])
+        self.owner.draw()
+        self.assertIn("87 份待唱", self.labels(c, "heading"))
+        first = c.bbox("event0")
+        second = c.find_withtag("event1")
+        items = c.find_withtag("feed")
+        rows.total += 1
+        self.owner.draw()
+        self.assertIn("88 份待唱", self.labels(c, "heading"))
+        self.assertEqual(c.find_withtag("feed"), items)
+
+        rows.popleft()
+        rows.total -= 1
+        self.request(["补位"])
+        self.owner.draw()
+        self.assertEqual(c.bbox("event0")[:2], first[:2])
+        self.assertEqual(c.find_withtag("event0"), second)
+        self.assertIn("歌1", self.labels(c, "event0"))
+        self.assertNotIn("歌0", self.labels(c, "feed"))
+        self.owner.offset["request"] = 10**6
+        self.owner.draw()
+        self.assertIn("补位", self.labels(c, "event79"))
+        self.assertIsNone(c.bbox("event0"))
+        self.assertLessEqual(len(c.find_withtag("feed")), len(items) + 6)
+
+        # 已翻到末尾时清掉多份清单，剩余行自动补齐当前视口。
+        while len(rows) > 2:
+            rows.popleft()
+        rows.total = 2
+        self.owner.draw()
+        self.assertEqual(self.owner.offset["request"], 0)
+        self.assertIn("歌79", self.labels(c, "event0"))
+        self.assertIn("补位", self.labels(c, "event1"))
+        self.assertIn("2 份待唱", self.labels(c, "heading"))
+        rows.clear()
+        rows.total = 0
+        self.owner.draw()
+        self.assertFalse(c.find_withtag("feed"))
+        self.assertIn("暂无送礼点歌", self.labels(c, "heading"))
+
     def test_reordering_and_repainting_preserve_separate_prefixes(self):
         rows = self.owner.events["request"]
         c = self.owner.panels["request"]
         self.request(["第一首"] + ["成都"] * 2000)
         self.request(["南方姑娘"] * 300, name="李四")
         self.owner.draw()
-        first = next(s for s in self.labels(c, "event1") if s.startswith("第一首"))
-        second = next(s for s in self.labels(c, "event0") if s.startswith("南方姑娘"))
+        first = next(s for s in self.labels(c, "event0") if s.startswith("第一首"))
+        second = next(s for s in self.labels(c, "event1") if s.startswith("南方姑娘"))
         self.assertTrue(first.endswith("...") and second.endswith("..."))
         for row in rows:
             self.assertLess(len(row["songs"]), 30)
@@ -388,8 +482,8 @@ class RequestCanvasTests(_CanvasCase):
         self.assertEqual(c.find_all(), items)
         rows.rotate(1)
         self.owner.draw()
-        self.assertTrue({"张三", first} <= self.labels(c, "event0").keys())
-        self.assertTrue({"李四", second} <= self.labels(c, "event1").keys())
+        self.assertTrue({"李四", second} <= self.labels(c, "event0").keys())
+        self.assertTrue({"张三", first} <= self.labels(c, "event1").keys())
         rows.clear()
         self.owner.draw()
         self.assertFalse(c.find_withtag("feed"))
@@ -406,15 +500,6 @@ class AdminCanvasTests(_CanvasCase):
         labels = self.labels(c, "feed")
         self.assertIn(text, labels)
         return c.bbox(labels[text])
-
-    def _click_latest(self, c):
-        # 隐藏画布也需先创建原生句柄，鼠标事件才会命中标签绑定。
-        c.winfo_id()
-        item = self.labels(c, "heading")["回到底部 ↓"]
-        left, top, right, bottom = c.bbox(item)
-        for event in ("<Motion>", "<Button-1>", "<ButtonRelease-1>"):
-            c.event_generate(event, x=(left + right) // 2, y=(top + bottom) // 2)
-        self.assertNotIn("回到底部 ↓", self.labels(c, "heading"))
 
     def test_new_interactions_preserve_reading_positions_until_individual_clicks(self):
         for i in range(45):
@@ -843,6 +928,70 @@ class CanvasTests(_CanvasCase):
         self.assertNotEqual(c.itemcget(labels["小时"], "fill"), c.itemcget(action, "fill"))
         self.assertEqual(row["time"], "23:58")
 
+    def test_five_character_gift_name_is_reserved_before_clipping_nickname(self):
+        c = self.owner.panels["gift"]
+        self.event("gift", "粉丝团灯牌", unit_price=1, is_admin=True)
+        row = self.owner.events["gift"][0]
+        row.update(count=1, time="23:58")
+        grade, fans, emoji, icon = [tk.PhotoImage(master=self.owner.root, width=w, height=30)
+                                   for w in (70, 44, 32, 42)]
+        pictures = {URL+"grade": grade, URL+"fans": fans, URL+"heart": icon}
+        self.feed.art.get.side_effect = lambda url, *_: pictures[url]
+        self.feed.art.emoji = Mock(return_value=emoji)
+        for title, name in (("粉丝团灯牌", "小时🦔"), ("点亮粉丝团", "很长的昵称" * 6)):
+            with self.subTest(title=title):
+                row.update(name=name, text=title)
+                self.owner.draw()
+                contents = self.assert_gift_line()
+                parts = [c.itemcget(i, "text" if c.type(i) == "text" else "image") for i in contents]
+                self.assertEqual(parts[:3], [str(grade), str(fans), "管"])
+                self.assertEqual(parts[-4:], ["送出" + title, str(icon), "×1", "1 抖币"])
+                if name == "小时🦔":
+                    self.assertEqual(parts[3:-4], ["小时", str(emoji)])
+                else:
+                    self.assertIn("…", parts)
+                self.assertFalse(any(c.type(i) == "line" for i in c.find_withtag("event0")))
+
+    def test_name_only_gift_icon_fallback_requires_an_unambiguous_catalog(self):
+        first = URL + "gift-a.png"
+        second = URL + "gift-b.png"
+        alias = first.replace("p3-", "p9-") + "?v=2"
+        catalog = [
+            dict(name="点亮粉丝团", icon_url=first), dict(name="点亮粉丝团", icon_url=second),
+            dict(name="点亮粉丝团", icon_url=first),  # 后续重复也不能掩盖歧义。
+            dict(name="同图", icon_url=first), dict(name="同图", icon_url=alias),
+            dict(name="缺图", icon_url=second), dict(name="缺图", icon_url=""),
+            dict(name="唯一", icon_url=second),
+        ]
+        _gift_icons.cache_clear()
+        self.addCleanup(_gift_icons.cache_clear)
+        with patch("mate_gifts.catalog_rows", return_value=catalog) as read:
+            for title, fields in (("点亮粉丝团", {}), ("同图", {}), ("缺图", {}), ("唯一", {}),
+                                  ("唯一", {"gift_id": "11"}), ("点亮粉丝团", {"gift_image": second})):
+                self.owner.events["gift"].append(dict(kind="gift", name="观众", text=title, count=1, **fields))
+            self.owner.draw()
+            read.assert_called_once_with()
+        c = self.owner.panels["gift"]
+        for i, expected in enumerate((False, True, False, True, False, True)):
+            tag = f"event{i}"
+            self.assert_gift_line(tag)
+            self.assertEqual(any(c.type(j) == "image" for j in c.find_withtag(tag)), expected)
+        self.assertEqual([call.args[0] for call in self.feed.art.get.call_args_list], [alias, second, second])
+
+    def test_standalone_reset_reads_new_catalog_for_name_only_gifts(self):
+        self.addCleanup(_gift_icons.cache_clear)
+        row = dict(kind="gift", name="观众", text="礼物甲", count=1)
+        first, second = URL + "gift-a.png", URL + "gift-b.png"
+        self.owner.events["gift"].append(row)
+        with patch("mate_gifts.catalog_rows", return_value=[dict(name="礼物甲", icon_url=first)]) as read:
+            self.owner.draw()
+            self.assertEqual(self.feed.art.get.call_args.args[0], first)
+            read.return_value = [dict(name="礼物甲", icon_url=second)]
+            self.feed.reset_room()
+            self.owner.draw()
+            self.assertEqual(self.feed.art.get.call_args.args[0], second)
+            self.assertEqual(read.call_count, 2)
+
     def test_display_threshold_filters_only_after_merging_and_refreshes_history(self):
         self.owner.gift_display_threshold = 10
         c = self.owner.panels["gift"]
@@ -1034,22 +1183,24 @@ class CanvasTests(_CanvasCase):
             events.append(dict(kind=kind, count=count, name="小林", text=text, time="21:10"))
         self.owner.draw()
         colors = []
+        baselines = []
         for i, row in enumerate(events):
             items = {canvas.itemcget(j, "text"): j for j in canvas.find_withtag(f"event{i}")
                      if canvas.type(j) == "text"}
             label = items["为主播点赞 ×12" if i == 2 else row["text"]]
             colors.append(canvas.itemcget(label, "fill"))
             name = items["小林"]
+            baselines.append(canvas.coords(name)[1])
+            self.assertNotIn("21:10", items)
+            self.assertFalse(any(canvas.type(j) == "line" for j in canvas.find_withtag(f"event{i}")))
+            self.assertEqual(canvas.coords(label)[1], canvas.coords(name)[1])
             if row["kind"] == "comment":
-                self.assertEqual(canvas.coords(label)[1], canvas.coords(name)[1])
                 self.assertLess(canvas.coords(name)[0], canvas.coords(items["："])[0])
                 self.assertLess(canvas.coords(items["："])[0], canvas.coords(label)[0])
-                self.assertNotIn("21:10", items)
             else:
                 self.assertNotIn("：", items)
-                self.assertEqual(canvas.coords(label)[1], canvas.coords(name)[1])
                 self.assertGreater(canvas.bbox(label)[0], canvas.bbox(name)[2])
-                self.assertLess(canvas.bbox(label)[2], canvas.bbox(items["21:10"])[0])
+        self.assertEqual(len({a - b for a, b in zip(baselines, baselines[1:])}), 1)
         self.assertEqual(len(set(colors[:3])), 1)
         self.assertEqual(colors[4], colors[5])
         self.assertEqual(len(set(colors)), 3)
@@ -1059,7 +1210,7 @@ class CanvasTests(_CanvasCase):
         self.owner.draw()
         self.assertEqual(canvas.find_all(), stable)
 
-    def test_activity_wraps_after_long_name_with_badge_emoji_and_time(self):
+    def test_activity_reserves_action_and_count_before_shortening_long_name(self):
         canvas = self.owner.panels["comment"]
         self.feed.art.emoji = Mock(return_value=self.icon)
         row = dict(kind="like", name="🦔" + "听众" * 25, text="为主播点赞", count=120,
@@ -1073,11 +1224,27 @@ class CanvasTests(_CanvasCase):
                 self.assertEqual(sum(canvas.type(i) == "image" for i in items), 2)
                 texts = {canvas.itemcget(i, "text"): i for i in items if canvas.type(i) == "text"}
                 label = texts["为主播点赞 ×120"]
-                self.assertEqual(canvas.coords(label)[0], self.feed.pad)
-                self.assertGreater(canvas.bbox(label)[1], canvas.bbox(texts["…"])[3])
-                self.assertGreater(canvas.bbox(label)[1], canvas.bbox(texts["21:10"])[3])
+                self.assertNotIn("21:10", texts)
+                self.assertEqual(len({canvas.coords(i)[1] for i in items}), 1)
+                self.assertGreater(canvas.bbox(label)[0], canvas.bbox(texts["…"])[2])
                 self.assertLessEqual(canvas.bbox("event0")[2], width)
                 self.assertLessEqual(canvas.bbox("event0")[3], self.owner.h)
+
+    def test_merged_likes_and_follow_keep_badges_and_no_divider(self):
+        canvas = self.owner.panels["comment"]
+        base = dict(name="小林", viewer="同一观众", snapshot=False, source="dy-bot",
+                    badges=[URL+"grade", URL+"fans"], is_admin=True)
+        for amount in (1, 1):
+            record_event(self.owner.events, dict(base, kind="like", text="为主播点赞", count=amount))
+            self.owner.draw()
+        record_event(self.owner.events, dict(base, kind="follow", text="关注了主播", count=0))
+        self.owner.draw()
+        for tag, action in (("event0", "关注了主播"), ("event1", "为主播点赞 ×2")):
+            items = canvas.find_withtag(tag)
+            self.assertEqual(set(self.labels(canvas, tag)), {"管", "小林", action})
+            self.assertEqual(sum(canvas.type(i) == "image" for i in items), 2)
+            self.assertFalse(any(canvas.type(i) == "line" for i in items))
+            self.assertEqual(len({canvas.coords(i)[1] for i in items if canvas.type(i) in ("image", "text")}), 1)
 
     def test_pending_sticker_reserves_space_and_only_repaints_affected_row(self):
         self.event("gift", "测试花")

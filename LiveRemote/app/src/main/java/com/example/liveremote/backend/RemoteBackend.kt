@@ -5,12 +5,15 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.media.AudioManager
 import com.example.liveremote.model.AppState
+import com.example.liveremote.model.GiftFly
 import com.example.liveremote.model.Mode
+import com.example.liveremote.model.PendingRemoval
 import com.example.liveremote.model.Song
 import com.example.liveremote.model.SongLyrics
 import com.example.liveremote.model.SongVote
 import com.example.liveremote.model.VoteAction
 import com.example.liveremote.model.canControlVote
+import com.example.liveremote.model.canSetGiftFly
 import com.example.liveremote.net.RemoteClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -68,12 +71,15 @@ class RemoteBackend(
     private var skipVolPushOnce = false
 
     private val client = RemoteClient(
+        scope = scope, notify = ::toast,
         onState = { j -> reduce(j) },
         onConn = { ok ->
             clearRemoteStatus(connected = ok)
             if (ok) { volPullPending = true; refreshLibrary() }
         },
     )
+    val pending = client.pending
+    fun removePending(choice: PendingRemoval) = client.removePending(choice)
 
     override fun start() { if (savedIp.isNotBlank()) connect(savedIp) }
     override fun stop() { client.disconnect() }
@@ -83,6 +89,7 @@ class RemoteBackend(
         val old = _state.value
         _state.value = old.copy(connected = connected, scene = 0,
             songVote = old.songVote?.let { SongVote() }, // 断线立即清除旧轮次和令牌，保留禁用的操作区
+            giftFly = old.giftFly?.copy(stageConnected = false, token = ""),
             studioConnected = null, studioPending = false, studioError = "", studioOpenChannels = null)
     }
 
@@ -148,6 +155,7 @@ class RemoteBackend(
             kVol = if (now() < volLockUntil) old.kVol else j.optInt("k_vol", old.kVol),
             queue = queue,
             songVote = j.optJSONObject("song_vote")?.let { SongVote.read(it::opt) },
+            giftFly = j.optJSONObject("gift_fly")?.let { GiftFly.read(it::opt) },
             studioMode = studioMode,
             studioConnected = studioConnected,
             studioOpenChannels = openChannels,
@@ -339,6 +347,17 @@ class RemoteBackend(
         }
         if (!client.send("cmd" to "song_vote", "action" to action.name.lowercase(), "token" to token)) {
             toast("点歌榜操作未发送，请检查电脑连接")
+        }
+    }
+
+    fun setGiftFly(enabled: Boolean, token: String) {
+        val st = _state.value
+        if (!st.canSetGiftFly(enabled, token)) {
+            toast(if (st.connected) "送礼飘屏状态已变化，请重试" else "与电脑断开，操作未发送")
+            return
+        }
+        if (!client.send("cmd" to "gift_fly", "enabled" to enabled, "token" to token)) {
+            toast("送礼飘屏操作未发送，请检查电脑连接")
         }
     }
 

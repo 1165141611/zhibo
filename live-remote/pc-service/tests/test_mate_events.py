@@ -6,6 +6,23 @@ from mate_events import BoardRefresh, Reading, Tracker
 
 class RefreshTest(unittest.TestCase):
     @patch("mate_events.monotonic")
+    def test_slow_draw_leaves_room_to_process_backlog_but_not_at_the_cost_of_final_frame(self, clock):
+        refresh = BoardRefresh()
+        clock.return_value = 100
+        self.assertTrue(refresh.due(50))
+        clock.return_value += .120
+        refresh.drawn()
+        clock.return_value += .010
+        self.assertFalse(refresh.due(100))
+        clock.return_value += .026
+        self.assertTrue(refresh.due(100))
+        refresh.drawn()
+        self.assertFalse(refresh.due(100))
+        self.assertTrue(refresh.due(0))
+        refresh.drawn()
+        self.assertTrue(refresh.due(100, force=True))
+
+    @patch("mate_events.monotonic")
     def test_dense_updates_share_a_frame_without_delaying_commands_or_tail(self, clock):
         refresh = BoardRefresh()
         clock.return_value = 100

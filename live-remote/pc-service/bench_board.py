@@ -74,6 +74,8 @@ def run(args):
     from mate_review import ReviewLog
     from mate_monitor import Monitor
     from mate_stage import StageControl
+    from gift_fly import GiftFly
+    from pending_songs import PendingSongs
     from song_vote import SongVote, VoteCommand, ballot
 
     root = tk.Tk()
@@ -148,7 +150,9 @@ def run(args):
             ticks.append(perf_counter() - start)
             if done.is_set() and self._inbox.empty():
                 drained = drained or perf_counter()
-                if not votes._dirty and not pending and board.painted == self.comments + self.gifts:
+                if (not votes._dirty and not pending_songs._dirty and not pending
+                        and board.painted == self.comments + self.gifts
+                        and not (fly and (fly._pending or fly._waiting))):
                     root.quit()
                 elif perf_counter() - drained > 3:
                     raise RuntimeError("排空后未刷新末帧")
@@ -160,7 +164,23 @@ def run(args):
     votes = SongVote(lambda *a: None, lambda *a: False)
     votes.catalog = ballot((str(i), name) for i, name in enumerate(SONGS))
     logs = Path(os.environ["LOCALAPPDATA"]) / "StageReview"
-    stage = Stage(root, lambda _: None, votes=votes, review_factory=lambda: ReviewLog(logs))
+    fly_batches = Counter()
+
+    def record_fly(command):
+        if command == "gift_fly clear":
+            return
+        assert command.startswith("gift_fly ")
+        batch = json.loads(command.removeprefix("gift_fly "))
+        assert 0 < len(batch) <= 10
+        assert all(set(item) == {"id", "count", "tier", "update", "name", "gift", "icon"}
+                   for item in batch)
+        fly_batches[len(batch)] += 1
+
+    fly = GiftFly(record_fly, lambda *_: None)
+    fly.set_enabled(args.fly)
+    pending_songs = PendingSongs(lambda _: None)
+    stage = Stage(root, lambda _: None, votes=votes, review_factory=lambda: ReviewLog(logs), fly=fly,
+                  pending=pending_songs)
     stage._inbox = SimpleQueue()
     stage._stop = threading.Event()
     art = stage._art = ArtCache(root, None)
@@ -171,6 +191,8 @@ def run(args):
 
     def emit(row):
         nonlocal peak
+        if row["kind"] == "gift":
+            row["_fly_generation"] = fly.generation
         if not args.burst:
             row["_queued"] = perf_counter()
         stage._inbox.put(row)
@@ -195,6 +217,8 @@ def run(args):
         rows.clear()
     stage.comments = stage.gifts = 0
     stage.requests.clear()
+    fly.connect(False)
+    fly_batches.clear()
     warmup = set(logs.glob("*.log"))
     host = HostMessages("123", emit, stage._inbox.put, update_images=True)
     host.accept(dict(status="connected"))
@@ -257,7 +281,14 @@ def run(args):
         assert rows["request"] == min(80, total // 10 - 1)
         assert all(r["pay_level"] == 23 and r["club"]["level"] == 12 for r in stage.history["request"])
         if rows["request"]:
-            assert stage.history["request"][0]["songs"] == [SONGS[(total // 10 - 1) % len(SONGS)]]
+            assert stage.history["request"][0]["songs"] == [SONGS[1]]
+        assert stage.history["request"].total == total // 10 - 1
+        # 读取正常轮询发布的最后一版。强制发布会掩盖停止刷屏时红点丢掉末次更新的问题。
+        ticket_list = json.loads(pending_songs.read(pending_songs.version))["items"]
+        assert len(ticket_list) == total // 10 - 1
+        assert all(x["number"] < y["number"] for x, y in zip(ticket_list, ticket_list[1:]))
+        assert [r["number"] for r in stage.history["request"]] == [r["number"] for r in ticket_list[:80]]
+        assert all(row["songs"] == [SONGS[i % len(SONGS)]] for i, row in enumerate(ticket_list, 1))
     admins = sum(i % 10 < 10 - args.gifts for i in range(0, total, 23))
     assert rows["admin"] == min(80, admins)
     assert stage.history["gift"][max(0, args.gifts - 2)]["count"] == min(args.gifts, 2)
@@ -269,6 +300,9 @@ def run(args):
                   peak_queue=peak, history=rows, canvas_items=items,
                   peak_delta_mib=round((max(initial, peak_private, final)-initial)/2**20, 2),
                   drain_s=round(drained-start, 3), final_delta_mib=round((final-initial)/2**20, 2))
+    assert bool(fly_batches) == (args.fly and args.gifts >= 3)
+    if args.fly:
+        result.update(fly_batches=fly_batches.total(), fly_items=sum(n * k for n, k in fly_batches.items()))
     if args.burst:
         result["queued_mib"] = round((queued-initial)/2**20, 2)
     else:
@@ -297,6 +331,7 @@ if __name__ == "__main__":
     parser.add_argument("--seconds", type=int, default=8)
     parser.add_argument("--burst", type=int, default=0, help="预填队列条数，指定时替代匀速输入")
     parser.add_argument("--gifts", type=int, default=4, choices=range(1, 10), help="每十条中的礼物数")
+    parser.add_argument("--fly", action="store_true", help="启用送礼飘屏，校验本机消息批次，不启动播放器")
     args = parser.parse_args()
     if (args.rate < 10 or args.rate % 10 or args.seconds < 1 or args.burst % 10
             or not 0 <= args.burst <= 100000):

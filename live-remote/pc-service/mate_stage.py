@@ -8,7 +8,8 @@ import tkinter as tk
 import traceback
 
 from mate_events import BoardRefresh, board_history, comment_rows, event_batch
-from mate_requests import GiftRequests, RequestRules
+from mate_requests import DEFAULT_FLY_THRESHOLD, GiftRequests, RequestRules
+from pending_songs import RemovePending
 from song_vote import (DEFAULT_EXCLUSIONS, DEFAULT_GIFT_THRESHOLD, MAX_GIFT_THRESHOLD,
                        SongVote, VoteCommand, exclusion_terms)
 
@@ -35,9 +36,11 @@ class SingingProtection:
         self.rules = RequestRules()
         self.configure(settings.get("enabled"), settings.get("words"),
                        exclusions=settings.get("exclusions"), gift_threshold=settings.get("gift_threshold"),
-                       gift_display_threshold=settings.get("gift_display_threshold"))
+                       gift_display_threshold=settings.get("gift_display_threshold"),
+                       fly_threshold=settings.get("fly_threshold"))
 
-    def configure(self, enabled, words, *, exclusions=None, gift_threshold=None, gift_display_threshold=None):
+    def configure(self, enabled, words, *, exclusions=None, gift_threshold=None, gift_display_threshold=None,
+                  fly_threshold=None):
         # 保存首次输入的写法。忽略空行、重复词和旧缓存中的无效值。
         unique = {}
         if isinstance(words, (list, tuple)):
@@ -57,9 +60,10 @@ class SingingProtection:
             return value if type(value) is int and 0 <= value <= MAX_GIFT_THRESHOLD else default
 
         self.rules = RequestRules(
-            tuple(unique.items()), terms,
-            threshold(gift_threshold, self.gift_threshold, DEFAULT_GIFT_THRESHOLD),
-            threshold(gift_display_threshold, self.gift_display_threshold, 0),
+            watch=tuple(unique.items()), exclusions=terms,
+            threshold=threshold(gift_threshold, self.gift_threshold, DEFAULT_GIFT_THRESHOLD),
+            display_threshold=threshold(gift_display_threshold, self.gift_display_threshold, 0),
+            fly_threshold=threshold(fly_threshold, self.fly_threshold, DEFAULT_FLY_THRESHOLD),
         )
 
     @property
@@ -74,10 +78,14 @@ class SingingProtection:
     def gift_display_threshold(self):
         return self.rules.display_threshold
 
+    @property
+    def fly_threshold(self):
+        return self.rules.fly_threshold
+
     def settings(self):
         return {"enabled": self.enabled, "words": list(self.words),
                 "exclusions": list(self.exclusions), "gift_threshold": self.gift_threshold,
-                "gift_display_threshold": self.gift_display_threshold}
+                "gift_display_threshold": self.gift_display_threshold, "fly_threshold": self.fly_threshold}
 
     def active_terms(self):
         # None 表示当前未保护，空元组表示仅隐藏人数。
@@ -92,9 +100,12 @@ class SingingProtection:
         return any(word in text for word in terms)
 
 
-def _collect(inbox, commands, stop, protection=None):
+def _collect(inbox, commands, stop, protection=None, fly=None):
     """工作线程只传递状态和匿名化消息，不访问 Tk 对象。"""
     def emit(item):
+        if fly is not None and item["kind"] == "gift":
+            # 不让积压的旧礼物在关闭再打开飘屏后补播。工作线程只读开关版本号。
+            item["_fly_generation"] = fly.generation
         # 队列积压可能跨过开唱、暂停或改词。只保留接收瞬间的不可变词表引用。
         if protection is not None and item["kind"] in ("comment", "gift"):
             item["_request_rules"] = protection.rules
@@ -118,17 +129,18 @@ def _collect(inbox, commands, stop, protection=None):
 
 
 class StageControl:
-    def __init__(self, owner, on_state, protection=None, votes=None, *, review_factory=None):
+    def __init__(self, owner, on_state, protection=None, votes=None, *, review_factory=None, fly=None, pending=None):
         self.owner = owner
         self.on_state = on_state
         self.protection = protection or SingingProtection()
         self._gift_display_threshold = self.protection.gift_display_threshold
         self.votes = votes
+        self.fly = fly
         self._active_terms = None
         self.phase = "idle"
         self.hint = ""
         self.history = board_history(dy=True)
-        self.requests = GiftRequests(votes or SongVote(None, None), review_factory)
+        self.requests = GiftRequests(votes or SongVote(None, None), review_factory, pending=pending)
         self.history["request"] = self.requests.rows
         self._refresh = BoardRefresh()
         self.comments = self.gifts = 0
@@ -159,9 +171,11 @@ class StageControl:
                 self._inbox, self._commands = SimpleQueue(), SimpleQueue()
                 if self.votes:
                     self.votes.inbox = self._inbox
+                if self.requests.pending:
+                    self.requests.pending.inbox = self._inbox
                 self._stop = threading.Event()
                 self._worker = threading.Thread(target=_collect, daemon=True, name="dy-stage",
-                                                args=(self._inbox, self._commands, self._stop, self.protection))
+                                                args=(self._inbox, self._commands, self._stop, self.protection, self.fly))
                 self._worker.start()
                 self._timer = self.owner.after(100, self._poll)
             else:
@@ -187,6 +201,8 @@ class StageControl:
             board.close()
 
     def _clear(self):
+        if self.fly is not None:
+            self.fly.connect(False)
         self._close_board()
         self.requests.clear()
         if self.votes:
@@ -245,6 +261,8 @@ class StageControl:
         if item is None:
             if self.votes:
                 self.votes.inbox = None
+            if self.requests.pending:
+                self.requests.pending.inbox = None
             self._clear()
             self._release_art()
             self._worker = None
@@ -253,10 +271,19 @@ class StageControl:
             return
         if self.phase in ("stopping", "error"):
             return
-        if isinstance(item, VoteCommand):
+        if isinstance(item, RemovePending):
+            self.requests.remove(item.token)
+        elif isinstance(item, VoteCommand):
             self.votes.apply(item)
         elif isinstance(item, dict):
             rules = item.pop("_request_rules", self.protection.rules)
+            if item["kind"] == "gift":
+                generation = item.pop("_fly_generation", None)
+                if self._art and self.fly and self.fly.enabled and not item.get("gift_image"):
+                    # 仅有名称的礼物也与看板共用唯一图标，费用仍须由推送或 ID 确认。
+                    from mate_feed import gift_icon_url
+                    if url := gift_icon_url(item):
+                        item["gift_image"] = url
             offset = self.board.offset if self.board else None
             if item["kind"] == "online":
                 if self.phase != "connected" or self.online == item["count"]:
@@ -281,12 +308,16 @@ class StageControl:
                 else:
                     urls = [*item.get("emotes", {}).values(), *item.get("badges", ())]
                     if item.get("gift_image"):
-                        urls.append(item["gift_image"])
+                        urls.insert(0, item["gift_image"])
                     if urls:
                         self._art.prefetch(urls, priority=True)
             if item["kind"] == "gift":
-                self.requests.gift(self.history["gift"][0], rules, added=item["count"])
+                gift = self.history["gift"][0]
+                self.requests.gift(gift, rules, added=item["count"])
                 self.gifts += item["count"]
+                if self.fly is not None:
+                    self.fly.gift(gift, added=item["count"], threshold=rules.fly_threshold,
+                                  generation=self.fly.generation if generation is None else generation)
             elif item["kind"] == "comment":
                 self.comments += 1
             return True
@@ -301,9 +332,15 @@ class StageControl:
             self._clear()
             self._stop.set()
         elif item in ("room", "ready", "connected", "profile", "not_in_room", "disconnected"):
+            if item == "room":
+                # HostMessages 新建房间的 DyEvents 时发出，同房重连和开关看板均不重复读目录。
+                from mate_feed import reset_gift_icons
+                reset_gift_icons()
             self.phase = {"not_in_room": "profile", "ready": "room"}.get(item, item)
             if self.votes:
                 self.votes.connect(self.phase == "connected")
+            if self.fly is not None:
+                self.fly.connect(self.phase == "connected")
             if self.phase != "connected":
                 self.online = None
             self.hint = ""
@@ -331,6 +368,9 @@ class StageControl:
                 control = True
             if item is None:
                 break
+        # 飘屏随网页会话逐批发送，与看板是否打开和绘制节奏无关。
+        if self.fly is not None:
+            self.fly.flush(self._art)
         # 只合并互动绘制，保护、连接状态和投票指令仍逐批同步。
         self.refresh_board(control, interactions=changes)
         self._publish()
@@ -373,13 +413,22 @@ class StageControl:
             self.board.error = "" if connected else _HINTS[self.phase]
             try:
                 self.board.draw()
+                self._refresh.drawn()
             except PREVIEW_ERRORS:
                 self._preview_failed()
+        self.requests.flush()
 
     def _finish_session(self):
         """以收件队列中的标记划定本场终点。只处理终点前的互动，不再打开看板或排歌。"""
         if self.votes:
             self.votes.inbox = None
+        if self.requests.pending:
+            self.requests.pending.inbox = None
+        # 收尾时仍可能遇到排队的「已连接」及礼物，只做本场统计与复盘。
+        fly = self.fly
+        if fly is not None:
+            fly.connect(False)
+            self.fly = None
         try:
             if self._worker is None or self.phase == "stopping":
                 return
@@ -395,6 +444,7 @@ class StageControl:
                 if item is None:
                     break
         finally:
+            self.fly = fly
             if self._worker is not None and self.phase != "error":
                 self.phase, self.hint = "stopping", ""
             self._clear()

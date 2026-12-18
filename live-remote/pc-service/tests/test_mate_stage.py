@@ -3,7 +3,7 @@ import io
 from queue import SimpleQueue
 import threading
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import win32gui
 
@@ -94,6 +94,124 @@ class ProfileFlow(unittest.TestCase):
         finally:
             stop.set()
             reader.join(timeout=2)
+
+
+class GiftFlyFlow(unittest.TestCase):
+    def setUp(self):
+        self.fly = Mock(enabled=True, generation=4)
+        self.stage = StageControl(Mock(), Mock(), fly=self.fly)
+        self.addCleanup(self.stage.close)
+        self.stage._inbox = SimpleQueue()
+
+    def test_merged_rows_reach_fly_once_per_increment_without_board_or_gift_visibility(self):
+        stage = self.stage
+        stage.protection.configure(True, ["屏蔽"], gift_threshold=30, gift_display_threshold=100,
+                                   fly_threshold=20)
+        stream = HostMessages("123", stage._inbox.put, stage._inbox.put, update_images=True)
+        stream.accept(dict(status="connected"))
+        recorded = []
+
+        def capture(row, **options):
+            self.assertIs(row, stage.history["gift"][0])
+            recorded.append((row["count"], options))
+
+        self.fly.gift.side_effect = capture
+        with patch("mate_dy_view.monotonic", return_value=120):
+            for i, count in enumerate((20, 21, 21, 28)):
+                stream.accept(dict(event=dict(
+                    type="gift", id=str(i + 1), user=dict(id="8", nickname="甲"),
+                    gift=dict(id="11", name="小礼物", count=count, diamondCount=1,
+                              groupId="23", completed=False))))
+        stage._drain()
+        self.assertIsNone(stage.board)
+        self.assertEqual(stage.gifts, 28)
+        self.assertEqual(len(stage.history["gift"]), 1)
+        self.assertFalse(stage.requests._current)
+        self.assertEqual(recorded, [(total, dict(added=delta, threshold=20, generation=4))
+                                    for total, delta in [(20, 20), (21, 1), (28, 7)]])
+        self.fly.flush.assert_called_once_with(stage._art)
+        self.assertEqual(self.fly.connect.call_args, call(True))
+
+    def test_name_only_icon_is_prepared_for_fly_before_board_opens(self):
+        self.stage._art = Mock()
+        url = "https://p3.douyinpic.com/heart.png"
+        with patch("mate_feed._gift_icons", return_value={"小心心": url}):
+            self.stage._receive(dict(kind="gift", viewer="8", name="甲", text="小心心", count=1,
+                                     source="dy-bot", snapshot=False))
+        self.stage._art.prefetch.assert_called_once_with([url], priority=True)
+        gift = self.fly.gift.call_args.args[0]
+        self.assertEqual(gift["gift_image"], url)
+        self.assertNotIn("unit_price", gift)
+
+    def test_only_new_room_refreshes_name_only_icon_before_opening_board(self):
+        from mate_feed import reset_gift_icons
+        self.addCleanup(reset_gift_icons)
+        self.stage._art = Mock()
+        stream = HostMessages("", self.stage._inbox.put, self.stage._inbox.put, update_images=True)
+        url = "https://p3.douyinpic.com/gift-a.png"
+        rows = [dict(name="礼物甲", icon_url=url)]
+
+        def send(room, mid):
+            stream.accept(dict(status="room", room=room))
+            stream.accept(dict(status="connected"))
+            stream.accept(dict(event=dict(type="gift", id=mid, user=dict(id="8", nickname="甲"),
+                                         gift=dict(name="礼物甲", count=1))))
+            self.stage._drain()
+            return self.stage.history["gift"][0].get("gift_image")
+
+        with patch("mate_gifts.catalog_rows", return_value=rows) as read:
+            self.assertEqual(send("123", "1"), url)
+            rows.append(dict(name="礼物甲", icon_url="https://p3.douyinpic.com/gift-b.png"))
+            stream.accept(dict(status="disconnected"))
+            self.assertEqual(send("123", "2"), url)
+            read.assert_called_once_with()
+            self.assertIsNone(send("456", "3"))
+            self.assertEqual(read.call_count, 2)
+
+    def test_queued_gift_keeps_receipt_threshold_and_switch_version(self):
+        def listen(room, emit, status, **kwargs):
+            status("connected")
+            emit(dict(kind="gift", name="甲", viewer="8", text="礼物", count=11, gift_id="2",
+                      source="dy-bot", unit_price=2, snapshot=False))
+
+        stage = self.stage
+        stage.protection.configure(False, [], fly_threshold=14)
+        with patch("mate_dy_view.listen", side_effect=listen):
+            _collect(stage._inbox, SimpleQueue(), threading.Event(), stage.protection, self.fly)
+        stage.protection.configure(False, [], fly_threshold=111)
+        self.fly.generation += 2
+        for _ in range(2):
+            stage._receive(stage._inbox.get_nowait())
+        row, = stage.history["gift"]
+        self.fly.gift.assert_called_once_with(row, added=11, threshold=14, generation=4)
+        self.assertNotIn("_fly_generation", row)
+        self.assertNotIn("_request_rules", row)
+        self.assertEqual(stage.requests._current["8"]["amount"], 22)
+        self.assertEqual(stage.gifts, 11)
+        stage._drain()
+        self.assertEqual(self.fly.connect.call_args, call(False))
+
+    def test_page_transitions_disconnect_fly_not_board_hide_or_reopen(self):
+        stage = self.stage
+        stage._receive("connected")
+        stage.board = Mock(closed=False)
+        stage._receive("close_board")
+        self.fly.connect.assert_called_once_with(True)
+        for state in ("disconnected", "ready", "connected", "reset", "room", "connected", "profile"):
+            stage._receive(state)
+            self.assertEqual(self.fly.connect.call_args, call(state == "connected"))
+        stage._receive("connected")
+        stage._worker, stage._stop = Mock(), threading.Event()
+        stage._inbox.put("connected")
+        stage._inbox.put(dict(kind="gift", viewer="8", name="甲", text="礼物", count=1,
+                              source="dy-bot", unit_price=23, snapshot=False))
+        self.fly.reset_mock()
+        stage.action("stop")
+        self.assertTrue(stage._stop.is_set())
+        self.assertEqual(self.fly.connect.call_args, call(False))
+        self.assertNotIn(call(True), self.fly.connect.call_args_list)
+        self.fly.gift.assert_not_called()
+        self.fly.flush.assert_not_called()
 
 
 class ProtectionFlow(unittest.TestCase):

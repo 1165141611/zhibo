@@ -66,7 +66,7 @@ class GreenStyleWindowTests(unittest.TestCase):
     def test_tabs_and_single_percent_steps(self):
         self.open_window(visible=False)
         self.assertEqual(self.book.index("current"), 0)
-        tabs = ["礼物菜单", "滚动歌单", "歌词", "点歌榜"]
+        tabs = ["礼物菜单", "滚动歌单", "歌词", "点歌榜", "送礼飘屏"]
         self.assertEqual([self.book.tab(p, "text") for p in self.pages], tabs)
         for index, title in enumerate(tabs):
             self.buttons[title].invoke()
@@ -80,6 +80,35 @@ class GreenStyleWindowTests(unittest.TestCase):
         self.scale._finish()
         self.send.assert_called_once_with("vote_scale 1.010")
         self.save.assert_called_once_with()
+
+    def test_fly_simulation_works_without_room_or_switch_and_never_touches_playback(self):
+        self.open_window(visible=False)
+        self.buttons["送礼飘屏"].invoke()
+        self.root.update()
+        server.STATE["player_visible"] = False
+        before = deepcopy(server.STATE)
+        self.buttons["连击"].invoke()
+        self.buttons["停止预览"].invoke()
+        self.assertEqual(self.send.call_args_list, [call("show"), call("gift_fly demo combo"),
+                                                   call("gift_fly demo stop")])
+        self.assertEqual(server.STATE, before)
+        self.save.assert_not_called()
+        server.STATE["player_visible"] = True
+        self.send.reset_mock()
+        for label in ("普通", "百币", "千币", "双条"):
+            self.buttons[label].invoke()
+        self.assertEqual(self.send.call_args_list, [call("gift_fly demo " + mode)
+                                                   for mode in ("normal", "shine", "grand", "pair")])
+        self.send.reset_mock()
+        sliders = list(descendants(self.pages[4], Slider))
+        for slider, value in zip(sliders, [85, 6.2, 120, 3.5], strict=True):
+            slider._change(value)
+            slider._finish()
+        self.assertEqual(self.send.call_args_list, [call("fly_scale 0.850"), call("fly_duration 6.200"),
+                                                   call("fly_intensity 1.200"), call("fly_outline 3.500")])
+        with patch("tkinter.colorchooser.askcolor", return_value=(None, "#aabbcc")):
+            self.buttons["#FFF5E3"].invoke()
+        self.send.assert_called_with("fly_name_color #aabbcc")
 
     def test_text_limits_commit_on_return_and_focus_out_and_clear_one_line(self):
         self.open_window()

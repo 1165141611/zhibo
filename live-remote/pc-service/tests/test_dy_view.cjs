@@ -268,6 +268,20 @@ test('只传礼物的明确单价，不取粉丝票、数量或用户累计消�
   assert.deepEqual(events.map(e => e.gift.count), [3,3,3,3]);
 });
 
+test('点亮粉丝团的三个 ID 分别保留，只有编号也能显示名称，不按同名推价', async () => {
+  const sent = (id, detail) => message('WebcastGiftMessage', [
+    ...integer(2, id), ...bytes(7, user(1n)), ...(detail ? bytes(12, detail) : []),
+  ]);
+  const events = await displayEvents(
+    sent(6937), sent(6938, bytes(16, ' 礼物 ')), sent(0, integer(5, 6939)),
+    sent(6937, bytes(16, '别的礼物')), sent(6937, integer(5, 6939)), sent(2n ** 60n + 1n));
+  assert.deepEqual(events.map(e => [e.gift.id, e.gift.name]), [
+    ['6937', '点亮粉丝团'], ['6938', '点亮粉丝团'], ['6939', '点亮粉丝团'],
+    ['6937', '别的礼物'], ['', '礼物'], ['1152921504606846977', '礼物'],
+  ]);
+  assert.ok(events.every(e => e.gift.count === 1 && !('diamondCount' in e.gift)));
+});
+
 test('分组标识按 64 位字符串保留，不能把组号当成礼物数量', async () => {
   const id = 2n ** 60n + 1n;
   const [first, second, third] = await displayEvents(...[id, id + 1n, 0n].map(group =>

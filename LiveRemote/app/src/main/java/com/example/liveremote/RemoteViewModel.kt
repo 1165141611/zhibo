@@ -17,6 +17,8 @@ import com.example.liveremote.ir.IrBlaster
 import com.example.liveremote.local.LocalLibrary
 import com.example.liveremote.model.AppState
 import com.example.liveremote.model.Mode
+import com.example.liveremote.model.PendingRemoval
+import com.example.liveremote.model.PendingSongs
 import com.example.liveremote.model.Song
 import com.example.liveremote.model.SongLyrics
 import com.example.liveremote.model.VoteAction
@@ -66,6 +68,8 @@ class RemoteViewModel(app: Application) : AndroidViewModel(app) {
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val lyrics: StateFlow<SongLyrics?> = _backend.flatMapLatest { it?.lyrics ?: flowOf(null) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    val pending = _backend.flatMapLatest { (it as? RemoteBackend)?.pending ?: flowOf(PendingSongs()) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, PendingSongs())
 
     private val _toast = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val toast = merge(_toast, _backend.flatMapLatest { it?.toast ?: emptyFlow() })
@@ -267,6 +271,8 @@ class RemoteViewModel(app: Application) : AndroidViewModel(app) {
     fun toggleSetlist() { remote?.toggleSetlist() }
     fun toggleGifts() { remote?.toggleGifts() }
     fun controlSongVote(action: VoteAction, token: String) { remote?.controlSongVote(action, token) }
+    fun setGiftFly(enabled: Boolean, token: String) { remote?.setGiftFly(enabled, token) }
+    fun removePending(choice: PendingRemoval) { remote?.removePending(choice) }
 
     override fun onCleared() {
         focusLinker.disable()

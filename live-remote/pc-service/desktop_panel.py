@@ -108,6 +108,7 @@ class _WordEditor(tk.Toplevel):
     """独立编辑草稿，面板自动收成球时仍可保存或取消。"""
 
     def __init__(self, parent, protection, save):
+        from mate_requests import DEFAULT_FLY_THRESHOLD
         from song_vote import DEFAULT_EXCLUSIONS, DEFAULT_GIFT_THRESHOLD
 
         super().__init__(parent)
@@ -144,6 +145,10 @@ class _WordEditor(tk.Toplevel):
         self.threshold = self._threshold_row(
             "送礼点歌", "music", protection.gift_threshold,
             f"默认 {DEFAULT_GIFT_THRESHOLD} 抖币。礼物即使隐藏，达标后仍可触发点歌提醒。")
+        tk.Frame(self.gift_page, height=ui.px(self, 1), bg=ui.LINE).pack(fill="x", pady=gap)
+        self.fly_threshold = self._threshold_row(
+            "送礼飘屏", "wave", protection.fly_threshold,
+            f"默认 {DEFAULT_FLY_THRESHOLD} 抖币，填 0 全部飘屏。可在「绿幕样式」里模拟送礼。")
         self.bind("<Escape>", lambda event: self.destroy())
         # 点击页签后焦点留在 Notebook，仍要响应窗口内的保存快捷键。
         self.bind("<Control-Return>", self._commit)
@@ -212,7 +217,8 @@ class _WordEditor(tk.Toplevel):
 
         thresholds = {}
         for key, title, entry in (("gift_display_threshold", "收到礼物", self.display_threshold),
-                                  ("gift_threshold", "送礼点歌", self.threshold)):
+                                  ("gift_threshold", "送礼点歌", self.threshold),
+                                  ("fly_threshold", "送礼飘屏", self.fly_threshold)):
             value = entry.get().strip()
             if not value.isdecimal() or len(value) > len(str(MAX_GIFT_THRESHOLD)) or int(value) > MAX_GIFT_THRESHOLD:
                 self.tabs.select(self.gift_page)
@@ -230,7 +236,7 @@ class _WordEditor(tk.Toplevel):
 
 class DesktopPanelView(tk.Frame):
     def __init__(self, parent, *, url, invoke, on_toggle_pin, scale=1.0, can_activate=None,
-                 pinned_windows=None, protection=None, save_protection=None, votes=None):
+                 pinned_windows=None, protection=None, save_protection=None, votes=None, fly=None, pending=None):
         from mate_review import ReviewLog
         from mate_stage import SingingProtection, StageControl
 
@@ -242,6 +248,8 @@ class DesktopPanelView(tk.Frame):
         self.pinned_windows = pinned_windows
         self._protection = protection or SingingProtection()
         self._save_protection = save_protection
+        self._fly = fly
+        self._stage_connected = False
         self._word_editor = None
         self._scale = scale
         self._root()._desktop_scale = scale
@@ -266,7 +274,7 @@ class DesktopPanelView(tk.Frame):
         self._page_controls = {
             "live": (self._midi, *self._scenes.values(), *self._windows.values()),
             "manage": (*(button for button, _ in self._managed), self._copy, self._refresh_ip),
-            "stage": (*self._stage_buttons.values(), self._protection_switch, self._edit_words),
+            "stage": (*self._stage_buttons.values(), self._protection_switch, self._fly_switch, self._edit_words),
         }
         for name, controls in self._page_controls.items():
             for control in controls:
@@ -276,7 +284,8 @@ class DesktopPanelView(tk.Frame):
         self.update_chrome(False)
         self._last_state = None
         self.render({})
-        self._stage = StageControl(self, self._render_stage, self._protection, votes, review_factory=ReviewLog)
+        self._stage = StageControl(self, self._render_stage, self._protection, votes, review_factory=ReviewLog,
+                                   fly=fly, pending=pending)
         self._render_stage({})
 
     def _px(self, n):
@@ -345,20 +354,22 @@ class DesktopPanelView(tk.Frame):
         self._stage_status = self._label(web, "", 122, 6, 143, 21, anchor="e")
         self._stage_hint = self._label(web, "", 11, 29, 254, 21, size=12)
         board = self._card(page, "直播互动", 107, 105, "wave")
-        self._label(board, "演唱时隐藏人数和指定评论", 113, 6, 152, 21, anchor="e")
+        self._interaction_hint = self._label(board, "", 113, 6, 152, 21, anchor="e")
         self._protection_switch = _Switch(board, "演唱保护", partial(self._stage_action, "protect"))
-        self._place(self._protection_switch, 6, 29, 120, 27)
+        self._place(self._protection_switch, 6, 29, 125, 27)
         self._protection_switch.present(self._protection.enabled)
-        self._edit_words = self._button(board, "", partial(self._stage_action, "words"),
-                                        148, 29, 118, 27, icon="settings")
-        self._edit_words.present("互动设置", tone="action")
+        self._fly_switch = _Switch(board, "送礼飘屏", partial(self._stage_action, "fly"))
+        self._place(self._fly_switch, 145, 29, 125, 27)
         self._stage_buttons = {
             "open": self._button(web, "", partial(self._stage_action, "open"), 10, 58, 108, 32),
             "refresh": self._button(web, "", partial(self._stage_action, "refresh"),
                                     124, 58, 60, 32, icon="refresh"),
             "stop": self._button(web, "", partial(self._stage_action, "stop"), 190, 58, 76, 32),
-            "board": self._button(board, "", partial(self._stage_action, "board"), 10, 63, 256, 32),
+            "board": self._button(board, "", partial(self._stage_action, "board"), 10, 63, 148, 32),
         }
+        self._edit_words = self._button(board, "", partial(self._stage_action, "words"),
+                                        164, 63, 102, 32, icon="settings")
+        self._edit_words.present("互动设置", tone="action")
         return page
 
     def _stage_action(self, action):
@@ -366,6 +377,10 @@ class DesktopPanelView(tk.Frame):
             return
         if action == "protect":
             self._update_protection(not self._protection.enabled, self._protection.words)
+        elif action == "fly":
+            if self._fly is not None:
+                self._fly.set_enabled(not self._fly.enabled)
+                self.sync_gift_fly()
         elif action == "words":
             if self._word_editor is None or not self._word_editor.winfo_exists():
                 self._word_editor = _WordEditor(self, self._protection, self._update_protection)
@@ -376,10 +391,24 @@ class DesktopPanelView(tk.Frame):
         else:
             self._stage.action(action)
 
-    def _update_protection(self, enabled, words, *, exclusions=None, gift_threshold=None, gift_display_threshold=None):
+    def sync_gift_fly(self):
+        """手机或电脑改开关后只更新控件，不能回发指令。允许连网页前预先打开。"""
+        enabled = self._fly is not None and self._fly.enabled
+        self._fly_switch.present(enabled, enabled=self._fly is not None)
+        if not enabled:
+            _text(self._interaction_hint, "演唱时隐藏人数和指定评论", ui.MUTED)
+        elif not self._stage_connected:
+            _text(self._interaction_hint, "飘屏等待抖音网页连接", ui.WARN)
+        else:
+            limit = self._protection.fly_threshold
+            _text(self._interaction_hint, f"超过 {limit} 抖币飘屏" if limit else "全部礼物飘屏", ui.ACCENT)
+
+    def _update_protection(self, enabled, words, *, exclusions=None, gift_threshold=None,
+                           gift_display_threshold=None, fly_threshold=None):
         self._protection.configure(enabled, words, exclusions=exclusions, gift_threshold=gift_threshold,
-                                   gift_display_threshold=gift_display_threshold)
+                                   gift_display_threshold=gift_display_threshold, fly_threshold=fly_threshold)
         self._protection_switch.present(self._protection.enabled)
+        self.sync_gift_fly()
         self._stage.refresh_board()
         if self._save_protection:
             self._save_protection(self._protection.settings())
@@ -387,6 +416,8 @@ class DesktopPanelView(tk.Frame):
     def _render_stage(self, state):
         """场控独立于音频和曲库服务，切页或刷新主面板不重置网页状态。"""
         phase = state.get("phase", "idle")
+        self._stage_connected = phase == "connected"
+        self.sync_gift_fly()
         status, color = _STAGE_STATUS[phase]
         _text(self._stage_status, "● " + status, color)
         _text(self._stage_hint, state.get("hint") or "开播后刷新个人主页，点头像进直播间")
@@ -465,7 +496,7 @@ class DesktopPanelView(tk.Frame):
             if button._icon_spec:
                 button.configure(image=ui.icon(self, *button._icon_spec))
             button.apply_style()
-        for switch in (*self._windows.values(), self._protection_switch):
+        for switch in (*self._windows.values(), self._protection_switch, self._fly_switch):
             switch.configure(style=self._switch_style(False))
         self._pin.configure(style=self._switch_style(True))
         for page in self._pages.values():

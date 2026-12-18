@@ -12,4 +12,4 @@
 | 安卓电脑直播或手机直播模式 | [安卓说明](LiveRemote/README.md) · [界面规范](LiveRemote/UI_SPEC.md) |
 | 直播异常 | [按现象排查](.claude/skills/troubleshoot-live/SKILL.md) |
 
-场控从 `live-remote/pc-service/mate_stage.py` 的 `StageControl` 追踪。直播间互动留在本机，不进入手机遥控的 `/ws`。用合成消息验证解析、合并、计数和绘图，避免在直播中为测试重启服务、切换音轨或要求观众送礼。
+场控从 `live-remote/pc-service/mate_stage.py` 的 `StageControl` 追踪。评论原文、收礼明细和在线人数留在电脑，不进入手机遥控的 `/ws`。安卓「待唱」通过版本通知按需拉取[待唱摘要](live-remote/pc-service/dy_view/README.md#待唱顺序与手机同步)。用合成消息验证解析、合并、计数和绘图，避免在直播中为测试重启服务、切换音轨或要求观众送礼。

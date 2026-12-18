@@ -1,5 +1,6 @@
 """单屏看板的表情、灯牌和礼物图。只取公开图片，不使用浏览器登录信息。"""
 
+from base64 import b64encode
 from collections import OrderedDict
 from functools import lru_cache
 from hashlib import blake2s
@@ -93,6 +94,11 @@ class _Thumbnails:
         self._lock = threading.Lock()
         self._files = None
 
+    def evicted(self, key):
+        # 后台首次写盘才建立文件索引。Tk 仅读已发布的索引，不访问磁盘或等待写锁。
+        files = self._files
+        return files is not None and self.directory / (key + ".png") not in files
+
     def load(self, key):
         if self.directory is None:
             return None
@@ -137,6 +143,7 @@ class _Thumbnails:
             while len(self._files) > _MAX_IMAGES:
                 old, _ = self._files.popitem(last=False)
                 old.unlink(missing_ok=True)
+            return True
 
 
 def _download(url, pool=None):
@@ -226,11 +233,14 @@ def _worker(jobs, results, store):
                 except Exception:
                     # 图片插件对损坏文件抛出的异常不统一。仍需交付失败结果，才能结束轮询。
                     image = None
-                if disk and image is not None and not jobs.closed:
+                if image is not None and not jobs.closed:
+                    persisted = False
                     try:
-                        store.save(key, image)
+                        persisted = disk and store.save(key, image)
                     except (OSError, ValueError):
                         pass  # 只读目录等情况下仍可使用内存中的图标
+                    if not persisted:
+                        image.info["_memory_only"] = True
             if not jobs.closed:
                 results.put((key, url, image))
     finally:
@@ -269,6 +279,7 @@ class ArtCache:
         self.on_ready = on_ready
         self.ready_urls = frozenset()
         self._sources = OrderedDict()
+        self._fly_inline = OrderedDict()
         self._photos = OrderedDict()
         self._keys = OrderedDict()
         self._palette = OrderedDict()
@@ -277,6 +288,7 @@ class ArtCache:
         self._failed = OrderedDict()
         self._superseded = OrderedDict()
         self._jobs = _Jobs()
+        self._store = _Thumbnails(_CACHE_DIR)
         self._results = SimpleQueue()
         self._pending = {}
         self._wanted = {}
@@ -293,6 +305,26 @@ class ArtCache:
 
     def is_pending(self, url):
         return self._key(url) in self._pending
+
+    def fly_icon(self, url):
+        """只取现有预热任务的结果。None 等待、空串失败、正常时直接传本机缓存键。"""
+        key = self._key(url)
+        if key in self._pending:
+            return None
+        source = self._sources.get(key)
+        if source is None:
+            return ""
+        if not source.info.get("_memory_only") and not self._store.evicted(key):
+            return key
+        # 无法落盘或已被磁盘缓存淘汰时走本地管道。只传缩略图，不传原始链接。
+        if key not in self._fly_inline:
+            clean = source.copy()
+            clean.info.clear()
+            clean.thumbnail((64, 64), Image.Resampling.LANCZOS)
+            data = BytesIO()
+            clean.save(data, "PNG", compress_level=1)
+            _keep(self._fly_inline, key, "png:" + b64encode(data.getbuffer()).decode("ascii"), 16)
+        return self._fly_inline[key]
 
     def prefetch(self, urls, *, priority=False):
         if self._jobs.closed:
@@ -373,10 +405,9 @@ class ArtCache:
             self._pending.pop(removed)
         self._pending[key] = url
         if not self._running:
-            store = _Thumbnails(_CACHE_DIR)
             for i in range(_WORKERS):
                 threading.Thread(target=_worker, daemon=True, name=f"board-image-{i}",
-                                 args=(self._jobs, self._results, store)).start()
+                                 args=(self._jobs, self._results, self._store)).start()
             self._running = True
         if self._timer is None:
             self._timer = self.root.after(20, self._poll)
@@ -401,6 +432,7 @@ class ArtCache:
                 _keep(self._failed, key, (url, perf_counter() + _RETRY_AFTER), _MAX_IMAGES)
             else:
                 self._failed.pop(key, None)
+                self._fly_inline.pop(key, None)
                 _keep(self._sources, key, image, _MAX_IMAGES)
                 if key in self._palette:
                     self._schedule_photo(key)
@@ -456,5 +488,6 @@ class ArtCache:
         self._superseded.clear()
         self._results = SimpleQueue()
         self._sources.clear()
+        self._fly_inline.clear()
         self._photos.clear()
         self.on_ready = self.root = None

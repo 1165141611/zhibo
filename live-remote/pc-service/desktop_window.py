@@ -405,7 +405,7 @@ class DesktopPanelWindow:
     """常驻 Tk 窗口，所有操作由现有 UI 线程执行。"""
 
     def __init__(self, master, *, url, invoke, read_state, preferences, save_preferences,
-                 on_visibility, is_playing=None, votes=None):
+                 on_visibility, is_playing=None, votes=None, fly=None, pending=None):
         from desktop_dpi import desktop_dpi_scale
         from desktop_panel import DesktopPanelView
         from mate_stage import SingingProtection
@@ -464,7 +464,7 @@ class DesktopPanelWindow:
         self._invoke = invoke
         self._view = DesktopPanelView(self._window, url=url, invoke=self._dispatch,
                                       on_toggle_pin=self._toggle_pin, scale=self._scale,
-                                      protection=protection, votes=votes,
+                                      protection=protection, votes=votes, fly=fly, pending=pending,
                                       save_protection=lambda data: self._persist(singing_protection=data),
                                       can_activate=self._accept_input, pinned_windows=self._pinned_windows)
         self._window.configure(background=self._view.cget("background"))
@@ -500,6 +500,9 @@ class DesktopPanelWindow:
 
     def close_stage(self):
         self._view.close_stage()
+
+    def sync_gift_fly(self):
+        self._view.sync_gift_fly()
 
     def show(self, *, activate=True):
         if self._visible:

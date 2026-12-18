@@ -393,6 +393,7 @@ class Monitor:
                 control = True
         if self._refresh.due(changes, force=control):
             self.draw()
+            self._refresh.drawn()
         delay = 16 if self.dy else 180
         self._later(delay if self.queue.empty() else 5, self.poll)
 

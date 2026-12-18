@@ -161,6 +161,50 @@ class CacheTests(unittest.TestCase):
         results.put(results.get(timeout=2))
         self.root.after.call_args.args[1]()
 
+    def test_fly_sends_memory_copy_when_disk_evicted_a_frequently_used_icon(self):
+        first, second, last = [STICKER.replace("abcd1234", f"abcd{i}") for i in range(3)]
+        key = art.asset_key(first)
+        with patch.object(art, "_MAX_IMAGES", 2), patch("mate_art._download",
+                side_effect=lambda *_: Image.new("RGBA", (96, 96), "#5533ff")) as fetch:
+            for url in (first, second):
+                self.cache.prefetch([url], priority=True)
+                self.deliver()
+            self.assertEqual(self.cache.fly_icon(first), key)
+            # 看板反复用到第一张，内存中它最常用，但磁盘按写入时间淘汰。
+            self.cache._sources.move_to_end(key)
+            self.cache.prefetch([last], priority=True)
+            self.deliver()
+            self.assertFalse((self.folder / (key + ".png")).exists())
+            self.assertIn(key, self.cache._sources)
+            with patch.object(Path, "stat", side_effect=AssertionError("unexpected stat")), \
+                    patch.object(Path, "open", side_effect=AssertionError("unexpected disk read")):
+                result = self.cache.fly_icon(first)
+                self.assertTrue(result.startswith("png:"))
+                self.assertEqual(self.cache.fly_icon(first), result)
+                self.assertEqual(self.cache.fly_icon(last), art.asset_key(last))
+            self.assertEqual(fetch.call_count, 3)
+
+    def test_fly_uses_ready_static_key_or_compact_in_memory_thumbnail(self):
+        from base64 import b64decode
+        for url in (STICKER, URL):
+            icon = Image.new("RGBA", (112, 112), "#5533ff")
+            with patch("mate_art._download", return_value=icon) as fetch:
+                self.cache.prefetch([url], priority=True)
+                self.assertIsNone(self.cache.fly_icon(url))
+                self.deliver()
+                result = self.cache.fly_icon(url)
+                self.assertEqual(self.cache.fly_icon(url), result)
+                fetch.assert_called_once()
+            if url == STICKER:
+                self.assertEqual(result, art.asset_key(url))
+                self.assertTrue((self.folder / (result + ".png")).is_file())
+            else:
+                self.assertTrue(result.startswith("png:"))
+                with Image.open(BytesIO(b64decode(result[4:]))) as thumb:
+                    self.assertEqual(thumb.size, (64, 64))
+                    self.assertEqual(thumb.getpixel((0, 0)), (85, 51, 255, 255))
+                self.assertFalse((self.folder / (art.asset_key(url) + ".png")).exists())
+
     @patch("mate_art.ImageTk.PhotoImage")
     def test_shared_download_resizing_and_ui_thread(self, photo):
         ui_thread = threading.get_ident()

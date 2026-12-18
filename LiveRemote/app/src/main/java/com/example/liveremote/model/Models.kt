@@ -30,6 +30,7 @@ data class AppState(
     // —— 队列 ——
     val queue: List<Song> = emptyList(),
     val songVote: SongVote? = null,  // 旧版电脑服务和手机直播模式没有评论点歌榜
+    val giftFly: GiftFly? = null,    // 绿幕送礼动画的开关，和静态礼物菜单各自独立
     // —— 声卡场景 ——
     val scene: Int = 0,            // 1..5(1聊天/2湿唱/3干唱/4喇叭/5闭麦),0=未知
     val studioMode: String = "midi",

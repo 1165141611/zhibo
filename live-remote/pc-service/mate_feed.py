@@ -9,7 +9,7 @@ from tkinter import font as tkfont
 from urllib.parse import urlsplit
 
 import desktop_theme as ui
-from mate_art import ArtCache, image_url
+from mate_art import ArtCache, asset_key, image_url
 from mate_events import gift_visible
 
 _COMMENT_NAME = "#78E1F4"
@@ -44,12 +44,18 @@ def right_divider(height):
 
 
 def placements(kind, heights, top, floor, offset):
-    """不足一屏时评论贴底，右栏贴顶。溢出后各栏都让最新一条的底边对齐可用区。"""
+    """送礼点歌从最早一份向下排。其他栏从最新一条向上排，礼物不足一屏时贴顶。"""
     total = sum(heights)
     offset = max(0, min(offset, total - (floor - top)))
-    cursor = min(top + total, floor) if kind in ("gift", "request") else floor
-    cursor += offset
     positions = []
+    if kind == "request":
+        cursor = top - offset
+        for height in heights:
+            positions.append(cursor)
+            cursor += height
+        return positions, offset
+    cursor = min(top + total, floor) if kind == "gift" else floor
+    cursor += offset
     for height in heights:
         cursor -= height
         positions.append(cursor)
@@ -58,9 +64,29 @@ def placements(kind, heights, top, floor, offset):
 
 @lru_cache(maxsize=1)
 def _gift_icons():
-    """部分礼物推送只带名称，可用已有的直播伴侣礼物目录补图。"""
+    """只有名称的礼物仅在目录能唯一确定图标时补图。同名的不同档位可能使用不同图标。"""
     from mate_gifts import catalog_rows
-    return {item["name"]: url for item in catalog_rows() if (url := image_url(item.get("icon_url")))}
+    icons = {}
+    for item in catalog_rows():
+        name = item["name"].strip()
+        url = image_url(item.get("icon_url"))
+        if name in icons and asset_key(icons[name]) != asset_key(url):
+            # 一旦发现冲突就保留空值，后面的同名记录也不能覆盖。
+            icons[name] = ""
+        else:
+            icons[name] = url
+    return {name: url for name, url in icons.items() if url}
+
+
+def gift_icon_url(row):
+    if row.get("gift_image") or row.get("gift_id"):
+        return row.get("gift_image")
+    return _gift_icons().get(row["text"].strip())
+
+
+def reset_gift_icons():
+    """和 DyEvents 的 ID 索引一样，纯名称索引在新房间首次需要时重读目录。"""
+    _gift_icons.cache_clear()
 
 
 def _fit(font, text, width):
@@ -161,6 +187,9 @@ class Feed:
     def __init__(self, owner, art=None):
         self.owner = owner
         self._own_art = art is None
+        if self._own_art:
+            # 控制台在进房时已更新目录。独立看板没有 StageControl，由自己处理。
+            reset_gift_icons()
         self.art = ArtCache(owner.root, None) if art is None else art
         self.art.on_ready = self._ready
         self._closed = False
@@ -211,6 +240,7 @@ class Feed:
 
     def reset_room(self):
         """独立看板切房不销毁窗口。丢弃上一房间的短文本和各栏行引用。"""
+        reset_gift_icons()
         for face in self.fonts.values():
             face._widths.clear()
         self.last.clear()
@@ -254,6 +284,8 @@ class Feed:
 
     def scroll(self, kind, delta):
         step = round(85 * self._sizes[kind][2])
+        if kind == "request":
+            step = -step  # 待唱清单从顶部计算偏移，向下滚看后来的点歌。
         self.owner.offset[kind] = max(0, self.owner.offset[kind] + (step if delta > 0 else -step))
         self.owner.draw()
 
@@ -278,23 +310,14 @@ class Feed:
     def identity(self, c, tag, row, y, reserve=0):
         """使用推送的原始徽章顺序。图片缺失或还未载入时显示对应的等级数字。"""
         x, gap = self.pad, self.px(4)
-        end = self.w - self.pad
+        end = self.w - self.pad - reserve
         comment = row["kind"] == "comment"
         gift = row["kind"] == "gift"
         request = row["kind"] == "request"
-        stamp = row.get("time", "")
         if comment:
-            # 实时评论不占用时间栏。为冒号和首个表情留位，续行可用整栏。
+            # 评论为冒号和首个表情留位。其他行按实际内容预留动作或金额的宽度。
             end -= self.font(18, True).measure("：") + self.px(30)
-        elif gift or request:
-            # 礼物和点歌清单的首行都要先为右侧明细留位。
-            end -= reserve
-        elif self.w > self.px(275) and stamp:
-            face = self.font(12)
-            end -= face.measure(stamp)
-            self.text(c, tag, end, y, stamp, face, ui.DIM)
-            end -= self.px(8)
-        if (comment or gift) and row.get("snapshot") and self.w > self.px(275) and end - x >= self.px(75):
+        if not request and row.get("snapshot") and self.w > self.px(275) and end - x >= self.px(75):
             x = self.text(c, tag, x, y, "已有", self.font(12), ui.DIM) + gap
         club = row.get("club") or {}
         badges = row.get("badges") or []
@@ -328,7 +351,7 @@ class Feed:
         if request and admin_photo and end - x < name_space + admin_photo.width() + gap:
             admin_photo = None
         admin_width = (admin_photo.width() if admin_photo else 2 * radius) + gap if admin else 0
-        if (gift or request) and end - x < name_space + admin_width:
+        if not comment and end - x < name_space + admin_width:
             admin = False
             admin_width = 0
         for image in images:
@@ -354,15 +377,12 @@ class Feed:
             name_end = end
         if not request and club.get("name"):
             face = self.font(13, True)
-            if x + face.measure(club["name"]) + self.px(85 if reserve or comment else 55) <= name_end:
+            if x + face.measure(club["name"]) + self.px(85) <= name_end:
                 x = self.text(c, tag, x, y, club["name"], face, "#FF93AC") + self.px(7)
         name = (row.get("name") or "观众").replace("\n", " ").replace("\r", " ")
-        color = ui.WARN if request else "#91C7FF"
-        if comment or gift:
-            color = _COMMENT_NAME if comment else _GIFT_NAME
-        x = self.nickname(c, tag, x, y, name_end, name, color,
-                          self.font(18 if comment else 17, True), limit=5 if request else None)
-        return x, end
+        color = ui.WARN if request else _GIFT_NAME if gift else _COMMENT_NAME
+        return self.nickname(c, tag, x, y, name_end, name, color,
+                             self.font(17 if gift or request else 18, True), limit=5 if request else None)
 
     def nickname(self, c, tag, x, y, end, name, color, face, *, limit=None):
         """先测量昵称的混排宽度，省略号只截断普通文字，不拆开组合表情。"""
@@ -402,8 +422,23 @@ class Feed:
     def body(self, c, tag, row, top):
         face, height = self.font(18, True), self.px(29)
         y, end = top + height // 2, self.w - self.pad
+        if row["kind"] in ("like", "follow"):
+            # 点赞、关注和单行评论等高。先给动作及合并次数留位，长昵称在同一行截短。
+            like = row["kind"] == "like"
+            action = row["text"]
+            if like and row.get("count", 0) > 1:
+                action += f' ×{row["count"]}'
+            gap = self.px(8)
+            for size in (17, 15, 13, 11):
+                action_face = self.font(size, True)
+                reserve = gap + action_face.measure(action)
+                if end - self.pad - reserve >= self.px(43):
+                    break
+            x = self.identity(c, tag, row, y, reserve)
+            self.text(c, tag, x + gap, y, action, action_face, "#FFA2BC" if like else ui.ACCENT)
+            return top + height
         emotes = row.get("emotes", {})
-        x, _ = self.identity(c, tag, row, y)
+        x = self.identity(c, tag, row, y)
         x = self.text(c, tag, x, y, "：", face, _COMMENT_NAME)
         for kind, text in fragments(row["text"], emotes):
             if kind == "break":
@@ -455,6 +490,7 @@ class Feed:
                          left, bottom, left, bottom-r, left, top+r, left, top,
                          smooth=True, fill=_GIFT_BG, outline="", tags=(tag, "feed"))
 
+        title = "送出" + " ".join(row["text"].splitlines())
         count = f'×{row["count"]}'
         unit = row.get("unit_price")
         price = ""
@@ -463,7 +499,8 @@ class Feed:
         width = self.w - 2 * self.pad
         # 一般沿用评论区字号。极窄栏遇到较大的数字时，先缩小礼物文字再省略明细。
         for size, price_size, spacing in ((17, 14, 6), (15, 12, 5), (13, 11, 5)):
-            face, price_face, gap = self.font(size, True), self.font(price_size, True), self.px(spacing)
+            face, price_face = self.font(size, True), self.font(price_size, True)
+            gap = max(3, self.px(4 if len(title) >= 7 else spacing))
             price_width = price_face.measure(price) + gap if price else 0
             room = width - price_width - face.measure(count) - 2 * gap
             minimum = face.measure("送出礼…") + self.px(40)
@@ -473,18 +510,17 @@ class Feed:
             room += price_width
             price = ""
 
-        url = row.get("gift_image")
-        if not url and not row.get("gift_id"):
-            url = _gift_icons().get(row["text"])
+        url = gift_icon_url(row)
         icon = self._image(url, self.px(26), self.px(34)) if url else None
         if icon and room - icon.width() - gap >= minimum:
             room -= icon.width() + gap
         else:
             icon = None
 
-        title = "送出" + " ".join(row["text"].splitlines())
-        title_width = min(face.measure(title), max(face.measure("送出礼…"), room * 2 // 5))
-        x, _ = self.identity(c, tag, row, y, width - room + title_width)
+        # 给「送出」及前五个字优先留位。先缩短昵称，极窄栏仍保留昵称和数量。
+        desired = min(face.measure(title[:7]), room - self.px(40))
+        title_width = min(face.measure(title), max(face.measure("送出礼…"), room * 2 // 5, desired))
+        x = self.identity(c, tag, row, y, width - room + title_width)
         available = self.pad + room - x
         if face.measure(title) > available:
             title = title[:_fit(face, title, available - face.measure("…"))] + "…"
@@ -527,32 +563,18 @@ class Feed:
     def row(self, c, tag, row, bottom):
         # 常见的单行评论和整屏礼物可直接画在最终位置。折行、贴顶及动画仍由实测位置修正。
         kind = row["kind"]
-        if kind == "comment":
+        if kind in ("comment", "like", "follow"):
             gap = self.px(4)
             origin = bottom - self.px(29) - 2 * gap
             return origin, self.body(c, tag, row, origin + gap) + gap - origin
         if kind == "gift":
             origin = bottom - self.px(39)
             return origin, self.gift(c, tag, row, origin)
-        y = self.px(10)
-        center = y + self.px(12)
+        # 只有独立的送礼点歌清单使用分隔线和多行布局。
         c.create_line(self.pad, 0, self.w - self.pad, 0, fill=ui.LINE, tags=(tag, "feed"))
-        if kind == "request":
-            return 0, self.request(c, tag, row, center)
-        x, end = self.identity(c, tag, row, center)
-        # 点赞和关注在昵称后放不下时整段换行，保留右侧时间。
-        text = row["text"]
-        if kind == "like" and row.get("count", 0) > 1:
-            text += f' ×{row["count"]}'
-        face = self.font(16, True)
-        x += self.px(9)
-        if x + face.measure(text) > end:
-            x, center = self.pad, center + self.px(25)
-        color = "#FFA2BC" if kind == "like" else ui.ACCENT
-        c.create_text(x, center, text=text, font=face, fill=color, anchor="w", tags=(tag, "feed"))
-        return 0, center + self.px(22)
+        return 0, self.request(c, tag, row, self.px(10) + self.px(12))
 
-    def heading(self, c, kind, top, online):
+    def heading(self, c, kind, top, detail):
         gift = kind == "gift"
         connected = kind in self.owner.ready
         c.create_rectangle(0, 0, self.w, top, fill=ui.BG, outline="", tags="heading")
@@ -573,11 +595,20 @@ class Feed:
             face = self.font(19, True)
             c.create_text(title_x, y, text=title, font=face,
                           fill=ui.TEXT, anchor="w", tags="heading")
+            end = self.w - self.pad
+            start = title_x + face.measure(title) + self.px(8)
+            if kind == "request":
+                count_face = self.font(14)
+                if count_face.measure(detail) + self.px(22) > end - start:
+                    count_face = self.font(11)
+                c.create_text(end, y, text=detail, font=count_face, fill=ui.MUTED,
+                              anchor="e", tags="heading")
+                end -= count_face.measure(detail) + self.px(12)
             if self.owner.offset[kind] or kind in self._reading:
-                action = "回到底部 ↓"
-                if title_x + face.measure(title) + self.px(8) + self.font(13).measure(action) > self.w - self.pad:
-                    action = "↓"
-                c.create_text(self.w - self.pad, y, text=action, font=self.font(13),
+                action = "回到顶部 ↑" if kind == "request" else "回到底部 ↓"
+                if start + self.font(13).measure(action) > end:
+                    action = action[-1]
+                c.create_text(end, y, text=action, font=self.font(13),
                               fill=ui.ACCENT, anchor="e", tags=("heading", "latest"))
             c.create_line(self.pad, top - 1, self.w - self.pad, top - 1, fill=ui.LINE, tags="heading")
             return
@@ -596,13 +627,13 @@ class Feed:
             btn = self.font(13)
             c.create_text(end, y, text=label, font=btn, fill=ui.MUTED, anchor="e", tags=("heading", "exit"))
             end -= btn.measure(label) + self.px(8)
-        elif online:
+        elif detail:
             count_face = self.font(15, True)
-            if count_face.measure(online) > end - sx:
+            if count_face.measure(detail) > end - sx:
                 count_face = self.font(12)
-            c.create_text(end, y, text=online, font=count_face, fill=ui.ACCENT,
+            c.create_text(end, y, text=detail, font=count_face, fill=ui.ACCENT,
                           anchor="e", tags="heading")
-            end -= count_face.measure(online) + self.px(8)
+            end -= count_face.measure(detail) + self.px(8)
         if sx + status_width >= end:
             # 窄栏把状态放到标题下方，给人数或退出按钮留位，仍可点击回到底部。
             y = self.px(16)
@@ -754,7 +785,8 @@ class Feed:
                 anchor = None
         prev, prev_y = self.last.get(kind, (None, 0))
         old_shift = self._shift[kind]
-        arrival = bool(events and prev is not None and prev is not events[0])
+        # 送礼点歌始终按达标顺序排列，移除或插入队首时直接补位，不播新消息滑入动画。
+        arrival = bool(kind != "request" and events and prev is not None and prev is not events[0])
         slide = False
         if arrival:
             now = monotonic()
@@ -773,8 +805,7 @@ class Feed:
             # 后续可能补表情或合并礼物，缓存键只取影响绘制的值。
             if kind == "request":
                 self.fit_songs(event)
-            stamp = event.get("snapshot") if event["kind"] in ("comment", "gift", "request") else event.get("time")
-            key = (event["kind"], event.get("name"), event["text"], event.get("count"), stamp,
+            key = (event["kind"], event.get("name"), event["text"], event.get("count"), event.get("snapshot"),
                    tuple(event.get("emotes", {}).items()), tuple(event.get("badges", ())),
                    tuple((event.get("club") or {}).items()), event.get("pay_level"),
                    event.get("pay_icon"), event.get("gift_image"), event.get("unit_price"),
@@ -793,7 +824,7 @@ class Feed:
                 row = _Row(event, key, f"row{slot}")
                 slot += 1
             rows[ident] = row
-            # 翻看旧消息时，仅保留下方不可见行的高度，回到可视区才重新创建图元。
+            # 翻页时只保留已滚出视野的行高，回到可视区才重新创建图元。
             if row.index is None and (not row.height or total + row.height > wanted):
                 self._painting = row
                 origin, row.height = self.row(c, row.tag, event, floor + wanted - total)
@@ -823,8 +854,9 @@ class Feed:
                     self._reading[kind] = (row.event, below, next(reversed(rows.values())).event)
                     break
         if offset < wanted or reading:
-            # 到达历史开头或下方有行被临时隐藏时，补回滚动距离缩短后进入屏幕的行。
-            if any(r.index is None and y < floor for r, y in zip(rows.values(), positions)):
+            # 清单缩短或行被临时隐藏时，补回滚动距离缩短后进入屏幕的行。
+            if any(r.index is None and y < floor and (kind != "request" or y + r.height > top)
+                   for r, y in zip(rows.values(), positions)):
                 return self._column(c, kind, top, floor)
 
         browsing = bool(offset) or kind in self._reading
@@ -835,7 +867,7 @@ class Feed:
             if slide and len(positions) > 1 and not browsing and prev_y > positions[1]:
                 shift = min(self.px(88), prev_y - positions[1] + old_shift)
         for row, y in zip(rows.values(), positions):
-            if y >= floor:
+            if y >= floor or (kind == "request" and y + row.height <= top):
                 row.hide(c)
                 continue
             dy = y + shift - row.y - old_shift
@@ -853,18 +885,20 @@ class Feed:
         }[kind]
         if kind == "gift" and empty and not self.owner.error and self.owner.gift_display_threshold:
             empty = f"暂无超过 {self.owner.gift_display_threshold} 抖币的礼物"
-        online = ""
+        detail = ""
         if kind == "comment" and self.owner.dy and not self.owner.hide_online:
             n = self.owner.online
-            online = f"在线 {n} 人" if n is not None else "在线 —"
-        heading = (kind in self.owner.ready, browsing, empty, online)
+            detail = f"在线 {n} 人" if n is not None else "在线 —"
+        elif kind == "request":
+            detail = f"{getattr(events, 'total', len(events))} 份待唱"
+        heading = (kind in self.owner.ready, browsing, empty, detail)
         if self._headings.get(kind) != heading:
             self._headings[kind] = heading
             c.delete("heading")
             if empty:
                 c.create_text(self.pad, top + self.pad, anchor="nw", font=self.font(15),
                               fill=ui.MUTED, text=empty, width=self.w - 2 * self.pad, tags="heading")
-            self.heading(c, kind, top, online)
+            self.heading(c, kind, top, detail)
         elif painted:
             c.tag_raise("heading")
 

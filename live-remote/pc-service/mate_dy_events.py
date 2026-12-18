@@ -107,6 +107,8 @@ class DyEvents:
         self._key = token_bytes(32) if key is None else key
         self._seen = OrderedDict()
         self._combos = OrderedDict()
+        self._combo_serial = 0
+        self.combo_serial = None
         self._catalog = None
         self._images = {}
         self._is_admin_badge = lru_cache(maxsize=128)(_is_admin_badge)
@@ -124,7 +126,18 @@ class DyEvents:
             self._images[url] = url
         return url
 
-    def _gift_details(self, gift, extra):
+    def _catalog_gift(self, gid):
+        """只信任本机公开目录中唯一的礼物 ID。重复 ID 无法确定是哪一档。"""
+        if self._catalog is None:
+            from mate_gifts import catalog_rows
+
+            self._catalog = {}
+            for row in catalog_rows():
+                key = str(row["id"])
+                self._catalog[key] = row if key not in self._catalog else None
+        return self._catalog.get(gid)
+
+    def _gift_details(self, gift, name, extra):
         """单价按推送优先、目录补缺。同名礼物可能属于不同价位，禁止只按名称推断。"""
         gid = _identifier(gift.get("id"))
         price = gift.get("diamondCount")
@@ -135,12 +148,8 @@ class DyEvents:
         extra["gift_id"] = gid
         if "unit_price" in extra and "gift_image" in extra:
             return
-        if self._catalog is None:
-            from mate_gifts import catalog_rows
-
-            self._catalog = {str(row["id"]): row for row in catalog_rows()}
-        match = self._catalog.get(gid)
-        if not match or match["name"].strip() != gift["name"].strip():
+        match = self._catalog_gift(gid)
+        if not match or match["name"].strip() != name.strip():
             return
         # 旧目录将未知单价记作 0，因此只有推送显式给 0 才显示免费。
         cached = match.get("diamond")
@@ -155,6 +164,7 @@ class DyEvents:
         return blake2s(uid.encode(), key=self._key, digest_size=8).hexdigest() if uid else ""
 
     def _gift_delta(self, viewer, gift, total):
+        self.combo_serial = None
         completed = gift.get("completed")
         if not viewer or type(completed) is not bool:
             return total
@@ -162,13 +172,19 @@ class DyEvents:
         group = _identifier(gift.get("groupId"))
         key = viewer, gid, "" if gid else gift["name"], group
         now = monotonic()
-        previous, at = self._combos.pop(key, (0, now))
+        previous, at, serial = self._combos.pop(key, (0, now, None))
         # 有组号时，即使结束帧丢失或乱序也按各组最大累计数去重。
         # 旧版事件没有组号，只能通过结束帧、时间间隔和数量回退推断新组。
         if not group and (now - at > 5 or total < previous):
             previous = 0
+        if not previous:
+            self._combo_serial += 1
+            serial = self._combo_serial
+        # 连击在右栏可能分行，飘屏仍应更新同一条。只提供本场流水号，不传平台组号。
+        if group or not completed or previous:
+            self.combo_serial = serial
         if group or not completed:
-            self._combos[key] = max(total, previous), now
+            self._combos[key] = max(total, previous), now, serial
             if len(self._combos) > 4096:
                 self._combos.popitem(last=False)
         return max(0, total - previous)
@@ -192,6 +208,10 @@ class DyEvents:
             kind, text, count = "gift", gift.get("name"), gift.get("count")
             if type(count) is not int or not 0 < count <= 2**31 - 1:
                 return None
+            # 有些帧只有礼物 ID，旧网页脚本还会填「礼物」占位。具名推送仍须核对名称。
+            if text is None or (isinstance(text, str) and text.strip() in ("", "礼物")):
+                if (gid := _identifier(gift.get("id"))) and (match := self._catalog_gift(gid)):
+                    text = _display_text(match["name"], 128) or text
         elif event.get("type") == "like" and isinstance(event.get("like"), dict):
             kind, text, count = "like", "为主播点赞", event["like"].get("count", 0)
             if type(count) is not int or not 0 <= count <= 2**31 - 1:
@@ -224,7 +244,7 @@ class DyEvents:
                 return None
         details = _appearance(user, event, text, self._image_url, self._is_admin_badge)
         if kind == "gift":
-            self._gift_details(gift, details)
+            self._gift_details(gift, text, details)
         return dict(kind=kind, name=name, text=text,
                     count=count, song=song_candidate(text) if kind == "comment" else "",
                     viewer=viewer, snapshot=False, source="dy-bot", **details)

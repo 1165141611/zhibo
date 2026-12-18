@@ -162,9 +162,11 @@ class Requests(unittest.TestCase):
 
     def test_bad_or_absent_display_setting_keeps_free_and_unknown_gifts(self):
         for value in (None, True, "10", 0.1, -1, 10**12):
-            saved = SingingProtection(settings={"gift_display_threshold": value, "gift_threshold": 6})
+            saved = SingingProtection(settings={"gift_display_threshold": value, "gift_threshold": 6,
+                                                "fly_threshold": value})
             self.assertEqual(saved.gift_display_threshold, 0)
             self.assertEqual(saved.gift_threshold, 6)
+            self.assertEqual(saved.fly_threshold, 20)
         for unit in (None, 0, True, "1"):
             self.assertTrue(gift_visible(gift(unit, count=30), 0))
             self.assertFalse(gift_visible(gift(unit, count=30), 10))
@@ -175,14 +177,15 @@ class Requests(unittest.TestCase):
         first = self.rows[0]
         self.receive(gift(35, viewer="乙"))
         self.receive(chat("晴天", viewer="乙"))
-        other = self.rows[0]
+        other = self.rows[1]
+        self.assertIsNot(first, other)
         self.assertEqual(first["name"], other["name"])
         self.receive(gift(31))
         # 没有新点歌时，上一份清单也应立即显示新累计值。
         self.assertEqual(first["donor"].total, 55)
         self.receive(chat("南方姑娘"))
         self.receive(gift(2, count=3))
-        self.assertEqual([r["amount"] for r in self.rows], [31, 35, 24])
+        self.assertEqual([r["amount"] for r in self.rows], [24, 35, 31])
         self.assertEqual([r["donor"].total for r in self.rows], [61, 35, 61])
         self.assertEqual([r["抖币"] for r in self.reviews()], [24, 35, 31])
 
@@ -199,7 +202,7 @@ class Requests(unittest.TestCase):
         self.assertFalse(first.get("club"))
         self.receive(gift(22))
         self.receive(chat("晴天", pay_level=19, is_admin=True))
-        self.assertEqual([r["pay_level"] for r in self.rows], [19, 18])
+        self.assertEqual([r["pay_level"] for r in self.rows], [18, 19])
         self.assertFalse(first.get("is_admin"))
 
     def test_full_request_stays_in_place_while_votes_logs_and_amounts_continue(self):
@@ -221,7 +224,7 @@ class Requests(unittest.TestCase):
         self.receive(chat("晴天", viewer="乙", _vote_id=4))
         board.offset["request"] = 75
         self.receive(chat("南方姑娘", _vote_id=5, pay_level=25))
-        self.assertIs(self.rows[1], first)
+        self.assertIs(self.rows[0], first)
         self.assertEqual(board.offset["request"], 75)
         self.assertEqual(first["pay_level"], 23)
         self.assertEqual(self.stage.history["comment"][0]["text"], "南方姑娘")
@@ -229,12 +232,12 @@ class Requests(unittest.TestCase):
 
         self.receive("close_board")
         self.receive(chat("晴天", _vote_id=6))
-        self.assertIs(self.rows[1], first)
+        self.assertIs(self.rows[0], first)
         self.assertEqual(first["songs"], ["成都", "成都"])
         self.receive(gift(23))
         self.receive(chat("晴天", _vote_id=7))
-        self.assertEqual(self.rows[0]["songs"], ["晴天"])
-        self.assertEqual((self.rows[0]["amount"], first["donor"].total), (23, 51))
+        self.assertEqual(self.rows[-1]["songs"], ["晴天"])
+        self.assertEqual((self.rows[-1]["amount"], first["donor"].total), (23, 51))
         records = self.reviews()
         self.assertEqual([r["送礼清单"] for r in records], [1, 1, 1, 2, 1, 1, 3])
         self.assertEqual(records[4]["原评论"], "南方姑娘")
@@ -269,7 +272,7 @@ class Requests(unittest.TestCase):
         self.receive(chat("南方姑娘"))
         self.receive(gift(1))
         self.receive(chat("成都"))
-        self.assertEqual([r["songs"] for r in self.rows], [["南方姑娘", "成都"], ["晴天", "成都"]])
+        self.assertEqual([r["songs"] for r in self.rows], [["晴天", "成都"], ["南方姑娘", "成都"]])
         self.assertEqual([r["送礼清单"] for r in self.reviews() if "送礼清单" in r], [1, 1, 2, 2])
 
     def test_real_packets_and_duplicate_comments_after_short_cache_rollover(self):
@@ -368,13 +371,14 @@ class Requests(unittest.TestCase):
                 first = self.rows[0]
                 first.update(_song_layout=("测试栏宽", 1, None), text="成都")
         self.assertEqual(len(self.rows), 80)
-        self.assertNotIn("badges", first)
-        self.assertNotIn("_song_layout", first)
-        self.assertEqual(first["text"], "")
+        self.assertEqual(self.rows.total, 85)
+        self.assertEqual([e["number"] for e in self.rows], list(range(1, 81)))
+        self.assertIs(self.rows[0], first)
+        self.assertEqual(first["badges"], ["测试徽章"])
         self.stage.board = Mock(closed=False, offset={"request": 100})
         self.receive(chat("晴天", "0", badges=["新徽章"]))
         self.assertEqual(self.rows[0]["badges"], ["新徽章"])
-        self.assertEqual(self.stage.board.offset["request"], 0)
+        self.assertEqual(self.stage.board.offset["request"], 100)
         self.assertEqual(self.rows[0]["songs"], ["成都", "晴天"])
         self.assertEqual(self.rows[0]["donor"].total, 21)
         self.receive("close_board")
@@ -384,7 +388,8 @@ class Requests(unittest.TestCase):
         self.assertEqual(self.rows[0]["songs"], ["成都", "晴天", "晴天"])
         self.receive(gift(21, "0"))
         self.receive(chat("晴天", "0"))
-        self.assertEqual(self.rows[0]["songs"], ["晴天"])
+        self.assertEqual(self.rows.total, 86)
+        self.assertEqual(self.rows[0]["songs"], ["成都", "晴天", "晴天"])
         self.assertEqual(self.rows[0]["donor"].total, 42)
         self.receive("reset")
         self.receive(chat("成都", "0"))

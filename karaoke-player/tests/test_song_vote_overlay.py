@@ -110,6 +110,8 @@ class VoteOverlayTests(unittest.TestCase):
             self.assertEqual(clean_vote_text(key, text), '"你"好 👩🏽‍🎤')
             self.assertEqual(clean_vote_text(key, "字" * 60), "字" * limit)
             self.assertEqual(clean_vote_text(key, "\n\t　"), DEFAULT_GREEN_SCREEN_STYLE[key])
+            for blank in ("\u200c \u200d", "\ufe0f\u0300", "\u2800\u3164", "\u200d" * limit + "听"):
+                self.assertEqual(clean_vote_text(key, blank), DEFAULT_GREEN_SCREEN_STYLE[key])
 
     def assert_default_layout(self, win):
         for key, expected in (DEFAULT_GREEN_SCREEN_STYLE | DEFAULT_GREEN_SCREEN_LAYOUT).items():
@@ -284,9 +286,63 @@ class VoteOverlayTests(unittest.TestCase):
         self.send()
         image = win._build_song_vote_pix().toImage()
         dpr = image.devicePixelRatio()
-        # 两端保留描边，左右声波与标题之间均留透明空隙。
-        for x in (0, round(35 * dpr), round((win._VOTE_W - 35) * dpr), image.width() - 1):
+        # 声波和标题一起收紧后，两端仍保留描边，左右声波与标题之间均留透明空隙。
+        for x in (0, round(27 * dpr), round((win._VOTE_W - 27) * dpr), image.width() - 1):
             self.assertFalse(any(image.pixelColor(x, y).alpha() for y in range(round(40 * dpr))))
+
+    def test_rank_and_counts_span_widest_heading_across_dpi(self):
+        win = self.win
+        # 标题与提示语谁更宽就跟谁对齐。两侧装饰不计入文字宽度。
+        for title, subtitle in (("想听什么你来选", "评论发送歌名 · 每人每首限3票"),
+                                ("点歌", "评论发送歌名 · 每人每首限3票"),
+                                ("想听什么你来选", "快来投票"), ("一起点歌", "评论歌名"),
+                                ("榜", "票"), ("i", "."), ("春夏秋冬" * 5, "甲乙丙丁" * 9)):
+            win._apply_style(dict(vote_title=title, vote_subtitle=subtitle))
+            for dpr in (1., 1.25, 1.5, 2.):
+                with self.subTest(title=title, dpr=dpr), patch.object(win, "devicePixelRatioF", return_value=dpr):
+                    self._assert_vote_edges(dpr)
+
+    def _assert_vote_edges(self, dpr):
+        win = self.win
+
+        def draw(titles, counts):
+            self.send(top=[dict(title=t, count=c) for t, c in zip(titles, counts)])
+            frame = win._build_song_vote_pix().toImage().convertToFormat(QtGui.QImage.Format_RGBA8888)
+            pixels = np.frombuffer(frame.constBits(), np.uint8).reshape(frame.height(), frame.width(), 4)
+            return pixels[:, :, 3].copy()
+
+        titles = ("成都", "理想", "小行迹")
+        short = draw(titles, (1, 1, 1))
+        original = win._song_vote_bbox()
+        two = draw(titles, (10, 9, 2))
+        long = draw(("三十岁的女人", "大雨还在下", "你是我的眼"), (12345678, 12345, 999))
+        self.assertEqual(win._song_vote_bbox(), original)
+        self.assertEqual(original.topLeft().toTuple(), (4, 440))
+        # 从个位到十位，名次、歌名和标题的位置都不跳动。
+        end = round(135 * dpr)
+        self.assertTrue(np.array_equal(short[:, :end], two[:, :end]))
+        # 只量白色的文字，不包含金色声波或黑色描边。
+        frame = win._build_song_vote_pix().toImage().convertToFormat(QtGui.QImage.Format_RGBA8888)
+        pixels = np.frombuffer(frame.constBits(), np.uint8).reshape(frame.height(), frame.width(), 4)
+        header = np.flatnonzero((pixels[:round(win._VOTE_HEAD * dpr), :, 2] > 150).any(axis=0))
+        if (header[-1] - header[0]) / dpr < 147:
+            # 两行都很短时仍留足 150 个逻辑像素，并核对长歌名区域确实有亮色笔画。
+            left, right = (win._VOTE_W - 150) / 2, (win._VOTE_W + 150) / 2
+            song = pixels[round(72 * dpr):round(108 * dpr), round((left + 30) * dpr):round((left + 84) * dpr), 0]
+            self.assertGreater((song > 160).sum(), 100 * dpr ** 2)
+        else:
+            left, right = header[0] / dpr, header[-1] / dpr
+        for mask in (short, two, long):
+            for index in range(3):
+                y = win._VOTE_HEAD + index * win._VOTE_ROW
+                band = mask[round(y * dpr):round((y + win._VOTE_ROW) * dpr)]
+                xs = np.flatnonzero(band.any(axis=0))
+                # 文字本身两端有字距，下面的名次和票数各计入了 2 像素外描边。
+                self.assertAlmostEqual(xs[0] / dpr + 2, left, delta=3)
+                self.assertAlmostEqual(xs[-1] / dpr - 2, right, delta=3)
+                self.assertGreater(xs[0], 0)
+                self.assertLess(xs[-1], mask.shape[1] - 1)
+                self.assertGreaterEqual((np.diff(xs).max() - 1) / dpr, 6)
 
     def test_scale_keeps_dragged_board_under_lowered_setlist(self):
         win = self.win

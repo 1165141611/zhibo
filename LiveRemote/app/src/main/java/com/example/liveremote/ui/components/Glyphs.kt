@@ -108,7 +108,7 @@ fun DragHandleIcon(tint: Color, size: Dp) {
     }
 }
 
-// ——— TabBar 三图标(描边为主,近似原型) ———
+// ——— TabBar 图标 ———
 @Composable
 fun TabSingIcon(tint: Color, size: Dp) = Glyph(
     tint, size = size,
@@ -122,6 +122,13 @@ fun TabQueueIcon(tint: Color, size: Dp) = Glyph(
     tint, size = size,
     fills = listOf("M16 13.2v6.3l5-3.15z"),
     strokes = listOf("M4 6h11M4 11h11M4 16h6"),
+    strokeWidth = 1.9f,
+)
+
+@Composable
+fun TabPendingIcon(tint: Color, size: Dp) = Glyph(
+    tint, size = size,
+    strokes = listOf("M12 3a9 9 0 1 0 9 9M12 7v5l3.5 2", "M18 3v6M15 6h6"),
     strokeWidth = 1.9f,
 )
 

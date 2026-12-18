@@ -16,9 +16,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -43,6 +46,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -50,6 +54,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.liveremote.model.Mode
 import com.example.liveremote.ui.components.BgmFabOverlay
+import com.example.liveremote.ui.components.TabPendingIcon
 import com.example.liveremote.ui.components.TabQueueIcon
 import com.example.liveremote.ui.components.TabRemoteIcon
 import com.example.liveremote.ui.components.TabSingIcon
@@ -57,6 +62,7 @@ import com.example.liveremote.ui.components.noRippleClick
 import com.example.liveremote.ui.components.rememberEnginePlayhead
 import com.example.liveremote.ui.components.rememberPlayhead
 import com.example.liveremote.ui.screens.ModeSelectScreen
+import com.example.liveremote.ui.screens.PendingScreen
 import com.example.liveremote.ui.screens.PickerSheet
 import com.example.liveremote.ui.screens.QueueScreen
 import com.example.liveremote.ui.screens.RemoteScreen
@@ -141,6 +147,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun App(vm: RemoteViewModel) {
     val st by vm.state.collectAsStateWithLifecycle()
+    val pending by vm.pending.collectAsStateWithLifecycle()
     val library by vm.library.collectAsStateWithLifecycle()
     val lyrics by vm.lyrics.collectAsStateWithLifecycle()
     val bgmAutoFollow by vm.bgmAutoFollow.collectAsStateWithLifecycle()
@@ -151,7 +158,7 @@ private fun App(vm: RemoteViewModel) {
     var showSettings by remember { mutableStateOf(false) }
     var showSync by remember { mutableStateOf(false) }
     var pickerOpen by remember { mutableStateOf(false) }
-    if (!st.hasRemoteTab && tab == "remote") tab = "sing"
+    if ((!st.hasRemoteTab && tab == "remote") || (st.isPhone && tab == "pending")) tab = "sing"
 
     // Toast
     var toastMsg by remember { mutableStateOf<String?>(null) }
@@ -213,6 +220,10 @@ private fun App(vm: RemoteViewModel) {
                         onClear = vm::clearQueue, onRemove = vm::removeAt, onMove = vm::moveInQueue,
                         onMoveTop = vm::moveTop, onOpenSettings = { showSettings = true },
                     )
+                    "pending" -> PendingScreen(
+                        pending = pending, connected = st.connected, onRemove = vm::removePending,
+                        onOpenSettings = { showSettings = true },
+                    )
                     "remote" -> RemoteScreen(
                         st = st, host = vm.currentHost(),
                         onReset = vm::resetScene,
@@ -220,12 +231,14 @@ private fun App(vm: RemoteViewModel) {
                         onPitch = vm::togglePitch, onSetlist = vm::toggleSetlist,
                         onGifts = vm::toggleGifts,
                         onSongVote = vm::controlSongVote,
+                        onGiftFly = vm::setGiftFly,
                         onOpenSettings = { showSettings = true },
                         irGroups = vm.ir.groups, irEnabled = vm.ir.keyNames, irMode = irMode, onIr = vm::irSend,
                     )
                 }
             }
-            TabBar(tab, showRemote = st.hasRemoteTab) { tab = it }
+            TabBar(tab, showRemote = st.hasRemoteTab,
+                pendingCount = if (st.isPhone) null else if (st.connected) pending.items.size else 0) { tab = it }
         }
 
         // 悬浮 QQ音乐(除设置/抽屉外常驻,含遥控页)。手机模式 compact:只剩联动开关(QQ音乐 在本机,走音频焦点)
@@ -313,12 +326,15 @@ private fun DisconnectedBanner() {
 }
 
 @Composable
-private fun TabBar(current: String, showRemote: Boolean, onTab: (String) -> Unit) {
+private fun TabBar(current: String, showRemote: Boolean, pendingCount: Int?, onTab: (String) -> Unit) {
     Row(
         Modifier.fillMaxWidth().background(C.TabBar).navigationBarsPadding().padding(top = 7.dp, bottom = 4.dp),
     ) {
         TabItem("sing", "演唱", current, onTab) { c, s -> TabSingIcon(c, s) }
         TabItem("queue", "队列", current, onTab) { c, s -> TabQueueIcon(c, s) }
+        if (pendingCount != null) {
+            TabItem("pending", "待唱", current, onTab, badge = pendingCount) { c, s -> TabPendingIcon(c, s) }
+        }
         if (showRemote) TabItem("remote", "遥控", current, onTab) { c, s -> TabRemoteIcon(c, s) }
     }
 }
@@ -326,6 +342,7 @@ private fun TabBar(current: String, showRemote: Boolean, onTab: (String) -> Unit
 @Composable
 private fun androidx.compose.foundation.layout.RowScope.TabItem(
     key: String, label: String, current: String, onTab: (String) -> Unit,
+    badge: Int = 0,
     icon: @Composable (Color, androidx.compose.ui.unit.Dp) -> Unit,
 ) {
     val active = key == current
@@ -334,7 +351,22 @@ private fun androidx.compose.foundation.layout.RowScope.TabItem(
         Modifier.weight(1f).noRippleClick { onTab(key) }.padding(vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        icon(color, 25.dp)
+        Box(Modifier.fillMaxWidth().height(25.dp), contentAlignment = Alignment.Center) {
+            icon(color, 25.dp)
+            if (badge > 0) {
+                Box(
+                    Modifier.align(Alignment.TopCenter).offset(x = 18.dp, y = (-6).dp)
+                        .defaultMinSize(minWidth = 18.dp, minHeight = 18.dp)
+                        .clip(RoundedCornerShape(16.dp)).background(Color(0xFFD72A43))
+                        .clearAndSetSemantics { contentDescription = "${badge}份" }
+                        .padding(horizontal = 4.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(badge.toString(), color = Color.White, fontSize = F.tiny, lineHeight = 13.sp,
+                        fontWeight = FontWeight.Bold, maxLines = 1)
+                }
+            }
+        }
         Text(label, color = color, fontSize = F.tiny, fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
             textAlign = TextAlign.Center, modifier = Modifier.padding(top = 4.dp))
     }

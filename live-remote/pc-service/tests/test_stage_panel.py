@@ -9,6 +9,7 @@ from unittest.mock import Mock, call, patch
 
 from desktop_panel import DesktopPanelView
 from desktop_window import DesktopPanelWindow
+from mate_requests import DEFAULT_FLY_THRESHOLD
 from mate_review import ReviewLog
 from mate_stage import SingingProtection
 from song_vote import DEFAULT_EXCLUSIONS, DEFAULT_GIFT_THRESHOLD, MAX_GIFT_THRESHOLD
@@ -31,12 +32,15 @@ class StagePanelTests(unittest.TestCase):
         self.root.withdraw()
         self.addCleanup(self.root.destroy)
         self.invoke, self.allowed = Mock(), Mock(return_value=True)
-        votes = Mock()
+        self.fly = Mock(enabled=False)
+        self.fly.set_enabled.side_effect = lambda value: setattr(self.fly, "enabled", value)
+        votes, pending = Mock(), Mock()
         with patch("mate_stage.StageControl") as factory:
             self.view = DesktopPanelView(self.root, url="", invoke=self.invoke,
-                                         on_toggle_pin=Mock(), can_activate=self.allowed, votes=votes)
+                                         on_toggle_pin=Mock(), can_activate=self.allowed, votes=votes, fly=self.fly,
+                                         pending=pending)
         factory.assert_called_once_with(self.view, self.view._render_stage, self.view._protection, votes,
-                                        review_factory=ReviewLog)
+                                        review_factory=ReviewLog, fly=self.fly, pending=pending)
         self.control = factory.return_value
         self.update = factory.call_args.args[1]
         self.buttons = self.view._stage_buttons
@@ -108,10 +112,42 @@ class StagePanelTests(unittest.TestCase):
         for button in self.buttons.values():
             button.invoke()
         self.view._protection_switch.invoke()
+        self.view._fly_switch.invoke()
         self.view._edit_words.invoke()
+        self.fly.set_enabled.assert_not_called()
         self.assertFalse(self.view._protection.enabled)
         self.assertIsNone(self.view._word_editor)
         self.control.action.assert_not_called()
+
+    def test_fly_switch_syncs_without_opening_web_or_changing_protection(self):
+        panel = self.view
+        switch = panel._fly_switch
+        self.assertFalse(self.focusable(switch))
+        panel.select_stage()
+        self.assertTrue(self.focusable(switch))
+        self.assertFalse(switch.value.get())
+        switch.invoke()
+        self.fly.set_enabled.assert_called_once_with(True)
+        self.assertTrue(switch.value.get())
+        self.assertFalse(self.focusable(self.buttons["board"]))
+        self.assertIn("等待", panel._interaction_hint["text"])
+        self.update(dict(phase="connected"))
+        self.assertIn("20 抖币", panel._interaction_hint["text"])
+        self.assertFalse(panel._protection.enabled)
+        panel._update_protection(True, [], fly_threshold=0)
+        self.assertEqual(panel._interaction_hint["text"], "全部礼物飘屏")
+        self.update(dict(phase="disconnected"))
+        self.assertTrue(switch.value.get())
+        self.assertIn("等待", panel._interaction_hint["text"])
+        panel._manage_tab.invoke()
+        self.fly.enabled = False
+        panel.sync_gift_fly()
+        panel.select_stage()
+        self.assertFalse(switch.value.get())
+        self.assertTrue(panel._protection_switch.value.get())
+        self.fly.set_enabled.assert_called_once_with(True)
+        self.control.action.assert_not_called()
+        self.invoke.assert_not_called()
 
     def test_protection_and_word_editor_work_without_web_or_service(self):
         panel = self.view
@@ -130,6 +166,7 @@ class StagePanelTests(unittest.TestCase):
             self.assertIn(str(draft), draft.tabs.bindtags())
             self.assertTrue(draft.bind("<Control-Return>"))
             self.assertEqual(draft.display_threshold.get(), "0")
+            self.assertEqual(draft.fly_threshold.get(), "20")
             draft.editor.insert("1.0", " 测试词 \n\nTest\ntest\n测试词")
             edit.invoke()
             self.assertIs(panel._word_editor, draft)
@@ -140,7 +177,7 @@ class StagePanelTests(unittest.TestCase):
             self.assertEqual(panel._protection.settings(), {
                 "enabled": True, "words": ["测试词", "Test"],
                 "exclusions": list(DEFAULT_EXCLUSIONS), "gift_threshold": DEFAULT_GIFT_THRESHOLD,
-                "gift_display_threshold": 0,
+                "gift_display_threshold": 0, "fly_threshold": DEFAULT_FLY_THRESHOLD,
             })
             edit.invoke()
             draft = panel._word_editor
@@ -173,6 +210,9 @@ class StagePanelTests(unittest.TestCase):
         draft.display_threshold.insert(0, "10")
         draft.threshold.delete(0, "end")
         draft.threshold.insert(0, "0")
+        draft.fly_threshold.delete(0, "end")
+        draft.fly_threshold.insert(0, "35")
+        panel._fly_switch.invoke()
         draft.tabs.select(0)
         panel._save_protection.assert_not_called()
         find_button(draft, "保存").invoke()
@@ -180,6 +220,8 @@ class StagePanelTests(unittest.TestCase):
         self.assertEqual(panel._protection.exclusions, ("不爱这首",))
         self.assertEqual(panel._protection.gift_threshold, 0)
         self.assertEqual(panel._protection.gift_display_threshold, 10)
+        self.assertEqual(panel._protection.fly_threshold, 35)
+        self.assertTrue(panel._fly_switch.value.get())
         panel._save_protection.assert_called_once_with(panel._protection.settings())
         panel._protection_switch.invoke()
         panel._edit_words.invoke()
@@ -188,12 +230,15 @@ class StagePanelTests(unittest.TestCase):
         self.assertEqual(exclusions.get("1.0", "end-1c"), "不爱这首")
         self.assertEqual(draft.threshold.get(), "0")
         self.assertEqual(draft.display_threshold.get(), "10")
+        self.assertEqual(draft.fly_threshold.get(), "35")
+        draft.fly_threshold.delete(0, "end")
         draft.display_threshold.delete(0, "end")
         find_button(draft, "恢复内置").invoke()
         self.assertEqual(exclusions.get("1.0", "end-1c").splitlines(), list(DEFAULT_EXCLUSIONS))
         find_button(draft, "取消").invoke()
         self.assertEqual(panel._protection.exclusions, ("不爱这首",))
         self.assertEqual(panel._protection.gift_display_threshold, 10)
+        self.assertEqual(panel._protection.fly_threshold, 35)
         panel._edit_words.invoke()
         draft = panel._word_editor
         find_button(draft.exclusion_editor.master, "清空").invoke()
@@ -214,7 +259,8 @@ class StagePanelTests(unittest.TestCase):
             folder.invoke()
             self.assertEqual(open_folder.call_count, 2)
             error.assert_called_once_with("无法打开复盘目录", "失败", parent=draft)
-        for label, entry in (("收到礼物", draft.display_threshold), ("送礼点歌", draft.threshold)):
+        for label, entry in (("收到礼物", draft.display_threshold), ("送礼点歌", draft.threshold),
+                             ("送礼飘屏", draft.fly_threshold)):
             for value in ("", "-1", "0.1", "abc", str(MAX_GIFT_THRESHOLD + 1)):
                 with self.subTest(label=label, value=value):
                     error.reset_mock()
@@ -228,12 +274,14 @@ class StagePanelTests(unittest.TestCase):
                     self.assertTrue(draft.winfo_exists())
                     self.assertEqual(self.view._protection.words, ())
                     self.assertEqual(self.view._protection.gift_display_threshold, 0)
+                    self.assertEqual(self.view._protection.fly_threshold, DEFAULT_FLY_THRESHOLD)
             entry.delete(0, "end")
             entry.insert(0, str(MAX_GIFT_THRESHOLD))
         self.control.refresh_board.assert_not_called()
         self.assertEqual(draft._commit(), "break")
         self.assertEqual(self.view._protection.gift_threshold, MAX_GIFT_THRESHOLD)
         self.assertEqual(self.view._protection.gift_display_threshold, MAX_GIFT_THRESHOLD)
+        self.assertEqual(self.view._protection.fly_threshold, MAX_GIFT_THRESHOLD)
         self.assertEqual(self.view._protection.words, ("未保存",))
 
     def test_desktop_preferences_round_trip_without_broadcast_or_shared_state(self):
@@ -247,12 +295,12 @@ class StagePanelTests(unittest.TestCase):
 
         def make_panel():
             return DesktopPanelWindow(self.root, url="", invoke=Mock(), read_state=dict, on_visibility=Mock(),
-                                      preferences=server._desktop_preferences, is_playing=lambda: True,
+                                      preferences=server._desktop_preferences, is_playing=lambda: True, fly=self.fly,
                                       save_preferences=server._save_desktop_preferences)
 
         panel = make_panel()
         panel._view._update_protection(True, ["测试词"], exclusions=["测试排除"],
-                                       gift_threshold=29, gift_display_threshold=10)
+                                       gift_threshold=29, gift_display_threshold=10, fly_threshold=73)
         panel._persist(pinned=True)
         server._desktop_preferences = {}
         with patch("builtins.print"):
@@ -264,8 +312,15 @@ class StagePanelTests(unittest.TestCase):
         self.assertEqual(restored._view._stage.protection.exclusions, ("测试排除",))
         self.assertEqual(restored._view._stage.protection.gift_threshold, 29)
         self.assertEqual(restored._view._stage.protection.gift_display_threshold, 10)
+        self.assertEqual(restored._view._stage.protection.fly_threshold, 73)
+        self.assertIs(restored._view._stage.fly, self.fly)
+        self.fly.enabled = True
+        restored.sync_gift_fly()
+        self.assertTrue(restored._view._fly_switch.value.get())
+        self.fly.set_enabled.assert_not_called()
         self.assertNotIn("singing_protection", server.STATE)
         self.assertNotIn("gift_display_threshold", str(server.STATE))
+        self.assertNotIn("fly_threshold", str(server.STATE))
         self.assertNotIn("测试词", str(server.STATE))
         self.assertNotIn("测试排除", str(server.STATE))
         server._threadsafe_broadcast.assert_not_called()
@@ -273,11 +328,14 @@ class StagePanelTests(unittest.TestCase):
             self.assertEqual(SingingProtection(settings=bad).settings(), {
                 "enabled": False, "words": [], "exclusions": list(DEFAULT_EXCLUSIONS),
                 "gift_threshold": DEFAULT_GIFT_THRESHOLD, "gift_display_threshold": 0,
+                "fly_threshold": DEFAULT_FLY_THRESHOLD,
             })
 
     def test_dpi_header_and_stage_fit(self):
         panel = self.view
         panel._stage_tab.invoke()
+        panel._update_protection(False, [], fly_threshold=MAX_GIFT_THRESHOLD)
+        panel._fly_switch.invoke()
         cards = panel._pages["stage"].winfo_children()
         for scale in (1, 1.25, 1.5, 1.75, 2, 1):
             panel.set_scale(scale)

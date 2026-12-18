@@ -11,7 +11,7 @@ description: 排查 zhibo 项目的伴奏无声、绿幕字幕、播放器启动
 
 若用户要求启动或重启正式电脑端，遵守[电脑端启停规则](../../../CLAUDE.md#电脑端启停)。从仓库根目录运行 `python -X utf8 live-remote/pc-service/launch_desktop.py`，核对监听进程来自当前桌面的资源管理器，再读取下方状态。脚本不会停止已有服务。
 
-下列代码读取本机遥控状态。`song_vote` 可核对开榜和场控连接状态，接口不提供评论、礼物或票数。独立看板无需启动遥控服务。
+下列代码读取本机遥控状态。核对开榜、飘屏、场控连接与待唱版本支持情况，无需输出令牌或清单内容。独立看板无需启动遥控服务。
 
 ```python
 import json
@@ -22,6 +22,9 @@ try:
     print('k_playing', m.get('k_playing'), 'k_pos', m.get('k_pos'), 'player_visible', m.get('player_visible'))
     vote = m.get('song_vote') or {}
     print('song_vote', {k: vote.get(k) for k in ('connected', 'available', 'round', 'visible', 'locked')})
+    fly = m.get('gift_fly') or {}
+    print('gift_fly', {k: fly.get(k) for k in ('connected', 'enabled')})
+    print('支持待唱', bool(m.get('pending_version')))
 except Exception as e:
     print('pc-service 连不上', e)
 ```
@@ -42,6 +45,8 @@ except Exception as e:
 | 看不到人数或部分评论 | 先看「场控 → 直播互动」的演唱保护开关和 `k_playing`。两者都开启时隐藏人数并过滤命中屏蔽词的评论。暂停后恢复最新人数，已拦截的新评论不补回。 |
 | 礼物缺失、总价或件数不符 | 看「互动设置 → 礼物门槛 → 收到礼物」。0 显示全部，正值须由单行合并总价严格超过。按[连击、单价和合并规则](../../../live-remote/pc-service/dy_view/README.md#礼物去重与定价)核对新增件数、同款 ID、3 秒间隔和单价。 |
 | 右下方没有送礼点歌清单 | 评论区已取消送礼标记。检查独立的「送礼点歌」门槛，默认同一行须超过 20 抖币。达标后同一账号再评论歌单里的歌名才显示清单。缺账号 ID 不按昵称关联。上栏隐藏礼物和关榜不影响提醒。歌名截断为两行后本单停止追加。 |
+| 手机看不到待唱 | 仅「电脑直播」模式有此页。确认电脑端支持 `pending_version` 且使用控制台场控。只有礼物达标后首次有效点歌才入列，手机按份数统计。提示同步失败时检查局域网 HTTP 和 `/ws` 连接，参考[手机待唱清单](../../../live-remote/README.md#手机待唱清单)。 |
+| 礼物没有飘屏 | 同时核对 `gift_fly.enabled`、`gift_fly.connected`、绿幕显隐、飘屏门槛和采集范围。首次加载图标最多等 8 秒。实播时不要用模拟送礼做排查，模拟也会出现在推流画面。 |
 | 评论未计票或未进清单 | 核对[本轮歌单、投票额度](../../../live-remote/README.md#评论点歌榜)和[排除词及复盘记录](../../../live-remote/README.md#送礼点歌与复盘)。命中点歌排除词或被演唱保护拦截时，两处都不采纳。每人每曲三票的限制只影响榜单。复盘含原评论，留在本机核对。 |
 | 看板有排名，观众看不到 | 核对 `song_vote.visible`、绿幕播放器显隐和直播伴侣的窗口捕获裁剪范围。榜单位置沿用上次拖动结果，新配置默认在滚动歌单下方靠左。绿幕显示前三名，看板显示前五名。排障无需重置轮次。 |
 

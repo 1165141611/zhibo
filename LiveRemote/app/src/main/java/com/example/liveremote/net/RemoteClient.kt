@@ -1,11 +1,21 @@
 package com.example.liveremote.net
 
+import androidx.annotation.MainThread
 import com.example.liveremote.model.LyricChar
 import com.example.liveremote.model.LyricLine
 import com.example.liveremote.model.Note
+import com.example.liveremote.model.PendingItem
+import com.example.liveremote.model.PendingRemoval
 import com.example.liveremote.model.Song
 import com.example.liveremote.model.SongLyrics
 import com.example.liveremote.model.parseKaraokeJson
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -13,16 +23,47 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
-import java.util.concurrent.Executors
-import java.util.concurrent.ScheduledExecutorService
+import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+
+/** 与手动连接、切换模式同在主线程串行处理。只在回调真正执行时判断所属连接。 */
+internal class SocketEvents(private val scope: CoroutineScope) {
+    private var active: Any? = null
+    private var reconnect: Job? = null
+
+    @MainThread
+    fun activate(session: Any?) {
+        reconnect?.cancel()
+        reconnect = null
+        active = session
+    }
+
+    fun dispatch(session: Any, action: () -> Unit) {
+        scope.launch {
+            if (session === active) action()
+        }
+    }
+
+    @MainThread
+    fun retry(open: () -> Unit) {
+        activate(null)
+        reconnect = scope.launch {
+            delay(2000)
+            reconnect = null
+            open()
+        }
+    }
+}
 
 /**
  * pc-service 客户端:OkHttp WebSocket 连 `ws://<host>/ws`,解析 `state` 消息;断线自动重连。
  * 命令通过 [send] 发 JSON。曲库走 HTTP `GET /library`。
- * 协议见 live-remote/README.md「K歌 API」。所有回调在 OkHttp 线程,交给 StateFlow 消费(线程安全)。
+ * 协议见 live-remote/README.md「K歌 API」。OkHttp 线程解析 JSON，viewModelScope 主线程应用状态。
  */
 class RemoteClient(
+    scope: CoroutineScope,
+    notify: (String) -> Unit,
     private val onState: (JSONObject) -> Unit,
     private val onConn: (Boolean) -> Unit,
 ) {
@@ -32,27 +73,31 @@ class RemoteClient(
         .readTimeout(0, TimeUnit.SECONDS)   // WS 长连
         .build()
 
-    private val sched: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
-        Thread(r, "remote-reconnect").apply { isDaemon = true }
-    }
+    private val pendingHttp = http.newBuilder().followRedirects(false).callTimeout(6, TimeUnit.SECONDS).build()
+    private val pendingSync = PendingSongsSync(scope, ::fetchPending,
+        { id -> send("cmd" to "pending_remove", "id" to id) }, notify)
+    val pending = pendingSync.state
+    fun removePending(choice: PendingRemoval) = pendingSync.remove(choice)
 
+    private val events = SocketEvents(scope)
     @Volatile private var host: String = ""          // 规范化后的 host:port
     @Volatile private var ws: WebSocket? = null
-    @Volatile private var wantOpen = false
-    @Volatile private var generation = 0             // 防旧连接的回调污染新连接
 
     /** host 可带 http:// 或 ws:// 前缀、可带端口;缺端口补 8765。 */
+    @MainThread
     fun connect(rawHost: String) {
-        val h = normalize(rawHost)
-        host = h
-        wantOpen = true
-        generation++
-        openNow()
+        events.activate(null)
+        pendingSync.stop()
+        ws?.cancel()
+        ws = null
+        host = normalize(rawHost)
+        if (host.isNotEmpty()) openNow()
     }
 
+    @MainThread
     fun disconnect() {
-        wantOpen = false
-        generation++
+        events.activate(null)
+        pendingSync.stop()
         ws?.close(1000, null)
         ws = null
         onConn(false)
@@ -60,37 +105,35 @@ class RemoteClient(
 
     fun currentHost(): String = host
 
+    @MainThread
     private fun openNow() {
-        if (!wantOpen || host.isEmpty()) return
-        val gen = generation
-        ws?.cancel()
         val req = Request.Builder().url("ws://$host/ws").build()
+        val session = pendingSync.start(host)
+        events.activate(session)
         ws = http.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                if (gen != generation) return
-                onConn(true)
+                events.dispatch(session) { onConn(true) }
             }
             override fun onMessage(webSocket: WebSocket, text: String) {
-                if (gen != generation) return
-                try {
-                    val j = JSONObject(text)
-                    if (j.optString("type") == "state") onState(j)
-                } catch (_: Exception) { }
+                val j = try { JSONObject(text) } catch (_: Exception) { return }
+                if (j.optString("type") != "state") return
+                events.dispatch(session) {
+                    try {
+                        pendingSync.announce(session, j.opt("pending_version"))
+                        onState(j)
+                    } catch (_: Exception) { }
+                }
             }
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (gen != generation) return
-                onConn(false); scheduleReconnect(gen)
+            private fun lost() = events.dispatch(session) {
+                // 先注销本次连接，再通知 UI。旧连接的尾帧和二次断线回调都不再生效。
+                events.retry(::openNow)
+                ws = null
+                pendingSync.stop(session)
+                onConn(false)
             }
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (gen != generation) return
-                onConn(false); scheduleReconnect(gen)
-            }
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = lost()
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = lost()
         })
-    }
-
-    private fun scheduleReconnect(gen: Int) {
-        if (!wantOpen || gen != generation) return
-        sched.schedule({ if (wantOpen && gen == generation) openNow() }, 2, TimeUnit.SECONDS)
     }
 
     /** 发命令 JSON。返回是否已投递到通道(不代表服务端已处理)。 */
@@ -100,6 +143,42 @@ class RemoteClient(
         val o = JSONObject()
         for ((k, v) in kv) o.put(k, v)
         return send(o)
+    }
+
+    /** 只在版本变化或重新连接时请求。取消旧请求会同时终止网络读取和后续重试。 */
+    private suspend fun fetchPending(host: String, version: String): PendingReply =
+        suspendCancellableCoroutine { continuation ->
+            val request = Request.Builder().url("http://$host/pending-songs")
+                .header("X-Pending-Version", version).build()
+            val call = pendingHttp.newCall(request)
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) = continuation.resume(PendingReply.Failed)
+
+                override fun onResponse(call: Call, response: Response) {
+                    val result = try {
+                        response.use {
+                            when (it.code) {
+                                409 -> PendingReply.Outdated
+                                200 -> parsePending(JSONObject(it.body!!.string()))
+                                else -> PendingReply.Failed
+                            }
+                        }
+                    } catch (_: Exception) { PendingReply.Failed }
+                    continuation.resume(result)
+                }
+            })
+        }
+
+    private fun parsePending(json: JSONObject): PendingReply {
+        val version = json.opt("version") as? String ?: return PendingReply.Failed
+        val rows = json.getJSONArray("items")
+        val items = List(rows.length()) { index ->
+            val row = rows.getJSONObject(index)
+            val songs = row.getJSONArray("songs")
+            PendingItem.read(row::opt, List(songs.length(), songs::opt)) ?: return PendingReply.Failed
+        }
+        return PendingReply.Snapshot(version, items)
     }
 
     /** 拉曲库(阻塞,调用方放 IO 线程)。失败返回 null。 */

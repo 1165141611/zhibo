@@ -167,6 +167,38 @@ class DyEventsTest(unittest.TestCase):
             item = self.feed.decode(message(id=f"invalid{bad}", type="gift", gift=gift))
             self.assertNotIn("unit_price", item)
 
+    def test_fan_gifts_restore_names_icons_and_distinct_prices_by_id(self):
+        catalog = [dict(id=gid, name="点亮粉丝团", diamond=price,
+                        icon_url=f"https://p3.douyinpic.com/{gid}.png")
+                   for gid, price in ((6937, 1), (6938, 9), (6939, 99))]
+        with patch("mate_gifts.catalog_rows", return_value=catalog) as read:
+            for row, fields in zip(catalog, (dict(name="礼物"), {}, dict(name="  "))):
+                gid = str(row["id"])
+                gift = dict(id=gid, count=1, groupId="7", completed=False, **fields)
+                item = self.feed.decode(message(id=gid, type="gift", gift=gift))
+                self.assertEqual((item["text"], item["gift_id"], item["count"]), ("点亮粉丝团", gid, 1))
+                self.assertEqual((item["gift_image"], item["unit_price"]), (row["icon_url"], row["diamond"]))
+                end = dict(gift, name="点亮粉丝团", completed=True)
+                self.assertIsNone(self.feed.decode(message(id=gid + "end", type="gift", gift=end)))
+            direct = dict(id=6937, name="礼物", count=1, diamondCount=0,
+                          image="https://p3.douyinpic.com/push.png")
+            item = self.feed.decode(message(id="direct", type="gift", gift=direct))
+            self.assertEqual((item["text"], item["gift_image"], item["unit_price"]),
+                             ("点亮粉丝团", direct["image"], 0))
+            read.assert_called_once()
+
+    def test_unknown_or_ambiguous_gift_never_inherits_fan_gift_metadata(self):
+        row = dict(id=6937, name="点亮粉丝团", diamond=1, icon_url="https://p3.douyinpic.com/fan.png")
+        catalog = [row, dict(row, id=222), dict(row, id=222, diamond=9)]
+        with patch("mate_gifts.catalog_rows", return_value=catalog):
+            for idx, (gid, name) in enumerate(((None, "点亮粉丝团"), (999, "礼物"), (999, "点亮粉丝团"),
+                                               (6937, "粉丝团灯牌"), (222, "礼物"))):
+                gift = dict(id=gid, name=name, count=1)
+                item = self.feed.decode(message(id=f"gift{idx}", type="gift", gift=gift))
+                self.assertEqual(item["text"], name)
+                self.assertNotIn("gift_image", item)
+                self.assertNotIn("unit_price", item)
+
     def test_combo_isolation_and_timeout(self):
         with patch("mate_dy_events.monotonic", return_value=100) as clock:
             self.assertEqual(self.gift("a", 2, False)["count"], 2)

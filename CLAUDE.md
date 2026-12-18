@@ -41,7 +41,7 @@
 
 - **Python**。本机命令行使用 `C:\Users\11651\AppData\Local\Programs\Python\Python313\python.exe`。
   用 `python -c "import sys; print(sys.executable)"` 核对当前解释器。PATH 中另有 WindowsApps 占位项。[桌面快捷方式](live-remote/README.md#桌面快捷方式)用 `pythonw.exe` 直接启动 `server.py`，优先选用 `pc-service/.venv`。查进程时同时检查两个解释器和脚本路径。
-- **adb**:`D:\scrcpy-win64-v3.3.1\adb.exe`(随 scrcpy 附带)。安卓手机常连在 `192.168.1.6:5555`。
+- **adb**:`D:\scrcpy-win64-v3.3.1\adb.exe`(随 scrcpy 附带)。也可用 Android SDK 下的 `platform-tools\adb.exe`。手机 IP 和无线调试端口可能变化，先用 `adb devices -l`、`adb mdns services` 核对实际设备。
 - **声卡**:ROUTIST R2(虚拟路由多通道)+ Studio One。
   - 本机伴奏默认走 `PLAYBACK 1/2 (ROUTIST R2)`。托盘设置可指定完整输出名，播放进程在 WASAPI 中解析，禁止固定索引回退。
     设备、Studio One 控制模式、MIDI 映射、曲库与工具路径存于本机 `%LOCALAPPDATA%\LiveRemote\settings.json`。服务启动时把目录传给播放器，载歌时传入当次选择。
@@ -101,10 +101,12 @@
 | 页面和会话 | `desktop_panel.py` 创建 `mate_stage.StageControl`。「打开个人主页」才启动工作线程和独立 WebView2。登录自己的账号，开播后刷新、点头像。等到「已连接」才能打开看板。切页、收成球、Esc 关看板继续接收。关闭网页、返回个人主页或切房会清空记录。 |
 | 接收与身份 | `dy_view/RoomWindow.cs` 校验顶层直播页，`dy_view/receive.js` 和 `dy_view/vendor/douyin.js` 解析网页已有推送。`mate_dy_view.HostMessages` 处理本地管道消息，`mate_dy_events.DyEvents` 将字符串用户 ID 转成会话内标识。按同一标识关联送礼和点歌，缺 ID 不按昵称猜。只读展示，不自动回复、加歌或经遥控 WS 广播。 |
 | 合并和计数 | `DyEvents._gift_delta` 先去除重复的连击累计量。`mate_monitor.record_event` 再合并同栏相邻、同一账号、间隔 ≤ 3 秒的点赞或同款同价且单价 < 9 抖币的礼物。礼物计数累加新增件数。点赞、关注和补图都不算评论。 |
-| 管理员评论 | `mate_dy_events._appearance` 从本条评论的管理员标记或已核对的「管」徽章识别身份。左栏和视频下方共用同一条记录，分别保留最近 80 条。`mate_events.comment_rows` 为两处记录补图、同步演唱保护。`Feed.body` 将徽章、昵称、冒号和评论排在同一行，送礼点歌只在右下区提醒。 |
-| 评论点歌榜 | `song_vote.SongVote` 只在电脑计票。手机的榜单指令和评论共用场控收件队列，演唱保护先于计票。看板显示前五，绿幕 IPC 发前三，安卓 `/ws` 的 `song_vote` 只同步控制状态和歌单里的榜首歌名，不发互动明细或票数。截止后主播确认才置顶或加入待唱队列。 |
-| 送礼点歌与复盘 | `mate_requests.GiftRequests` 读取合并后的礼物行，与榜单共用 `SongVote.comment` 的歌名、排除词和去重结果。「场控 → 互动设置 → 礼物门槛」的礼物显示与点歌门槛独立。先合并，再由 `mate_events.gift_visible` 判断上栏是否显示，不能在收消息时丢掉小额礼物。`mate_review.ReviewLog` 仅向本机 `%LOCALAPPDATA%\LiveRemote\StageReview` 写命中评论原文和判定。测试用临时目录及合成消息，不把复盘文件提交或转发。 |
-| 价格和在线人数 | `DyEvents._gift_details` 优先读推送 `gift.diamondCount`，缺失时按 ID 和名称查本机目录正价。右侧显示该行件数 × 单价，未知留空。左栏标题用实时在线人数，断线清空，零人和未知分开。 |
+| 管理员评论 | `mate_dy_events._appearance` 从本条评论的管理员标记或已核对的「管」徽章识别身份。左栏和视频下方共用同一条记录，分别保留最近 80 条。`mate_events.comment_rows` 为两处记录补图、同步演唱保护。`Feed.body` 将徽章、昵称、冒号和评论排在同一行，送礼点歌单独列在右下区。 |
+| 评论点歌榜 | `song_vote.SongVote` 只在电脑计票。手机的榜单指令和评论共用场控收件队列，演唱保护先于计票。看板显示前五，绿幕 IPC 发前三，安卓 `/ws` 的 `song_vote` 只同步控制状态和歌单里的榜首歌名，不发互动明细或票数。截止后主播确认才置顶或加入播放器队列，与送礼待唱分开。 |
+| 送礼点歌与复盘 | `mate_requests.GiftRequests` 读取合并后的礼物行，与榜单共用 `SongVote.comment` 的歌名、排除词和去重结果。「场控 → 互动设置 → 礼物门槛」的「收到礼物」「送礼点歌」「送礼飘屏」三个门槛相互独立。先合并，再由 `mate_events.gift_visible` 判断上栏是否显示，不能在收消息时丢掉小额礼物。`mate_review.ReviewLog` 仅向本机 `%LOCALAPPDATA%\LiveRemote\StageReview` 写命中评论原文和判定。测试用临时目录及合成消息，不把复盘文件提交或转发。 |
+| 送礼飘屏 | 控制台 `StageControl` 为 [GiftFly](live-remote/pc-service/gift_fly.py) 提供连接状态、合并行和去重增量。默认关闭，抖音网页已连接且超过门槛时经本机 IPC 上屏。关开关或断开网页时清空动效。手机 `/ws` 的 `gift_fly` 限 `enabled`、`connected`、`token`，不发收礼数据。独立看板不接入。 |
+| 待唱清单 | [GiftRequests](live-remote/pc-service/mate_requests.py) 按礼物首次达标的先后排序，第一次有效点歌才显示。控制台看板取前 80 份。[PendingSongs](live-remote/pc-service/pending_songs.py) 只把版本号放入 `/ws` 状态，安卓通过 `GET /pending-songs` 读取摘要。`pending_remove` 经场控收件队列，按该份清单的最新令牌核销。用模拟数据验证补歌、重连、移除、换房和红点。 |
+| 价格和在线人数 | `DyEvents._gift_details` 优先读推送 `gift.diamondCount`，缺失时按唯一 ID 和名称查本机目录正价。名称为空或为「礼物」时可由唯一 ID 补名，有明确名称冲突时不得猜价。右侧显示该行件数 × 单价，未知留空。左栏标题用实时在线人数，断线清空，零人和未知分开。 |
 | 演唱保护 | 控制台的 `mate_stage.SingingProtection` 读绿幕播放器回报的 `k_playing`，不依赖窗口显隐或场景。开启且播放时不画人数，按接收时的词表过滤评论正文。开关和词表随本机桌面偏好保存，互动和词表不进 `/ws`。 |
 | 预览和绘制 | `mate_source.py` 定位未最小化的直播伴侣，`mate_thumbnail.py` 通过 DWM 显示预览。网页默认「仅收互动」。`StageControl._poll` 在 Tk 线程分批消费队列，`BoardRefresh` 合并密集绘制，`mate_feed.py` 按行绘制，`mate_palette.py` 和 `mate_art.py` 负责表情匹配和图片缓存。工作线程不要直接操作 Tk。高峰场景使用 [bench_board.py 离线压测](live-remote/pc-service/dy_view/README.md#看板性能与离线压测)。 |
 
@@ -114,11 +116,16 @@
 python -X utf8 -m unittest discover -s tests -p "test_mate_*.py"
 python -X utf8 -m unittest discover -s tests -p "test_stage_*.py"
 python -X utf8 -m unittest discover -s tests -p "test_song_vote.py"
+python -X utf8 -m unittest discover -s tests -p "test_gift_fly.py"
+python -X utf8 -m unittest discover -s tests -p "test_pending_songs.py"
+python -X utf8 -m unittest discover -s tests -p "test_green_style_window.py"
 node --test tests/test_dy_view.cjs
 ```
 
 手动验收按[电脑端使用说明](live-remote/README.md#单屏看播windows可独立运行)检查场控页和看播窗口的按钮同步、Esc 后继续接收和重开看板。`mate_monitor.py --dy` 独立模式按 Esc 会一并退出看播窗口。
 WebView2 只用专属登录配置，勿把 Cookie、原始消息帧、观众资料或带签名的链接写进仓库或测试样例。
+
+[模拟送礼](live-remote/README.md#送礼飘屏)只在电脑「管理 → 绿幕样式 → 送礼飘屏」提供。「双条」同时预览连击和千币效果。所有模拟都使用实际绿幕画面，推流时观众可能看到。开发验证使用合成数据、替代管道和离屏播放器，不在真实直播中点模拟或要求送礼。
 重启服务会中断遥控、播放器和试听并丢失互动记录。`server.py --open-stage` 只展开场控页，`--resume-paused MID MS` 只恢复曲库歌曲和毫秒位置并保持暂停，均不自动进房。
 
 ## 五、当前进展与下一步
@@ -145,11 +152,12 @@ WebView2 只用专属登录配置，勿把 Cookie、原始消息帧、观众资�
   **礼物菜单(2026-08-05)**:绿幕左侧竖排"礼物→权益"引导条(抖音礼物图标 + 自定义文字,如 🎈点歌/🍰插队)。
   `gifts.py` 抓抖音 `webcast/gift/list?aid=1128`(匿名可取)→ 缓存目录 + 按需下图标(`config.GIFT_*`)。主窗口
   「管理 → 礼物配置」可选礼物、填文字和排序，经 `gifts` 管道指令同步播放器。使用 `gifts_toggle` 或 `G` 切换显隐，鼠标可拖动礼物条。
-  「管理 → 绿幕样式」分礼物菜单、滚动歌单、歌词、点歌榜四页。服务与播放器共用 `green_screen_style.py` 的默认样式和布局。确认「恢复全部默认」会重置四页样式、标题和画布内拖动位置，保留显隐、内容、票数和窗口桌面位置。启动或重置时按 `layout_revision` 识别旧坐标回报。
+  「管理 → 绿幕样式」分礼物菜单、滚动歌单、歌词、点歌榜、送礼飘屏五页。服务与播放器共用 `green_screen_style.py` 的默认样式和布局。确认「恢复全部默认」会重置五页样式、标题和画布内拖动位置，保留显隐、门槛、内容、票数和窗口桌面位置。启动或重置时按 `layout_revision` 识别旧坐标回报。
   点歌榜使用 `vote_scale` 和 JSON 单行字符串 `vote_title`、`vote_subtitle`。仅播放器把绿幕榜单歌名限制为前 5 个字，计票、看板和排歌保留完整歌名。
   播放器回报歌单和礼物条的显隐与位置，服务存入 `state_cache.json`。歌单可在播放器内竖直拖动，歌词锚定底部。
-- **LiveRemote**:安卓原生 App（Compose）。电脑直播模式下，在演唱页切换声卡场景，遥控页提供 MIDI 归位或 VST3 状态和五个开关（Studio One、滚动歌单、悬浮绿幕、音准线、礼物菜单）。
-  QQ 音乐悬浮球覆盖演唱、队列和遥控页。演唱和队列均可打开点歌抽屉，支持搜索和触底分页。**演唱页音准块高亮对齐 PC(2026-07-15):
+  送礼飘屏开关在 `state_cache.json` 的 `gift_fly_enabled`，门槛在 `desktop_panel.singing_protection.fly_threshold`，位置在 `fly_pos`。动效复用播放器绘制时钟，`gift_fly_layer.py` 管理队列，`gift_fly_art.py` 缓存单条图层。
+- **LiveRemote**:安卓原生 App（Compose）。电脑直播模式下，在演唱页切换声卡场景，遥控页提供 MIDI 归位或 VST3 状态、评论点歌、送礼飘屏和五个显隐开关（Studio One、滚动歌单、悬浮绿幕、音准线、礼物菜单）。
+  电脑直播底栏依次为演唱、队列、待唱和遥控。待唱按份数显示红点，移除前须二次确认。QQ 音乐悬浮球在这四页均可使用。演唱和队列均可打开点歌抽屉，支持搜索和触底分页。**演唱页音准块高亮对齐 PC(2026-07-15):
   白底=未唱、`clipRect` 裁青=已唱,"唱过染色没唱是白"**;演唱↔BGM 联动(开唱暂停 QQ音乐、
   停唱缓冲 2s 恢复,BGM 悬浮面板有联动总开关,走服务端有方向的 `bgm play/pause` 幂等指令)。
   **按钮按压手感**统一在 `Common.kt` 的 `noRippleClick`:弹性缩放(按下 0.96/松手回弹 spring)+ 淡高亮 +
@@ -173,7 +181,7 @@ WebView2 只用专属登录配置，勿把 Cookie、原始消息帧、观众资�
   竖屏 3:4 窗、绿幕抠图、实时升降调、原唱/伴奏、`Q` 字体循环、`P` 音准线显隐、**`O`+`Ctrl+↑↓` 顶端滚动歌单**、
   手机音量键同步(感知曲线)。热键/IPC/缓存详见 [karaoke-player/README.md](karaoke-player/README.md)。
   **播放器显示**:①歌名/歌手显示采用入库保存值(`meta.json` 清洗+改名后),非 QRC 原文;
-  ②未演唱态（载入待唱）隐藏歌词、音准线和标题卡（`_ever_played` 标志），滚动歌单和礼物菜单仍按各自开关绘制。
+  ②未演唱态（载入待唱）隐藏歌词、音准线和标题卡（`_ever_played` 标志），滚动歌单、礼物菜单、点歌榜和送礼飘屏仍按各自开关绘制。
   ③窗口桌面位置记忆(拖动记住,显隐/服务重启后恢复到关闭时位置;`_saved_pos` + STATE `win_x/win_y` +
   pc-service `state_cache.json`,拉起时 `pos x y` 下发);④歌词+圆点换**经典 KTV 双色描边**(未唱白底黑边/
   已唱蓝底白边,外圈黑 keyline 保绿幕边界;`_outlined` 分层描边 `OW_BLACK=6/OW_WHITE=4`),圆点倒计时改**逐个消失

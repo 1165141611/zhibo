@@ -172,6 +172,7 @@ class HostMessages:
                 if self.update_images and event["kind"] == "gift":
                     # 独立模式等用户打开看板时可能已积攒多条消息，按接收时间判断是否相邻。
                     event["_gift_at"] = monotonic()
+                    event["_fly_combo"] = self.stream.feed.combo_serial
                 self.emit(event)
 
 

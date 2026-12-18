@@ -11,15 +11,16 @@
 
 ## 页面与操作
 
-两种模式都有「演唱」和「队列」。电脑直播始终有「遥控」，手机直播仅在设备有红外发射器时显示「遥控」。
+电脑直播底栏依次是「演唱」「队列」「待唱」「遥控」。手机直播保留「演唱」和「队列」，仅在设备有红外发射器时显示「遥控」。
 
 1. **演唱**是默认页，显示逐字歌词、音准线，可升降调、切换伴奏和原唱、前后跳 5 秒。电脑直播可切换五个声卡场景。手机直播支持红外时显示原音、唱歌、闪避和静音四个快捷键。
 2. **队列**可点歌、长按拖动重排等待歌曲、播放下一首或结束本首。
-3. **遥控**在电脑直播时提供 MIDI 长按归位或 VST3 连接与场景状态、评论点歌榜，以及 Studio One、滚动歌单、悬浮绿幕、音准线和礼物菜单的显隐开关。手机直播时这里是 DBS 二代声卡的红外面板。
+3. **待唱**汇总送礼达标后点歌的观众清单，可与电脑同步移除整份待唱。
+4. **遥控**在电脑直播时提供 MIDI 长按归位或 VST3 连接与场景状态、评论点歌榜、送礼飘屏，以及 Studio One、滚动歌单、悬浮绿幕、音准线和礼物菜单的显隐开关。手机直播时这里是 DBS 二代声卡的红外面板。
 
 各页都有可拖动的 **BGM 悬浮球**，点开可控制背景音乐和演唱联动。打开设置、同步页或点歌抽屉时暂时隐藏。
 
-**「礼物菜单」**控制绿幕上给观众看的礼物引导条。查看实际收礼、评论、在线人数和送礼观众点歌，请在 Windows「直播遥控 → 场控」打开[单屏看板](../live-remote/README.md#单屏看播windows可独立运行)。场控记录仅在电脑本机处理。观众投票不会自动把歌加入队列。
+**「礼物菜单」**控制绿幕上给观众看的礼物引导条。原始评论、收礼明细和在线人数只在电脑[单屏看板](../live-remote/README.md#单屏看播windows可独立运行)查看。手机可看送礼点歌的待唱清单，投票和送礼点歌均不会自动把歌加入队列。
 
 演唱页可直接打开点歌抽屉，关闭后留在原页。连点加歌时可用空格组合歌名和歌手关键词，列表会在键盘上方保留可滚动区域。
 电脑模式仅在 WebSocket 接受点歌请求后提示已发送，手机模式在本地入队后提示已加入。等待队列按可视范围渲染，拖动期间预览顺序，松手才提交。清空需确认，当前歌曲继续保留。
@@ -31,14 +32,32 @@
 
 > 早期安卓端用 `OverlayService` 把 WebView 叠在手机版 WeSing 上。现在两种模式都使用全屏原生 Compose，无需 scrcpy 投屏。
 
+### 待唱（电脑直播）
+
+1. 在电脑「场控」打开抖音网页、进入直播间并等到已连接。在「互动设置 → 礼物门槛」设置送礼点歌的门槛。手机连上电脑后，打开底栏 **待唱**。
+2. 每份达标送礼在该观众首次有效点歌后出现，按达标送礼时间先后排列。昵称旁显示送礼时间。再点歌会在同一份中追加备选，后续独立达标的礼物可另成一份。红色徽标显示待唱份数，清单为空时隐藏。
+3. 点右侧 **移除**，核对昵称、时间和歌曲后再点 **确认移除**。电脑确认后同步移除整份，当前演唱和播放队列不变。确认期间若该份补歌、已被移除或手机重连，会提示重新核对。如果确认刚发出时清单发生变化，手机保留电脑返回的新清单并提示核对，旧确认不会自动移除新内容。
+
+手机断开电脑或切换模式时清空内存中的清单。重连后重新同步，旧版电脑服务会显示升级提示。待唱内容不写入手机存储。电脑服务的 `/ws` 只为待唱额外通知版本号，手机在版本变化或重连时通过 `GET /pending-songs` 读取完整清单，包含短昵称、时间、备选歌名和必要的操作字段。使用时请连接可信局域网。
+
+连续补歌时，手机会先显示已收到的快照，再拉取最新一版。网络故障时保留上次已确认的清单，提示自动重试并暂停移除。重试间隔从 0.6 秒逐步加到最多 8 秒，等待期间收到多个新版时只重试最新一版。
+
 ### 评论点歌（电脑直播）
 
 1. 在电脑「管理 → 曲库管理」勾选歌单，在「场控」进入直播间并等到「已连接」。手机连上电脑后，进入 **遥控 → 评论点歌**，打开 **开启点歌榜**。旧版电脑服务没有该功能时，遥控页保留原有布局。
-2. 观众在评论区发歌名投票。每条最多一票，每人每首每轮最多三票。命中电脑端[点歌排除词](../live-remote/README.md#送礼点歌与复盘)或被演唱保护拦截的评论不计票。手机显示轮次、状态、第一名和后续队列，评论、观众身份和票数留在电脑。关掉开关会收起榜单、暂停收票，重新打开可继续本轮。已截止的榜单重新打开时仍保持截止。
+2. 观众在评论区发歌名投票。每条最多一票，每人每首每轮最多三票。命中电脑端[点歌排除词](../live-remote/README.md#送礼点歌与复盘)或被演唱保护拦截的评论不计票。手机显示轮次、状态、第一名和后续队列，投票明细和票数留在电脑。关掉开关会收起榜单、暂停收票，重新打开可继续本轮。已截止的榜单重新打开时仍保持截止。
 3. 有第一名时点 **截止投票** 冻结结果，再点 **设为下一首** 才会安排榜首曲目。已有当前曲时，榜首排在后续队列最前面。空闲时直接载入榜首并保持暂停，在「演唱」或「队列」可查看当前曲。「后续队列」只列出当前曲之后的歌。
 4. 点 **重置开新轮** 并确认，会清空本轮票数和每人每首的投票额度，按电脑当前歌单自动开榜。已排好的下一首保留。场控未连接或歌单为空时不能开新轮，仍可查看已有榜单并截止投票。
 
 手机与电脑断开时操作禁用，电脑继续计票，重连后同步。电脑场控与直播间断开时暂停计票，同房重连后可继续。关闭看播网页、离房、切房或重启电脑服务会清空本轮。手机直播模式不提供评论点歌榜。
+
+### 送礼飘屏（电脑直播）
+
+1. 手机连上电脑后，在 **遥控 → 送礼飘屏** 打开开关。可以提前开启，未进房时会提示「等待抖音网页连接」。
+2. 在电脑 **场控** 打开抖音网页并进入直播间，等到已连接。打开「悬浮绿幕」即可看到符合门槛的新礼物动画。无需打开单屏看板、点歌榜或静态礼物菜单。
+3. 在电脑 **场控 → 互动设置 → 礼物门槛** 设置飘屏门槛，在 **管理 → 绿幕样式 → 送礼飘屏** 调整样式并模拟送礼。模拟功能只在电脑提供。
+
+手机开关与电脑场控同步。手机与电脑断开时开关禁用，重连后按电脑状态显示。切换电脑后，旧连接迟到的状态和断线通知会被忽略。手机直播模式和旧版电脑服务不显示此项。飘屏协议只同步开关、抖音网页连接状态和操作令牌，送礼点歌的待唱清单单独获取。
 
 ## 手机直播模式(2026-10-11)
 
@@ -119,9 +138,11 @@ logcat 看 `wall/pos/drift/lat/hop`(通过:|drift|<30 ms、无欠载、ended 一
 | 路径 | 作用 |
 |---|---|
 | `ui/theme/` | `Color.kt` 定义配色，`Theme.kt` 定义深色主题和字号。 |
-| `net/RemoteClient.kt` | OkHttp WebSocket 客户端:连 `/ws`、解析 `state` JSON、自动重连;HTTP `GET /library`。 |
+| `net/RemoteClient.kt` | OkHttp 线程解析 WebSocket 消息，主线程按连接标识核验后更新状态。断线后等待 2 秒重连，手动断开或切换电脑会取消旧重连任务。曲库、歌词和待唱通过 HTTP 请求。 |
+| `model/PendingSongs.kt`、`net/PendingSongsSync.kt`、`ui/screens/PendingScreen.kt` | 待唱清单校验、版本同步、断线清理、逐份展示与移除确认。 |
 | `model/Models.kt` | 数据模型:`Mode`/`AppState`/`Song` 等;`LyricsJson.kt` 卡拉OK JSON 解析(远端/本地共用)。 |
 | `model/SongVote.kt`、`ui/screens/SongVoteCard.kt` | 评论点歌榜的控制状态、操作条件和遥控卡片。 |
+| `model/GiftFly.kt`、`ui/screens/RemoteScreen.kt` | 送礼飘屏的状态读取、过期操作拦截、遥控开关与场控连接提示。 |
 | `RemoteViewModel.kt` | 薄门面:按模式持有后端、聚合 state/library/lyrics/toast、转发指令;演唱↔BGM 联动边沿检测(两模式共用)。 |
 | `backend/` | `KaraokeBackend` 接口;`RemoteBackend`(PC 模式,原 ViewModel 主体);`LocalBackend`(手机模式:引擎+本地队列)。 |
 | `audio/` | 手机本地引擎:`Wsola`/`Resampler`/`PitchPipeline`(变调管线)、`PcmSource`(mmap)、`LocalEngine`(AudioTrack)、`EngineSelfTest`。 |
@@ -130,7 +151,7 @@ logcat 看 `wall/pos/drift/lat/hop`(通过:|drift|<30 ms、无欠载、ended 一
 | `ir/IrBlaster.kt` | DBS 声卡红外遥控:读 `assets/ir_codes.json`,NEC 扩展帧生成 + `ConsumerIrManager.transmit`。 |
 | `bgm/` | 手机模式 BGM 联动:`BgmSessionListener`(通知使用权锚点)、`BgmMediaControl`(媒体会话直控 QQ音乐)、`BgmAppVolume`(vivo 分应用音量 setParameters + 回读/渐变/兜底)、`BgmFocusLinker`(开唱渐降暂停/停唱恢复渐升编排 + 辅助焦点)。 |
 | `MainActivity.kt` | Compose 入口，按 `hasRemoteTab` 控制遥控页，管理模式选择、连接横幅、设置和同步页、悬浮 BGM、亮屏、Toast、自测 intent。 |
-| `ui/screens/` | `SingScreen` / `QueueScreen` / `RemoteScreen` + `PickerSheet`;`ModeSelectScreen`、`SettingsScreen`(模式切换)、`SyncScreen`。 |
+| `ui/screens/` | `SingScreen`、`QueueScreen`、`PendingScreen`、`RemoteScreen`、`PickerSheet`、`ModeSelectScreen`、`SettingsScreen`(模式切换)、`SyncScreen`。 |
 | `ui/components/IrKeys.kt` | 红外键按钮(三态:未录码/选中/按下闪烁)+ `rememberIrFlash`。 |
 | `ui/components/` | `KaraokeStage`(音准线+逐字歌词 Canvas)、`Playhead`(`rememberPlayhead` 驯化版 / `rememberEnginePlayhead` 引擎直读版 + `SmoothProgressBar`)、`BgmFab`(`compact` 手机模式)、通用卡片/胶囊/按钮。 |
 
@@ -227,6 +248,8 @@ logcat 看 `wall/pos/drift/lat/hop`(通过:|drift|<30 ms、无欠载、ended 一
 
 ## 实现与验证记录
 
+- **待唱和连接离线回归**在本目录运行 `./gradlew --offline :app:testDebugUnitTest --tests "com.example.liveremote.net.*" :app:assembleDebug`。用合成快照和排队回调覆盖大清单、同版去重、补歌、过期确认、切换电脑、旧连接回调、断线重连、旧服务和持续更新时的网络退避。
+- **送礼飘屏离线回归**使用 `./gradlew --offline :app:testDebugUnitTest --tests "com.example.liveremote.model.GiftFlyTest" :app:assembleDebug` 检查进房前预开、断线、字段异常、旧服务、重复操作和过期令牌。无需接入手机或直播间。
 - **评论点歌离线回归**在本目录运行 `./gradlew --offline :app:testDebugUnitTest --tests "com.example.liveremote.model.SongVoteTest" :app:assembleDebug`。使用模拟状态验证新旧服务、断线、开榜、截止、排歌和过期令牌，不连接直播间或手机。
 - **已落地(2026-07-13)**:据原型用 Compose 实现三页签 + WS 客户端,`assembleDebug` 通过出 APK。
   三页签 + 队列长按拖拽 + 点歌抽屉 + 遥控 + 悬浮 QQ音乐 + 演唱↔BGM 联动 + 设置全实现;

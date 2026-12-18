@@ -83,12 +83,15 @@ from desktop_dpi import enable_desktop_dpi_awareness, set_editor_geometry
 import app_icon
 from green_screen_style import (
     DEFAULT_GREEN_SCREEN_LAYOUT, DEFAULT_GREEN_SCREEN_STYLE, VOTE_TEXT_LIMITS, clean_vote_text,
+    FLY_COLORS, FLY_RANGES,
 )
+from gift_fly import GiftFly
+from pending_songs import PendingSongs
 from song_title import viewer_title
 from song_vote import SongVote, ballot
 from state_broadcast import StateBroadcaster
 
-from fastapi import FastAPI, WebSocket
+from fastapi import FastAPI, Header, Response, WebSocket
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import JSONResponse
 
@@ -410,6 +413,7 @@ _persist_lock = threading.Lock()
 _persist_ready = False
 _desktop_preferences = {}
 _song_vote_pos = list(DEFAULT_GREEN_SCREEN_LAYOUT["song_vote_pos"])
+_fly_pos = DEFAULT_GREEN_SCREEN_LAYOUT["fly_pos"]
 
 
 def _valid_coordinate(value):
@@ -438,6 +442,8 @@ def _save_persist():
                 "setlist_visible": bool(STATE.get("setlist_visible", True)),
                 **{key: int(STATE[key]) for key in _layout_defaults},
                 "song_vote_pos": _song_vote_pos,
+                "fly_pos": _fly_pos,
+                "gift_fly_enabled": _gift_fly.enabled,
                 "gifts": list(STATE.get("gifts", [])),
                 "gifts_visible": bool(STATE.get("gifts_visible", True)),
                 **{key: STATE[key] for key in DEFAULT_GREEN_SCREEN_STYLE},
@@ -456,7 +462,7 @@ def _save_persist():
 
 def _restore_persist():
     """启动时恢复上次的场景/静音记录/演唱音量(文件缺失或损坏则保持默认)。"""
-    global _persist_ready, _desktop_preferences, _song_vote_pos
+    global _persist_ready, _desktop_preferences, _song_vote_pos, _fly_pos
     _persist_ready = True            # 走过恢复流程(哪怕文件缺失=首次运行),之后才允许写盘
     try:
         with open(PERSIST_PATH, encoding="utf-8") as f:
@@ -471,6 +477,9 @@ def _restore_persist():
     panel_preferences = data.get("desktop_panel")
     if isinstance(panel_preferences, dict):
         _desktop_preferences = panel_preferences
+    _fly_pos = _vote_position(data.get("fly_pos"))
+    _gift_fly.enabled = data.get("gift_fly_enabled") is True
+    STATE["gift_fly"] = _gift_fly.remote
     # 旧版缓存中显式的 null 表示自动跟随。缺项或损坏则使用新布局。
     if "song_vote_pos" in data and data["song_vote_pos"] is None:
         _song_vote_pos = None
@@ -889,6 +898,8 @@ _player_audio_error = False
 # 让事件循环**永不**因阻塞的管道写而卡住(手机连点时尤其关键)。
 _player_io_exec = concurrent.futures.ThreadPoolExecutor(
     max_workers=1, thread_name_prefix="player-io")
+# 加载歌曲时播放器的管道可能暂时停读，真实飘屏最多占用两个待写批次。
+_fly_writes = threading.BoundedSemaphore(2)
 _studio_window_exec = concurrent.futures.ThreadPoolExecutor(
     max_workers=1, thread_name_prefix="studio-window")
 _tray_icon = None       # pystray 托盘图标(供刷新)
@@ -1169,6 +1180,21 @@ async def _drive_bgm(direction=None):
 
 def _handle_cmd(data):
     cmd = data.get("cmd")
+    if cmd == "pending_remove":
+        if not _pending_songs.submit(data.get("id")):
+            _broadcast()
+        return
+    if cmd == "gift_fly":
+        enabled, token = data.get("enabled"), data.get("token")
+        if type(enabled) is bool and isinstance(token, str) and token == STATE["gift_fly"]["token"]:
+            # 和桌面开关串行。队列里旧的手机指令不能覆盖用户刚做的修改。
+            def change():
+                if not _gift_fly.set_enabled(enabled, token=token):
+                    _threadsafe_broadcast()
+            _ui_post(change)
+        else:
+            _broadcast()
+        return
     if cmd == "song_vote":
         # 与评论同队列排队，截止、清票不会越过之前已收到的评论。处理完再回传新状态。
         if not _song_vote.submit(data.get("action"), data.get("token")):
@@ -1300,6 +1326,14 @@ async def ws_endpoint(ws: WebSocket):
     await _state_broadcaster.serve(ws, STATE, _receive_commands)
 
 
+@app.get("/pending-songs")
+def pending_songs(version: str = Header(default="", alias="X-Pending-Version")):
+    """安卓按最新版本拉取待唱摘要。无需跟随播放器的高频状态帧重复发送。"""
+    content = _pending_songs.read(version)
+    return Response(content=content, status_code=200 if content is not None else 409,
+                    media_type="application/json", headers={"Cache-Control": "no-store"})
+
+
 # 曲库列表(手机点歌用):返回 [{mid,title,artist}]。必须在 StaticFiles 挂载前注册。
 @app.get("/library")
 async def get_library():
@@ -1391,6 +1425,7 @@ _GP_CMD = {
     "lyric_pt": "lyric_font", "lyric_outline": "lyric_outline",
     "lyric_color": "lyric_color", "lyric_margin": "lyric_margin",
     "vote_scale": "vote_scale", **{key: key for key in VOTE_TEXT_LIMITS},
+    **{key: key for key in (*FLY_RANGES, *FLY_COLORS)},
 }
 # STATE 键 → (kind, lo, hi)，f 浮点、i 整数、c 颜色、s 单行文字
 _GP_RANGE = {
@@ -1401,6 +1436,8 @@ _GP_RANGE = {
     "lyric_pt": ("i", 16, 56), "lyric_outline": ("f", 0.0, 10.0),
     "lyric_color": ("c", 0, 0), "lyric_margin": ("i", 0, 320),
     "vote_scale": ("f", 0.4, 1.5),
+    **{key: ("f", *limits) for key, limits in FLY_RANGES.items()},
+    **{key: ("c", 0, 0) for key in FLY_COLORS},
     **{key: ("s", 0, limit) for key, limit in VOTE_TEXT_LIMITS.items()},
 }
 
@@ -1448,12 +1485,13 @@ def set_style(key, value, save=True):
 
 
 def restore_default_style():
-    """同时恢复四页样式和画布内位置，不改变显示开关、礼物内容和当前投票。"""
-    global _song_vote_pos, _layout_revision
+    """同时恢复五页样式和画布内位置，不改变显示开关、礼物内容和当前投票。"""
+    global _song_vote_pos, _layout_revision, _fly_pos
     with _layout_lock:
         STATE.update(DEFAULT_GREEN_SCREEN_STYLE)
         STATE.update(_layout_defaults)
         _song_vote_pos = list(DEFAULT_GREEN_SCREEN_LAYOUT["song_vote_pos"])
+        _fly_pos = DEFAULT_GREEN_SCREEN_LAYOUT["fly_pos"]
         _layout_revision += 1
         _player_send(f"style_reset {_layout_revision}")
     _save_persist()
@@ -1464,7 +1502,7 @@ def restore_default_style():
 def _player_reader(proc):
     """读播放器 stdout:VIS:0/1(可见性)、STATE {json}(进度/播放/调/原唱)。
     更新服务状态并推给客户端，同时处理唱完自动切歌。"""
-    global _player_audio_error, _song_vote_pos
+    global _player_audio_error, _song_vote_pos, _fly_pos
     prev_playing = False
     try:
         for line in proc.stdout:
@@ -1500,6 +1538,10 @@ def _player_reader(proc):
                         position = _vote_position(st.get("song_vote_pos"))
                         if position is not None and position != _song_vote_pos:
                             _song_vote_pos = position
+                            layout_changed = True
+                        fly_pos = _vote_position(st.get("fly_pos"))
+                        if fly_pos is not None and fly_pos != _fly_pos:
+                            _fly_pos = fly_pos
                             layout_changed = True
                 gv_before = STATE.get("gifts_visible")
                 px_before = STATE.get("player_x")
@@ -1600,6 +1642,8 @@ def start_player(*, show_on_start=False):
         send("performer " + str(STATE.get("performer", "八门官上")))
         _push_setlist(force=True, send=send)
         send("song_vote_pos auto" if _song_vote_pos is None else "song_vote_pos %d %d" % tuple(_song_vote_pos))
+        if _fly_pos is not None:
+            send("fly_pos %d %d" % tuple(_fly_pos))
         send(f"layout_revision {revision}")
         _push_vote(_song_vote.board, send=send)
         if show_on_start:
@@ -1804,6 +1848,8 @@ def _request_desktop_panel(*, toggle=False, activate=True, open_stage=False):
                 invoke=_invoke_desktop_action,
                 is_playing=lambda: STATE["k_playing"],
                 votes=_song_vote,
+                fly=_gift_fly,
+                pending=_pending_songs,
                 read_state=_desktop_snapshot, preferences=_desktop_preferences,
                 save_preferences=_save_desktop_preferences, on_visibility=_set_desktop_visibility,
             )
@@ -1934,6 +1980,28 @@ def _schedule_winner(mid, title):
 
 _song_vote = SongVote(_publish_vote, _schedule_winner)
 STATE["song_vote"] = _song_vote.remote
+
+
+def _publish_fly(remote, save):
+    STATE["gift_fly"] = remote
+    if save:
+        _save_persist()
+    if _desktop_panel is not None:
+        _desktop_panel.sync_gift_fly()
+    _threadsafe_broadcast()
+
+
+_gift_fly = GiftFly(lambda cmd: _player_send(cmd), _publish_fly)
+STATE["gift_fly"] = _gift_fly.remote
+
+
+def _publish_pending(version):
+    STATE["pending_version"] = version
+    _threadsafe_broadcast()
+
+
+_pending_songs = PendingSongs(_publish_pending)
+STATE["pending_version"] = _pending_songs.version
 _last_setlist_pushed = None
 _setlist_lock = threading.Lock()
 
@@ -2807,7 +2875,7 @@ def _player_write(cmd):
     """只有管道工作线程写 stdin，播放器退出时一次点按即可拉起并显示。"""
     proc = _player_proc
     if proc is None or proc.poll() is not None:
-        if cmd == "toggle":
+        if cmd in ("toggle", "show"):
             start_player(show_on_start=True)
         return
     try:
@@ -2818,10 +2886,29 @@ def _player_write(cmd):
             LOG.exception("[PLAYER] 写入播放器管道失败")
 
 
+def _write_fly_batch(cmd, expires, token):
+    try:
+        # 排队时若关闭再打开、断线或切房，不让旧批次在 clear 前短暂露出。
+        if time.monotonic() < expires and token == STATE["gift_fly"]["token"]:
+            _player_write(cmd)
+    finally:
+        _fly_writes.release()
+
+
 def _player_send(cmd):
     """异步、有序地把指令投递给播放器:提交到单线程 IO 执行器,立即返回,不阻塞调用方。
     这样事件循环(_handle_cmd)和读取线程(k_play_next 自动下一首)都不会被管道背压卡住。
     单线程 FIFO 天然保证 load→show→play 等指令顺序不乱。"""
+    if cmd.startswith("gift_fly ["):
+        # 只限制实时动效。关开关、模拟预览、伴奏和样式控制始终优先保证投递。
+        if not _fly_writes.acquire(blocking=False):
+            return False
+        try:
+            _player_io_exec.submit(_write_fly_batch, cmd, time.monotonic() + 2, STATE["gift_fly"]["token"])
+        except RuntimeError:
+            _fly_writes.release()
+            return False
+        return True
     try:
         _player_io_exec.submit(_player_write, cmd)
     except Exception:
@@ -3425,7 +3512,7 @@ def _open_style_window(selftest=False):
             root = app_icon.create_tk_root() if selftest else tk.Toplevel(_ui_root)
             root.title("绿幕样式控制")
             ui.install(root)
-            set_editor_geometry(root, 500, 364, minimum=(456, 334))
+            set_editor_geometry(root, 552, 452, minimum=(506, 430))
             _style_root = root
             if not selftest:
                 def _on_closed():
@@ -3519,6 +3606,10 @@ def _open_style_window(selftest=False):
                 if key is None:
                     return card
 
+                color_button(head, key, "描边色", title + "描边颜色")
+                return card
+
+            def color_button(head, key, label, title):
                 swatch = tk.PhotoImage(master=root, width=px(14), height=px(14))
 
                 def _sync(value):
@@ -3526,7 +3617,7 @@ def _open_style_window(selftest=False):
                     button.configure(text=f"  {value.upper()}")
 
                 def _pick():
-                    result = colorchooser.askcolor(color=STATE[key], parent=root, title=f"{title}描边颜色")
+                    result = colorchooser.askcolor(color=STATE[key], parent=root, title=title)
                     if result and result[1] and root.winfo_exists():
                         _sync(result[1])
                         _commit(key, result[1])
@@ -3534,11 +3625,10 @@ def _open_style_window(selftest=False):
                 button = ui.button(head, "", _pick, image=swatch, compound="left", padx=px(8), pady=px(3),
                                    font=ui.font(root, 12))
                 button.pack(side="right")
-                tk.Label(head, text="描边色", fg=ui.MUTED, bg=ui.CARD,
+                tk.Label(head, text=label, fg=ui.MUTED, bg=ui.CARD,
                          font=ui.font(root, 12)).pack(side="right", padx=px(6))
                 sync_controls[key] = _sync
                 _sync(STATE[key])
-                return card
 
             def text_row(parent, row, label, key):
                 limit = VOTE_TEXT_LIMITS[key]
@@ -3597,6 +3687,38 @@ def _open_style_window(selftest=False):
                      font=ui.font(root, 11), bg=ui.CARD, fg=ui.MUTED).grid(
                          row=4, column=0, columnspan=3, sticky="w", pady=(px(6), 0))
 
+            fly = section("送礼飘屏", "在绿幕上拖动飘屏定位", "music", "fly_color")
+            slider_row(fly, 1, "整体大小", "fly_scale", 1, percent=True)
+            slider_row(fly, 2, "时长（秒）", "fly_duration", .1)
+            slider_row(fly, 3, "动画强度", "fly_intensity", 5, percent=True)
+            slider_row(fly, 4, "描边粗细", "fly_outline", .1)
+            colors = tk.Frame(fly, bg=ui.CARD)
+            colors.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(px(4), px(9)))
+            color_button(colors, "fly_gift_color", "礼物", "飘屏礼物与数量颜色")
+            color_button(colors, "fly_name_color", "昵称", "飘屏昵称颜色")
+            tk.Label(colors, text="文字颜色", bg=ui.CARD, fg=ui.MUTED).pack(side="left")
+
+            def _demo(mode):
+                if mode != "stop":
+                    # 预览独立于网页与收礼开关，主动打开绿幕，不改变伴奏或开关状态。
+                    if not STATE.get("player_visible"):
+                        _player_send("show")
+                _player_send("gift_fly demo " + mode)
+
+            tk.Frame(fly, height=1, bg=ui.LINE).grid(row=6, column=0, columnspan=3, sticky="ew")
+            demos = tk.Frame(fly, bg=ui.CARD)
+            demos.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(px(9), px(4)))
+            tk.Label(demos, text="模拟送礼", font=ui.font(root, 13, True),
+                     fg=ui.TEXT, bg=ui.CARD).pack(side="left", padx=(0, px(8)))
+            for label, mode in (("普通", "normal"), ("连击", "combo"), ("百币", "shine"),
+                                ("千币", "grand"), ("双条", "pair"), ("停止预览", "stop")):
+                ui.button(demos, label, lambda m=mode: _demo(m), kind="quiet" if mode == "stop" else "normal",
+                          padx=px(6), pady=px(4), font=ui.font(root, 12)).pack(
+                              side="left", fill="x", expand=True, padx=(px(5), 0))
+            tk.Label(fly, text="无需开播，不计入收礼。预览会显示在绿幕上，推流时观众也能看到。",
+                     font=ui.font(root, 11), bg=ui.CARD, fg=ui.WARN).grid(
+                         row=8, column=0, columnspan=3, sticky="w", pady=(px(3), 0))
+
             def _switched(_):
                 selected = pages.index("current")
                 if selected != pages.index(vote):
@@ -3632,7 +3754,7 @@ def _open_style_window(selftest=False):
             def _confirm_reset():
                 confirmed = messagebox.askyesno(
                     "恢复默认样式",
-                    "将四页样式、榜单两行标题和绿幕内的拖动位置全部恢复默认吗？\n"
+                    "将五页样式、榜单两行标题和绿幕内的拖动位置全部恢复默认吗？\n"
                     "礼物内容、显示开关、窗口位置和当前投票保持不变。",
                     parent=root, icon=messagebox.WARNING, default=messagebox.NO,
                 )

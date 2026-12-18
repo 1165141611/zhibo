@@ -22,6 +22,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.liveremote.model.AppState
 import com.example.liveremote.model.VoteAction
+import com.example.liveremote.model.canSetGiftFly
 import com.example.liveremote.ui.components.HoldToConfirmButton
 import com.example.liveremote.ui.components.IrKeyButton
 import com.example.liveremote.ui.components.rememberIrFlash
@@ -47,6 +48,7 @@ fun RemoteScreen(
     onSetlist: () -> Unit,
     onGifts: () -> Unit,
     onSongVote: (VoteAction, String) -> Unit,
+    onGiftFly: (Boolean, String) -> Unit,
     onOpenSettings: () -> Unit,
     irGroups: List<com.example.liveremote.ir.IrBlaster.Group> = emptyList(),   // 手机模式:声卡红外键位(分组→行列)
     irEnabled: Set<String> = emptySet(),          // 已配码的键
@@ -97,7 +99,7 @@ fun RemoteScreen(
 
       // 预留可滚动的底部空间，让最末开关可滚到默认 BGM 悬浮球上方。
       Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())
-          .padding(start = 16.dp, end = 16.dp, bottom = if (st.songVote != null) 144.dp else 22.dp)) {
+          .padding(start = 16.dp, end = 16.dp, bottom = if (st.songVote != null || st.giftFly != null) 144.dp else 22.dp)) {
         SectionLabel(if (st.studioMode == "vst3") "声卡场景 · VST3" else "声卡场景", Modifier.padding(bottom = 12.dp))
         when {
             st.studioProblem.isNotBlank() -> Text(st.studioProblem, color = C.Warn, fontSize = F.sub)
@@ -117,6 +119,7 @@ fun RemoteScreen(
         }
 
         SongVoteCard(st, onSongVote)
+        GiftFlyRow(st, onGiftFly)
 
         SectionLabel("窗口开关", Modifier.padding(top = 22.dp, bottom = 12.dp))
         Column(
@@ -129,6 +132,34 @@ fun RemoteScreen(
             WindowRow("礼物菜单 显示/隐藏", st.giftsVisible, onGifts, divider = false)
         }
       }
+    }
+}
+
+@Composable
+private fun GiftFlyRow(st: AppState, onChange: (Boolean, String) -> Unit) {
+    val fly = st.giftFly ?: return
+    val status = when {
+        !st.connected -> "与电脑断开，等待重连"
+        fly.token.isBlank() -> "正在同步送礼飘屏…"
+        !fly.stageConnected -> if (fly.enabled) "已开启，等待抖音网页连接" else "未连接抖音网页，可提前开启"
+        !fly.enabled -> "抖音网页已连接"
+        !st.playerVisible -> "请打开下方的「悬浮绿幕」"
+        else -> "达标礼物将在绿幕上显示"
+    }
+    val active = fly.enabled && fly.stageConnected && st.playerVisible && st.connected
+    val shape = RoundedCornerShape(16.dp)
+    Row(
+        Modifier.fillMaxWidth().padding(top = 10.dp)
+            .background(C.Card, shape).border(1.dp, C.Stroke, shape).padding(15.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f).padding(end = 10.dp)) {
+            Text("送礼飘屏", color = C.Text, fontSize = F.body)
+            Text(status, color = if (active) C.Accent else C.TextDim,
+                fontSize = F.sub, modifier = Modifier.padding(top = 4.dp))
+        }
+        ToggleSwitch(fly.enabled, { onChange(!fly.enabled, fly.token) }, "送礼飘屏",
+            enabled = st.canSetGiftFly(!fly.enabled, fly.token))
     }
 }
 
