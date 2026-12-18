@@ -6,6 +6,7 @@ import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+import weakref
 
 import numpy as np
 
@@ -132,6 +133,77 @@ class OutputTests(unittest.TestCase):
 
 
 class PCMTests(unittest.TestCase):
+    def test_compact_and_float_sources_play_identically_with_pitch_and_volume(self):
+        # 覆盖 -32768、32767、短尾、变调块边界、非整除回调帧数和静音。
+        source = np.arange(-32768, 32768, dtype=np.int16).reshape(-1, 2)[:-13]
+        normalized = source.astype(np.float32) / 32768.0
+
+        def play(data, key):
+            engine = AudioEngine(data, start_stream=False)
+            self.assertIs(engine.source, data)
+            try:
+                engine.set_semitones(key)
+                engine.set_playing(True)
+                result = []
+                deadline = time.monotonic() + 3
+                while engine.playing:
+                    self.assertLess(time.monotonic(), deadline)
+                    if engine._q.qsize() < 3 and engine._prod_pos < len(data):
+                        time.sleep(.001)
+                        continue
+                    engine.set_volume((100, 88, 0)[len(result) % 3])
+                    out = np.empty((1301, 2), np.float32)
+                    engine._cb(out, len(out), None, None)
+                    result.append(out)
+                self.assertTrue(engine.ended)
+                count = engine._out
+                engine.set_playing(True)
+                self.assertFalse(engine.ended)
+                self.assertEqual(engine.current_ms(), 0)
+                return np.concatenate(result), count
+            finally:
+                engine.close()
+                engine._producer.join(timeout=2)
+
+        for key in (0, 3, -5):
+            with self.subTest(key=key):
+                floats, frames = play(normalized, key)
+                compact, count = play(source, key)
+                self.assertEqual(count, frames)
+                np.testing.assert_array_equal(compact, floats)
+                if not key:
+                    self.assertEqual(count, len(source))
+                    for i, start in enumerate(range(0, count, 1301)):
+                        part = normalized[start:start + 1301]
+                        gain = AudioEngine._gain_for((100, 88, 0)[i % 3])
+                        np.testing.assert_array_equal(compact[start:start + len(part)], part * gain)
+                    self.assertFalse(compact[count:].any())
+
+    def test_compact_track_switch_seek_and_unload(self):
+        engine = AudioEngine(np.empty((0, 2)), start_stream=False)
+        self.addCleanup(engine.close)
+        source = np.arange(60000, dtype=np.int16).reshape(-1, 2)
+        engine.load(source)
+        engine.seek_to_ms(100)
+        vocal = -source
+        engine.swap_buffer(vocal)
+        self.assertIs(engine.source, vocal)
+        engine.set_playing(True)
+        deadline = time.monotonic() + 2
+        while not engine._q.full() and time.monotonic() < deadline:
+            time.sleep(.001)
+        out = np.empty((1024, 2), np.float32)
+        engine._cb(out, len(out), None, None)
+        np.testing.assert_array_equal(out, vocal[4410:4410 + len(out)].astype(np.float32) / 32768)
+        ref = weakref.ref(vocal)
+        del vocal
+        engine.load(np.empty((0, 2), np.float32))
+        self.assertIsNone(ref())
+        self.assertFalse(engine.playing)
+        self.assertFalse(engine.ended)
+        self.assertEqual(engine.duration_ms(), 0)
+        self.assertEqual(engine.current_ms(), 0)
+
     def test_producer_wakes_for_play_seek_and_exit(self):
         source = np.arange(44100 * 2, dtype=np.float32).reshape(-1, 2) / 88200
         engine = AudioEngine(source, start_stream=False)
@@ -151,6 +223,7 @@ class PCMTests(unittest.TestCase):
             np.testing.assert_array_equal(output, source[i * 1024:(i + 1) * 1024])
         engine.set_playing(False)
         engine._cb(output, len(output), None, None)
+        self.assertFalse(engine.ended)
         self.assertFalse(output.any())
         engine.seek_to_ms(100)
         engine.toggle()
@@ -170,6 +243,9 @@ class PCMTests(unittest.TestCase):
                 encoded.tofile(path)
                 expected = mono[:count // 2 * 2].reshape(-1, 2).astype(np.float32) / 32768.0
                 np.testing.assert_array_equal(load_pcm(path), expected)
+                track = load_pcm(path, compact=True)
+                self.assertEqual(track.dtype, np.int16)
+                np.testing.assert_array_equal(track.astype(np.float32) / 32768, expected)
 
 
 class PlayerTests(unittest.TestCase):
@@ -186,6 +262,7 @@ class PlayerTests(unittest.TestCase):
         with patch.object(self.player, "Song") as song:
             song.return_value.accompany.return_value = [1]
             self.player._prepare_song("abc", options, engine)
+            self.assertTrue(song.call_args.kwargs["compact"])
             engine.prepare_output.assert_called_once_with("耳机", None)
             self.player._prepare_song('{"mid":"abc","output_name":null}', options, engine)
             engine.prepare_output.assert_called_with(None, None)

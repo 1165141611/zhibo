@@ -37,6 +37,8 @@ from service_log import LOG
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 _session = None
 if __name__ == "__main__":
+    # 主服按需导入 NumPy，播放器和试听子进程也继承此默认值。保留自定义并行设置。
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
     _session = service_log.ServiceLog(BASE_DIR)
     _session.install()
 
@@ -161,18 +163,19 @@ def _ui_thread_main():
     desktop_theme.install(_ui_root)
     _ui_thread_id = threading.get_ident()
 
-    def _drain():
+    def _drain(delay=15):
         # 每次处理一个窗口操作，给前一个窗口的映射和绘制留出事件循环。
         try:
             fn = _ui_queue.get_nowait()
         except queue.Empty:
-            pass
+            delay = min(45, delay + 15)
         else:
+            delay = 15
             try:
                 fn()
             except Exception:
                 LOG.exception("[UI] 窗口任务异常")
-        _ui_root.after(15, _drain)
+        _ui_root.after(delay, _drain, delay)
 
     _ui_root.after(0, _drain)
     try:
@@ -234,14 +237,10 @@ def _tk_win_close_guard(root, on_closed):
     root.bind("<Destroy>", _on_destroy, add="+")
 
 
-def _prewarm_qqmusic():
-    """启动时后台预热 `import qqmusic_import`(连带 numpy/niquests/qqmusic_api,冷导入合计 ~0.7s+,
-    实运行 GIL 负载下更久)。预热后填进 sys.modules,QQ 页签首次构建时的 import 变成瞬时命中,
-    不再让扫描窗在 Tk 线程上同步等这一串导入(那正是"打开扫描窗要卡好几秒"的主因)。"""
-    try:
-        import qqmusic_import  # noqa: F401
-    except Exception:
-        LOG.exception("[QQ] 预热导入失败，打开 QQ 页签时再试")
+def _load_qq_import(_post, _stopped):
+    """只在首次切到在线导入页时，由后台线程加载搜索、下载与音频依赖。"""
+    import qqmusic_import
+    return qqmusic_import
 
 
 def _tk_window_thread(fn):
@@ -1348,11 +1347,12 @@ async def get_library():
 
 # 卡拉OK数据(手机演唱页用):某首歌的 QRC 逐字时间轴 + .note 音高线(归一化)。
 @app.get("/song/{mid}/karaoke")
-async def get_song_karaoke(mid: str):
-    data = karaoke_data.song_karaoke(mid)
+def get_song_karaoke(mid: str):
+    # 同步路由由 FastAPI 在线程池执行。文件读取、歌词解析和 JSON 编码都不占用 WS 事件循环。
+    data = karaoke_data.song_karaoke_json(mid)
     if data is None:
         return JSONResponse({"error": "not found"}, status_code=404)
-    return data
+    return Response(content=data, media_type="application/json")
 
 
 # 手机直播模式:曲库清单 + PCM 流式解密下载(Range 续传),见 phone_sync.py。必须在 StaticFiles 挂载前注册。
@@ -1504,6 +1504,7 @@ def _player_reader(proc):
     更新服务状态并推给客户端，同时处理唱完自动切歌。"""
     global _player_audio_error, _song_vote_pos, _fly_pos
     prev_playing = False
+    last_ended_mid = None
     try:
         for line in proc.stdout:
             if proc is not _player_proc:
@@ -1572,15 +1573,18 @@ def _player_reader(proc):
                         or STATE.get("player_x") != px_before
                         or STATE.get("player_y") != py_before):
                     _save_persist()
-                # 结束检测:曾在播、现在停、且已到尾 → 切到下一首**开头并暂停**(不自动开唱)。
+                # 以音频队列自然耗尽为准，避免尾奏中手动暂停被误判为结束并卸载。
+                # 只有不报告 ended 的旧播放器才使用位置阈值。
                 # 只在"结束的正是当前曲"时才自动切,避免与手动切歌(事件循环线程)撞车导致跳一首。
-                ended = (prev_playing and not playing and not st.get("audio_error")
-                         and st["dur"] > 0 and st["pos"] >= st["dur"] - 800)
+                finished = (st["ended"] is True if "ended" in st else
+                            prev_playing and st["dur"] > 0 and st["pos"] >= st["dur"] - 800)
+                ended_mid = st.get("mid") if finished and not playing and not st.get("audio_error") else None
                 prev_playing = playing
-                if ended:
+                if ended_mid and ended_mid != last_ended_mid:
                     with _queue_lock:
-                        if _now_mid is not None and st.get("mid") == _now_mid:
+                        if ended_mid == _now_mid:
                             k_advance_paused()
+                last_ended_mid = ended_mid
                 _threadsafe_broadcast()
     except Exception:
         LOG.exception("[PLAYER] 读取播放器管道失败")
@@ -2624,15 +2628,20 @@ def _open_scan_window():
 
         # QQ 首次切入时才构建。登录、搜索、试听及入库共用一个忙碌状态。
         def _build_online(_event):
-            nonlocal qq, qq_module
+            nonlocal qq
             mark(tab_buttons, nb.index("current"))
             if nb.index("current") != 1 or qq is not None:
                 return
             qq = ImportPage(qq_frame, online=True, preview=lambda song: _preview_song(qq, song),
                             confirm=lambda songs: _import(qq, songs), background=_window_background, close=_close)
             qq.pack(fill="both", expand=True)
+            qq.results.message("正在加载 QQ 音乐导入功能…")
+            qq.run("正在加载 QQ 音乐导入功能…", _load_qq_import, _online_loaded)
+
+        def _online_loaded(pending):
+            nonlocal qq_module
             try:
-                import qqmusic_import as qq_module
+                qq_module = pending.result()
             except Exception as exc:
                 qq.status(f"请检查 qqmusic-api-python 的安装。{exc}", ui.DANGER)
                 qq.results.message("QQ 音乐模块未就绪")
@@ -2744,7 +2753,8 @@ def _open_scan_window():
             qq.controls.append(login_btn)
             if _refresh_login():
                 qq.results.message("输入歌曲名或歌手，按回车搜索")
-                keyword.focus_set()
+                if nb.index("current") == 1:
+                    keyword.focus_set()
             else:
                 qq.results.message("扫码登录后，可搜索歌曲或歌手")
             qq.status("试听使用单独的输出设置，确认入库后才下载完整音频")
@@ -2956,7 +2966,7 @@ def k_advance_paused():
         _player_load(_now_mid)             # load + 应用曲库存的默认调式
     else:
         _now_mid = None
-        _player_send("pause")
+        _player_send("unload")
     _sync_queue_state()
 
 
@@ -2971,7 +2981,7 @@ def k_play_next():
         _player_send("play")
     else:
         _now_mid = None
-        _player_send("pause")
+        _player_send("unload")
     _sync_queue_state()
 
 
@@ -4123,7 +4133,6 @@ def main():
     if options.resume_paused:
         _resume_paused(options.resume_paused[0], position)
     _start_bgm_vol_poller()   # 周期回读 QQ音乐 音量 → 反向同步到手机(PC 上手动改音量也能同步)
-    threading.Thread(target=_prewarm_qqmusic, daemon=True).start()  # 预热 QQ 导入(消除首开扫描窗几秒卡顿)
     try:
         _pycaw_exec.submit(_qq_vols_cached)   # 后台预热会话缓存:让首次播放/暂停渐变不必现场枚举
     except Exception:

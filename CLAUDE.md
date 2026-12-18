@@ -108,7 +108,7 @@
 | 待唱清单 | [GiftRequests](live-remote/pc-service/mate_requests.py) 按礼物首次达标的先后排序，第一次有效点歌才显示。控制台看板取前 80 份。[PendingSongs](live-remote/pc-service/pending_songs.py) 只把版本号放入 `/ws` 状态，安卓通过 `GET /pending-songs` 读取摘要。`pending_remove` 经场控收件队列，按该份清单的最新令牌核销。用模拟数据验证补歌、重连、移除、换房和红点。 |
 | 价格和在线人数 | `DyEvents._gift_details` 优先读推送 `gift.diamondCount`，缺失时按唯一 ID 和名称查本机目录正价。名称为空或为「礼物」时可由唯一 ID 补名，有明确名称冲突时不得猜价。右侧显示该行件数 × 单价，未知留空。左栏标题用实时在线人数，断线清空，零人和未知分开。 |
 | 演唱保护 | 控制台的 `mate_stage.SingingProtection` 读绿幕播放器回报的 `k_playing`，不依赖窗口显隐或场景。开启且播放时不画人数，按接收时的词表过滤评论正文。开关和词表随本机桌面偏好保存，互动和词表不进 `/ws`。 |
-| 预览和绘制 | `mate_source.py` 定位未最小化的直播伴侣，`mate_thumbnail.py` 通过 DWM 显示预览。网页默认「仅收互动」。`StageControl._poll` 在 Tk 线程分批消费队列，`BoardRefresh` 合并密集绘制，`mate_feed.py` 按行绘制，`mate_palette.py` 和 `mate_art.py` 负责表情匹配和图片缓存。工作线程不要直接操作 Tk。高峰场景使用 [bench_board.py 离线压测](live-remote/pc-service/dy_view/README.md#看板性能与离线压测)。 |
+| 预览和绘制 | `mate_source.py` 定位未最小化的直播伴侣，`mate_thumbnail.py` 通过 DWM 显示预览。网页默认「仅收互动」。`StageControl._poll` 在 Tk 线程分批消费队列，`BoardRefresh` 合并密集绘制，`mate_feed.py` 按行绘制，`mate_palette.py` 和 `mate_art.py` 负责表情匹配和图片缓存。工作线程不要直接操作 Tk。高峰场景使用 [bench_board.py 离线压测](live-remote/pc-service/dy_view/README.md#看板性能与离线压测)。涉及播放器和看板共同负载时可跑[联合压测](live-remote/pc-service/dy_view/README.md#看板与播放器联合压测)。 |
 
 在 `live-remote/pc-service/` 跑离线回归，无需登录、开播或送礼。
 
@@ -141,6 +141,7 @@ WebView2 只用专属登录配置，勿把 Cookie、原始消息帧、观众资�
   跨重启缓存(MIDI 场景/音量/Studio显隐/音准线显隐/字体/歌单)存 `state_cache.json`。
   **点歌逻辑打磨(2026-07-15)**:空队列点第一首也不自动开唱(`k_enqueue` 空闲时只 `load` 载入开头暂停),
   与"唱完切下首暂停"一致,首歌待唱期间 BGM 顶着、主播手动按播放开唱。
+  唱完或跳过最后一首时用 `unload` 释放当前音频。普通暂停、待唱和隐藏窗口仍保留音频。播放器内部存储 int16 双轨，生产者按块转 float32，见[无声压测](karaoke-player/README.md#音频内存与无声压测)。
   **曲库导入**通过主窗口「管理 → 扫描导入」手动发起，从两端读取缓存
   (PC 缓存 `library.scan_pc` + 手机全民K歌 `mobile_import.scan_phone`,adb 拉取 + `mobile_convert.py` 子进程解密)
   → 去重 → **多选可编辑表格**（`import_results.py` 共用一个行内编辑框修改歌名和歌手）→ 勾选入库(`library.import_candidate`)。

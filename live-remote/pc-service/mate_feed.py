@@ -21,14 +21,17 @@ _GIFT_TEXT = "#FFC0CE"
 _GLYPH = r"[\U0001f000-\U0001faff\u2600-\u27bf\u2300-\u23ff]\ufe0f?[\U0001f3fb-\U0001f3ff]?"
 _EMOJI = (r"[\U0001f1e6-\U0001f1ff]{2}|[0-9#*]\ufe0f?\u20e3|"
           + _GLYPH + r"(?:\u200d" + _GLYPH + r")*")
+_PLAIN = re.compile(_EMOJI + r"|\n")
 
 
 def fragments(text, emotes):
     """优先按本条消息的抖音图片切分，再识别 Unicode 表情和普通文本。"""
-    names = sorted((name for name in emotes if name), key=len, reverse=True)
-    pattern = "|".join([*(re.escape(name) for name in names), _EMOJI, r"\n"])
+    pattern = _PLAIN
+    if emotes:
+        names = sorted((name for name in emotes if name), key=len, reverse=True)
+        pattern = re.compile("|".join([*(re.escape(name) for name in names), _PLAIN.pattern]))
     start = 0
-    for match in re.finditer(pattern, text):
+    for match in pattern.finditer(text):
         if start < match.start():
             yield "text", text[start:match.start()]
         token = match.group()
@@ -172,14 +175,52 @@ class _Row:
     height: int = 0
     index: int | None = None
     y: int = 0
-    photos: list = field(default_factory=list)
-    pending: set = field(default_factory=set)
+    parts: list = field(default_factory=list)
+    ids: list = field(default_factory=list)
+    pending: set | None = None
+
+    def add(self, kind, coords, *options):
+        # 行内坐标与滚动位置无关。options 本身持有图片引用。
+        self.parts.append((kind, coords, options))
+
+    @staticmethod
+    def _place(coords, top):
+        if len(coords) == 2:
+            return coords[0], coords[1] + top
+        return tuple(value + top if i % 2 else value for i, value in enumerate(coords))
+
+    def draw(self, canvas, previous, y, shift):
+        """同位置旧行已经退出视口时，复用结构相同的图元。只提交实际变化的属性。"""
+        call, widget = canvas.tk.call, canvas._w
+        if (previous and previous.event["kind"] == self.event["kind"]
+                and len(previous.parts) == len(self.parts)
+                and all(a[0] == b[0] for a, b in zip(previous.parts, self.parts))):
+            self.ids, self.tag, self.y = previous.ids, previous.tag, previous.y
+            for item, old, new in zip(self.ids, previous.parts, self.parts):
+                if old[1] != new[1]:
+                    call(widget, "coords", item, *self._place(new[1], self.y + shift))
+                if old[2] != new[2]:
+                    options = new[2]
+                    if new[0] == "text" and old[2][:-2] == options[:-2]:
+                        options = options[-2:]
+                    call(widget, "itemconfigure", item, *options)
+            return False
+        if previous:
+            previous.hide(canvas)
+        self.y = y
+        tags = (self.tag, "feed", f"event{self.index}")
+        for kind, coords, options in self.parts:
+            item = call(widget, "create", kind, *self._place(coords, y + shift), *options, "-tags", tags)
+            self.ids.append(item)
+        return True
 
     def hide(self, canvas):
         if self.index is not None:
-            canvas.delete(self.tag)
-            self.photos.clear()
-            self.pending.clear()
+            if self.ids:
+                canvas.delete(self.tag)
+                self.ids.clear()
+            self.parts.clear()
+            self.pending = None
             self.index = None
 
 
@@ -217,7 +258,8 @@ class Feed:
 
     @property
     def images(self):
-        return [photo for rows in self._rows.values() for row in rows.values() for photo in row.photos]
+        return [options[-1] for rows in self._rows.values() for row in rows.values()
+                for kind, _, options in row.parts if kind == "image"]
 
     def _ready(self):
         """预热、徽章、表情共用缓存。只重画本次等到图片或确认失败的行。"""
@@ -226,7 +268,7 @@ class Feed:
         dirty = False
         for rows in self._rows.values():
             for row in rows.values():
-                if any(not self.art.is_pending(url) for url in row.pending):
+                if row.pending and any(not self.art.is_pending(url) for url in row.pending):
                     row.key = None
                     dirty = True
         if dirty:
@@ -235,6 +277,8 @@ class Feed:
     def _image(self, url, height, width):
         photo = self.art.get(url, height, width)
         if photo is None and self.art.is_pending(url):
+            if self._painting.pending is None:
+                self._painting.pending = set()
             self._painting.pending.add(url)
         return photo
 
@@ -289,25 +333,24 @@ class Feed:
         self.owner.offset[kind] = max(0, self.owner.offset[kind] + (step if delta > 0 else -step))
         self.owner.draw()
 
-    def picture(self, c, tag, x, y, photo):
-        self._painting.photos.append(photo)
-        c.create_image(x, y, image=photo, anchor="w", tags=(tag, "feed"))
+    def picture(self, x, y, photo):
+        self._painting.add("image", (x, y), "-anchor", "w", "-image", photo)
         return x + photo.width()
 
-    def text(self, c, tag, x, y, text, font, color):
-        c.create_text(x, y, text=text, font=font, fill=color, anchor="w", tags=(tag, "feed"))
+    def text(self, x, y, text, font, color):
+        self._painting.add("text", (x, y), "-anchor", "w", "-font", font, "-fill", color, "-text", text)
         return x + font.measure(text)
 
-    def badge(self, c, tag, x, y, text, color):
+    def badge(self, x, y, text, color):
         face = self.font(13, True)
         radius = self.px(10)
         right = x + face.measure(text) + 2 * radius
-        c.create_line(x + radius, y, right - radius, y, width=radius * 2, capstyle="round",
-                      fill=color, tags=(tag, "feed"))
-        self.text(c, tag, x + radius, y, text, face, "white")
+        self._painting.add("line", (x + radius, y, right - radius, y), "-width", radius * 2,
+                           "-capstyle", "round", "-fill", color)
+        self.text(x + radius, y, text, face, "white")
         return right
 
-    def identity(self, c, tag, row, y, reserve=0):
+    def identity(self, row, y, reserve=0):
         """使用推送的原始徽章顺序。图片缺失或还未载入时显示对应的等级数字。"""
         x, gap = self.pad, self.px(4)
         end = self.w - self.pad - reserve
@@ -318,7 +361,7 @@ class Feed:
             # 评论为冒号和首个表情留位。其他行按实际内容预留动作或金额的宽度。
             end -= self.font(18, True).measure("：") + self.px(30)
         if not request and row.get("snapshot") and self.w > self.px(275) and end - x >= self.px(75):
-            x = self.text(c, tag, x, y, "已有", self.font(12), ui.DIM) + gap
+            x = self.text(x, y, "已有", self.font(12), ui.DIM) + gap
         club = row.get("club") or {}
         badges = row.get("badges") or []
         images = []
@@ -360,15 +403,16 @@ class Feed:
             if x + size + name_space + admin_width > end:
                 break
             if isinstance(image, tuple):
-                x = self.badge(c, tag, x, y, *image) + gap
+                x = self.badge(x, y, *image) + gap
             else:
-                x = self.picture(c, tag, x, y, image) + gap
+                x = self.picture(x, y, image) + gap
         if admin:
             if admin_photo:
-                self.picture(c, tag, x, y, admin_photo)
+                self.picture(x, y, admin_photo)
             else:
-                c.create_oval(x, y-radius, x+2*radius, y+radius, fill="#F53369", outline="", tags=(tag, "feed"))
-                c.create_text(x+radius, y, text="管", font=self.font(13, True), fill="white", tags=(tag, "feed"))
+                self._painting.add("oval", (x, y-radius, x+2*radius, y+radius), "-fill", "#F53369", "-outline", "")
+                self._painting.add("text", (x+radius, y), "-anchor", "center", "-font", self.font(13, True),
+                                   "-fill", "white", "-text", "管")
             x += admin_width
         if comment:
             # 长昵称适当截短，通常首行至少能读到五个字的评论。
@@ -378,13 +422,13 @@ class Feed:
         if not request and club.get("name"):
             face = self.font(13, True)
             if x + face.measure(club["name"]) + self.px(85) <= name_end:
-                x = self.text(c, tag, x, y, club["name"], face, "#FF93AC") + self.px(7)
+                x = self.text(x, y, club["name"], face, "#FF93AC") + self.px(7)
         name = (row.get("name") or "观众").replace("\n", " ").replace("\r", " ")
         color = ui.WARN if request else _GIFT_NAME if gift else _COMMENT_NAME
-        return self.nickname(c, tag, x, y, name_end, name, color,
+        return self.nickname(x, y, name_end, name, color,
                              self.font(17 if gift or request else 18, True), limit=5 if request else None)
 
-    def nickname(self, c, tag, x, y, end, name, color, face, *, limit=None):
+    def nickname(self, x, y, end, name, color, face, *, limit=None):
         """先测量昵称的混排宽度，省略号只截断普通文字，不拆开组合表情。"""
         width, runs = 0, []
         for kind, text in fragments(name, {}):
@@ -408,18 +452,18 @@ class Feed:
                 if not photo:
                     count = _fit(face, text, end - x)
                     if count:
-                        x = self.text(c, tag, x, y, text[:count], face, color)
+                        x = self.text(x, y, text[:count], face, color)
                 break
             if photo:
-                self.picture(c, tag, x, y, photo)
+                self.picture(x, y, photo)
             else:
-                self.text(c, tag, x, y, text, face, color)
+                self.text(x, y, text, face, color)
             x += size
         if clipped:
-            x = self.text(c, tag, x, y, "…", face, color)
+            x = self.text(x, y, "…", face, color)
         return x
 
-    def body(self, c, tag, row, top):
+    def body(self, row, top):
         face, height = self.font(18, True), self.px(29)
         y, end = top + height // 2, self.w - self.pad
         if row["kind"] in ("like", "follow"):
@@ -434,12 +478,12 @@ class Feed:
                 reserve = gap + action_face.measure(action)
                 if end - self.pad - reserve >= self.px(43):
                     break
-            x = self.identity(c, tag, row, y, reserve)
-            self.text(c, tag, x + gap, y, action, action_face, "#FFA2BC" if like else ui.ACCENT)
+            x = self.identity(row, y, reserve)
+            self.text(x + gap, y, action, action_face, "#FFA2BC" if like else ui.ACCENT)
             return top + height
         emotes = row.get("emotes", {})
-        x = self.identity(c, tag, row, y)
-        x = self.text(c, tag, x, y, "：", face, _COMMENT_NAME)
+        x = self.identity(row, y)
+        x = self.text(x, y, "：", face, _COMMENT_NAME)
         for kind, text in fragments(row["text"], emotes):
             if kind == "break":
                 x, y = self.pad, y + height
@@ -448,16 +492,16 @@ class Feed:
             if kind == "image":
                 size = self.px(29)
                 photo = self._image(emotes[text], size, size)
-                if photo or emotes[text] in self._painting.pending:
+                if photo or (self._painting.pending and emotes[text] in self._painting.pending):
                     if x + size > end:
                         x, y = self.pad, y + height
                     if photo:
-                        self.picture(c, tag, x + (size - photo.width()) // 2, y, photo)
+                        self.picture(x + (size - photo.width()) // 2, y, photo)
                     else:
                         # 下载中留出与成图相同的方格，确认失败后才恢复原文。
                         center, r = x + size // 2, self.px(4)
-                        c.create_oval(center - r, y - r, center + r, y + r, fill=ui.LINE, outline="",
-                                      tags=(tag, "feed"))
+                        self._painting.add("oval", (center - r, y - r, center + r, y + r),
+                                           "-fill", ui.LINE, "-outline", "")
                     x += size + self.px(3)
                     continue
             elif kind == "emoji":
@@ -465,30 +509,29 @@ class Feed:
             if photo:
                 if x + photo.width() > end:
                     x, y = self.pad, y + height
-                x = self.picture(c, tag, x, y, photo) + self.px(3)
+                x = self.picture(x, y, photo) + self.px(3)
                 continue
             while text:
                 count = _fit(face, text, end - x)
                 if x == self.pad:
                     count = max(1, count)
                 if count:
-                    x = self.text(c, tag, x, y, text[:count], face, ui.TEXT)
+                    x = self.text(x, y, text[:count], face, ui.TEXT)
                     text = text[count:]
                 if text:
                     x, y = self.pad, y + height
         return y + height - height // 2
 
-    def gift(self, c, tag, row, origin):
+    def gift(self, row):
         """礼物信息共用一条中心线。先保留数量和总价，剩下的宽度由身份和礼物名分享。"""
         height = self.px(39)
-        y = origin + height // 2
+        y = height // 2
         left, top, r = self.px(8), self.px(2), self.px(7)
-        right, bottom = self.w - left, origin + height - top
-        top += origin
-        c.create_polygon(left+r, top, right-r, top, right, top, right, top+r,
-                         right, bottom-r, right, bottom, right-r, bottom, left+r, bottom,
-                         left, bottom, left, bottom-r, left, top+r, left, top,
-                         smooth=True, fill=_GIFT_BG, outline="", tags=(tag, "feed"))
+        right, bottom = self.w - left, height - top
+        self._painting.add("polygon", (left+r, top, right-r, top, right, top, right, top+r,
+                           right, bottom-r, right, bottom, right-r, bottom, left+r, bottom,
+                           left, bottom, left, bottom-r, left, top+r, left, top),
+                           "-smooth", True, "-fill", _GIFT_BG, "-outline", "")
 
         title = "送出" + " ".join(row["text"].splitlines())
         count = f'×{row["count"]}'
@@ -520,20 +563,20 @@ class Feed:
         # 给「送出」及前五个字优先留位。先缩短昵称，极窄栏仍保留昵称和数量。
         desired = min(face.measure(title[:7]), room - self.px(40))
         title_width = min(face.measure(title), max(face.measure("送出礼…"), room * 2 // 5, desired))
-        x = self.identity(c, tag, row, y, width - room + title_width)
+        x = self.identity(row, y, width - room + title_width)
         available = self.pad + room - x
         if face.measure(title) > available:
             title = title[:_fit(face, title, available - face.measure("…"))] + "…"
-        x = self.text(c, tag, x + gap, y, title, face, _GIFT_TEXT) + gap
+        x = self.text(x + gap, y, title, face, _GIFT_TEXT) + gap
         if icon:
-            x = self.picture(c, tag, x, y, icon) + gap
-        self.text(c, tag, x, y, count, face, _GIFT_TEXT)
+            x = self.picture(x, y, icon) + gap
+        self.text(x, y, count, face, _GIFT_TEXT)
         if price:
-            c.create_text(self.w - self.pad, y, text=price, font=price_face, anchor="e",
-                          fill="#E6AEBD", tags=(tag, "feed"))
+            self._painting.add("text", (self.w - self.pad, y), "-anchor", "e", "-font", price_face,
+                               "-fill", "#E6AEBD", "-text", price)
         return height
 
-    def request(self, c, tag, row, y):
+    def request(self, row, y):
         """右边的两笔金额共用一条基线，左侧身份只占用余下空间。"""
         width = self.w - 2 * self.pad
         total, amount = row["donor"].total, row["amount"]
@@ -549,30 +592,27 @@ class Feed:
             # 极窄视口遇到两笔十多位数的金额时，仍给昵称留位。
             cumulative, current = f"累计 {total:.3g}", f"本次 {amount:.3g}"
             reserve = face.measure(cumulative) + face.measure(current) + 2 * gap
-        self.identity(c, tag, row, y, reserve)
+        self.identity(row, y, reserve)
         end = self.w - self.pad
         for label, color in ((current, ui.MUTED), (cumulative, ui.ACCENT)):
-            c.create_text(end, y, text=label, anchor="e", font=face, fill=color, tags=(tag, "feed"))
+            self._painting.add("text", (end, y), "-anchor", "e", "-font", face, "-fill", color, "-text", label)
             end -= face.measure(label) + gap
 
         head = y + self.px(16)
         text, face = row["text"], self.font(21, True)
-        c.create_text(self.pad, head, text=text, anchor="nw", font=face, fill=ui.TEXT, tags=(tag, "feed"))
+        self._painting.add("text", (self.pad, head), "-anchor", "nw", "-font", face, "-fill", ui.TEXT, "-text", text)
         return head + (1 + text.count("\n")) * face.metrics("linespace") + self.px(10)
 
-    def row(self, c, tag, row, bottom):
-        # 常见的单行评论和整屏礼物可直接画在最终位置。折行、贴顶及动画仍由实测位置修正。
+    def row(self, row):
         kind = row["kind"]
         if kind in ("comment", "like", "follow"):
             gap = self.px(4)
-            origin = bottom - self.px(29) - 2 * gap
-            return origin, self.body(c, tag, row, origin + gap) + gap - origin
+            return self.body(row, gap) + gap
         if kind == "gift":
-            origin = bottom - self.px(39)
-            return origin, self.gift(c, tag, row, origin)
+            return self.gift(row)
         # 只有独立的送礼点歌清单使用分隔线和多行布局。
-        c.create_line(self.pad, 0, self.w - self.pad, 0, fill=ui.LINE, tags=(tag, "feed"))
-        return 0, self.request(c, tag, row, self.px(10) + self.px(12))
+        self._painting.add("line", (self.pad, 0, self.w - self.pad, 0), "-fill", ui.LINE)
+        return self.request(row, self.px(10) + self.px(12))
 
     def heading(self, c, kind, top, detail):
         gift = kind == "gift"
@@ -815,10 +855,11 @@ class Feed:
             ident = id(event)
             if ident in rows:
                 ident = (ident, i)
-            row = old.pop(ident, None)
-            if row is None or row.key != key:
-                if row:
-                    row.hide(c)
+            row = old.get(ident)
+            if row is not None and row.key == key:
+                del old[ident]
+            else:
+                # 连击、补图等也先留下旧图元，重新布局后按同一位置复用。
                 while f"row{slot}" in used_tags:
                     slot += 1
                 row = _Row(event, key, f"row{slot}")
@@ -827,11 +868,9 @@ class Feed:
             # 翻页时只保留已滚出视野的行高，回到可视区才重新创建图元。
             if row.index is None and (not row.height or total + row.height > wanted):
                 self._painting = row
-                origin, row.height = self.row(c, row.tag, event, floor + wanted - total)
+                row.height = self.row(event)
                 self._painting = None
-                row.y = origin - old_shift
                 row.index = i
-                c.addtag_withtag(f"event{i}", row.tag)
                 painted = True
             elif row.index is not None and row.index != i:
                 c.dtag(row.tag, f"event{row.index}")
@@ -840,11 +879,21 @@ class Feed:
             total += row.height
             if anchor is None and total >= limit + wanted:
                 break
-        for row in old.values():
-            row.hide(c)
         self._rows[kind] = rows
         heights = [r.height for r in rows.values()]
         positions, offset = placements(kind, heights, top, floor, wanted)
+        # 先按消息对象保留仍在屏上的行，余下的旧图元才能给同一位置的新消息使用。
+        spare = {r.index: r for r in old.values() if r.index is not None}
+        created = False
+        if painted:
+            for row, y in zip(rows.values(), positions):
+                if row.index is not None and not row.ids:
+                    if y >= floor or (kind == "request" and y + row.height <= top):
+                        row.hide(c)
+                    else:
+                        created |= row.draw(c, spare.pop(row.index, None), y, old_shift)
+        for row in spare.values():
+            row.hide(c)
         # 整栏评论暂时被演唱保护隐藏时，保留原阅读位置供解除保护后恢复。
         self.owner.offset[kind] = wanted if reading and not rows else offset
         if kind in ("comment", "admin") and (offset or reading):
@@ -899,7 +948,7 @@ class Feed:
                 c.create_text(self.pad, top + self.pad, anchor="nw", font=self.font(15),
                               fill=ui.MUTED, text=empty, width=self.w - 2 * self.pad, tags="heading")
             self.heading(c, kind, top, detail)
-        elif painted:
+        elif created:
             c.tag_raise("heading")
 
     def _slide(self, kind):

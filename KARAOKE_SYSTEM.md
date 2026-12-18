@@ -103,7 +103,7 @@ brief([`LiveRemote/UI_DESIGN.md`](LiveRemote/UI_DESIGN.md),已作历史 brief �
 
 **技术栈:Jetpack Compose**(声明式,贴合原型)。**演唱页卡拉OK数据已打通**:pc-service 增
 `GET /song/{mid}/karaoke`(`karaoke_data.py`,QRC 逐字时间轴 + `.note` 音高线归一化),手机切歌时拉一次喂
-`KaraokeStage` 渲染逐字高亮 + 音准块 + KTV 圆点。WS 的 `state` 快照提供 `k_pos`、`k_dur`、`k_title`、`k_key`、`k_vocal` 等状态，歌词和音高走 HTTP。
+`KaraokeStage` 渲染逐字高亮 + 音准块 + KTV 圆点。WS 的 `state` 快照提供 `k_pos`、`k_dur`、`k_title`、`k_key`、`k_vocal` 等状态，歌词和音高走 HTTP。电脑端在线程池读取和编码，按文件版本缓存最近使用的响应，正文最多 12 首且合计不超过 2 MiB。
 
 **为什么不用这两条更省事的路(踩过,记录在案):**
 - ❌ 浏览器源:抖音直播伴侣**没有**"浏览器"素材类型;窗口捕获普通浏览器是白底;且浏览器非前台会停动画。
@@ -121,6 +121,7 @@ brief([`LiveRemote/UI_DESIGN.md`](LiveRemote/UI_DESIGN.md),已作历史 brief �
 - **K歌播放器(`karaoke-player/player.py`,独立子进程)**:音频引擎(载歌/解密/WSOLA变调/原唱切换/
   输出声卡)+ 绿底黑描边逐字歌词/音高条/KTV圆点渲染,供直播伴侣窗口捕获+绿幕。由 pc-service 拉起、
   经 IPC 接收显隐、载歌、播停、升降调、原唱切换、定位及绿幕样式指令，回报进度和可见性。
+  伴奏与已加载的原唱按 int16 保存，生产线程按块归一化并保持连续变调状态。播放器以 `ended` 标记自然结束。唱完或跳过最后一首时，服务发送 `unload` 释放两轨。普通暂停和待唱保留当前曲。绿幕按画面变化范围更新，详见[播放器性能验证](karaoke-player/README.md#绿幕绘制与离屏压测)。
   **决策:播放器保持独立子进程(不并入 pc-service)**——因 pc-service 托盘是 pystray、独占主线程消息
   循环,与 Qt `QApplication.exec()` 冲突;且播放器音频引擎自带线程+sounddevice,天然隔离。
 - **手机 App（`LiveRemote`）**使用 Compose 界面。电脑直播模式由 `RemoteBackend` 连接 pc-service，手机直播模式由 `LocalBackend` 管理本机引擎与队列。

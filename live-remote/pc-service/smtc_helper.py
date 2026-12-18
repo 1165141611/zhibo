@@ -67,7 +67,13 @@ def main():
     #   现全程复用这一个 loop + 缓存的 MediaManager。
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
+    try:
+        _monitor(loop)
+    finally:
+        loop.close()
 
+
+def _monitor(loop):
     mgr = None
     retry_at = 0.0
 
@@ -92,7 +98,7 @@ def main():
     except Exception:
         pass
 
-    last_snap_at = 0.0
+    next_snap = 0.0
     last_full_emit_at = 0.0
     last_key = None
     while True:
@@ -100,7 +106,9 @@ def main():
         drained = False
         try:
             while True:
-                cmd = _cmd_q.get_nowait()
+                # 首条指令可立刻唤醒，空闲只等到下一次换歌采样。
+                cmd = (_cmd_q.get_nowait() if drained else
+                       _cmd_q.get(timeout=max(0.0, next_snap - time.monotonic())))
                 drained = True
                 try:
                     if _ensure_mgr() is not None:
@@ -114,8 +122,8 @@ def main():
         #    QQ 会把会话音量重置回 100,父进程要尽快知道去压回,越快炸响窗越短。进度(pos)类
         #    变化仍按每 1s 无条件重发一帧(防丢帧漂移,又不至于每 0.35s 刷屏)。
         now = time.monotonic()
-        if drained or now - last_snap_at >= 0.35:
-            last_snap_at = now
+        if drained or now >= next_snap:
+            next_snap = now + 0.35
             snap = None
             try:
                 if _ensure_mgr() is not None:
@@ -132,7 +140,6 @@ def main():
                 last_full_emit_at = now
                 if not _emit(json.dumps(snap if snap is not None else {})):
                     break
-        time.sleep(0.03)
 
 
 if __name__ == "__main__":

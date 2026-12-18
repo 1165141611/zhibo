@@ -30,6 +30,12 @@
 
 [看板使用说明与独立运行方式](live-remote/README.md#单屏看播windows可独立运行) · [场控技术说明与测试](live-remote/pc-service/dy_view/README.md)
 
+## 直播时的资源占用
+
+用直播伴侣推流、QQ 音乐播放背景音乐时，场控保留默认的「仅收互动」即可。预览由 Windows 桌面合成器直接显示。绿幕维持原有刷新节拍，静止时跳过重画。暂时不用看板可按 Esc，网页继续收取互动。曲库整库同步和在线音频分离适合放到直播前后。
+
+性能验证可分别运行[看板压测](live-remote/pc-service/dy_view/README.md#看板性能与离线压测)、[音频与绿幕压测](karaoke-player/README.md#音频内存与无声压测)或[联合压测](live-remote/pc-service/dy_view/README.md#看板与播放器联合压测)。合成数据不经过直播间和真实声卡。
+
 ## 各端分工
 
 | 目录 | 功能 | 文档 |

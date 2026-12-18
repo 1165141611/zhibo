@@ -27,6 +27,8 @@ from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from itertools import accumulate, pairwise
 
+# 本进程使用逐块音频运算，不需要 NumPy 为矩阵乘法常驻整机核数的线程。
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
@@ -89,7 +91,7 @@ def _prepare_song(arg, options, engine):
     if not isinstance(mid, str) or mid in ("", ".", "..") or os.path.basename(mid) != mid:
         raise ValueError("无效的歌曲 ID")
     try:
-        song = Song(song_dir_for(mid, options.library_dir, options.res_dir), mid)
+        song = Song(song_dir_for(mid, options.library_dir, options.res_dir), mid, compact=True)
         if not len(song.accompany()):
             raise ValueError("伴奏文件为空")
     except FileNotFoundError as exc:
@@ -241,6 +243,9 @@ class KaraokeWindow(QtWidgets.QWidget):
         self._title_card = None          # 标题卡 pixmap 缓存(歌名/原唱/演唱/字体 变时重建)
         self._title_dur = 0              # 本歌标题卡时长(ms;据首句起点算,load 时定)
         self._dot_y = None               # 音高游标当前 y(平滑滑动;None=未初始化,load 重置)
+        self._dot_moving = False
+        self._frame_key = None
+        self._frame_clock = None
 
         # 文字渲染缓存:整行预渲染成 QPixmap,每帧只 blit。不能每帧重建字形路径+描边
         # (那样一帧要 30ms+,GUI 线程占着 GIL,sounddevice 的 Python 回调抢不到 GIL
@@ -275,7 +280,7 @@ class KaraokeWindow(QtWidgets.QWidget):
         self._init_ui()
         self.timer = QtCore.QTimer(self)
         self.timer.setInterval(16)
-        self.timer.timeout.connect(self.update)
+        self.timer.timeout.connect(self._request_frame)
         self._hide_timer = QtCore.QTimer(self)
         self._hide_timer.setSingleShot(True)
         self._hide_timer.setTimerType(QtCore.Qt.TimerType.PreciseTimer)
@@ -353,8 +358,10 @@ class KaraokeWindow(QtWidgets.QWidget):
             self._song_vote_pix = None
         if any(k.startswith("fly_") and k not in ("fly_pos", "fly_duration", "fly_scale") for k in changed):
             self._fly.invalidate()
-        if changed and self.isVisible():
-            self.update()
+        if changed:
+            self._frame_key = None
+            if self.isVisible():
+                self.update()
 
     def _apply_style_command(self, name, arg):
         if name in VOTE_TEXT_LIMITS:
@@ -386,6 +393,49 @@ class KaraokeWindow(QtWidgets.QWidget):
             ms, lambda: setattr(self, "status_text", "") if self.status_text == text else None)
 
     # ---------------------------------------------------- 绘制
+    def _request_frame(self):
+        """保持原来的 16 ms 节拍。静态画面不提交重绘，运动时只更新相关区域。"""
+        if self.blank:
+            return
+        now = self.engine.current_ms()
+        sung = self._ever_played or self.engine.playing
+        in_title = sung and now < self._title_dur
+        title_alpha = self._title_alpha(now) if in_title else None
+        flying = bool(self._fly.active or self._fly.waiting)
+        # 开关、拖动、定位和叠层变化都要擦掉原位置。样式与内容替换也会主动失效。
+        key = (self.width(), self.height(), self.devicePixelRatioF(), self.bg_mode, self.font_idx,
+               self.show_pitch, sung, title_alpha, self.semitone, self.use_vocal, self.status_text,
+               self.show_setlist, self.setlist_y, self.show_gifts, self.gift_x, self.gift_y,
+               self._song_vote, self.song_vote_pos, flying, self.fly_pos)
+        # 开头标题完全显示时只需在计时换秒时刷新底部，渐变期间保留逐帧绘制。
+        clock = now // 1000 if in_title else now
+        moved = self._frame_clock != clock
+        self._frame_clock = clock
+        if key != self._frame_key:
+            self._frame_key = key
+            self.update()
+            return
+
+        dirty = QtGui.QRegion()
+        if self.show_setlist and self.setlist_titles:
+            dirty |= self._setlist_band(self.width()).toAlignedRect()
+        if flying:
+            area = self._fly.bounds(self)
+            if area is None:
+                # 首次出队或无空间时仍要让绘制时钟推进队列。
+                self.update()
+                return
+            dirty |= area.toAlignedRect().adjusted(-1, -1, 1, 1)
+        if moved or (sung and not in_title and self.show_pitch and self._dot_moving):
+            # 音准光晕、引导点、两行歌词和状态栏。进度不动时仍保留游标的阻尼滑动。
+            top = self._layout()[0]
+            if self._dot_y is not None:
+                # 歌词字号缩小时音准区会下移，滑动中的光标可能还在旧位置。
+                top = min(top, int(self._dot_y))
+            dirty |= self.rect().adjusted(0, max(0, top - 16), 0, 0)
+        if not dirty.isEmpty():
+            self.update(dirty)
+
     def paintEvent(self, e):
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.Antialiasing)
@@ -424,22 +474,25 @@ class KaraokeWindow(QtWidgets.QWidget):
         pitch_top, pitch_h, cy_top = self._layout()
         if self._fly.active or self._fly.waiting:
             self._fly.advance(self.fly_duration)
+        dirty = e.region()
+        lower = dirty.boundingRect().bottom() >= pitch_top - 16
         if in_title:
             self._draw_title_card(p, w, h, self._title_alpha(now))
-        elif not unsung:
+        elif not unsung and lower:
             if self.show_pitch:             # 音准线可显隐(手机遥控 + 缓存)
                 self._draw_pitch(p, 0, pitch_top, w, pitch_h, now)
             self._draw_lyrics(p, 0, cy_top, w, now)
         if self.show_setlist:               # 顶端滚动歌单(O 键;下边界=音轨顶,不覆盖)
             self._draw_setlist(p, w)
-        if self.show_gifts:                 # 礼物菜单(绿幕左侧竖排;独立拖动,pc-service 配置窗选礼物)
+        if self.show_gifts and self.gift_items:  # 礼物菜单
             self._draw_gifts(p, w, h)
         if self._song_vote is not None:
             self._draw_song_vote(p)
         if self._fly.active:
             self._fly.draw(p, self)
-        self._draw_status(p, w, h, now)
-        self._draw_hotkeys(p, w, h)
+        if lower:
+            self._draw_status(p, w, h, now)
+            self._draw_hotkeys(p, w, h)
 
     def _layout(self):
         """主题(音准带+两行歌词)底部锚定:落在最下方信息/快捷栏上方。返回 (pitch_top, pitch_h, cy_top)。"""
@@ -486,6 +539,7 @@ class KaraokeWindow(QtWidgets.QWidget):
         p.save()
         p.setClipRect(band)
         x = bx - off
+        visible = 0
         while x - self.PAD < right:
             first = max(0, bisect_right(starts, bx - x - self.PAD) - 1)
             for i in range(first, len(entries)):
@@ -495,19 +549,22 @@ class KaraokeWindow(QtWidgets.QWidget):
                 title, width = entries[i]
                 if not title or left + width + 2 * self.PAD <= bx:
                     continue
+                visible += 1
                 pix = tiles.get(title)
                 if pix is None:
                     ow = max(1, int(round(self.setlist_outline)))
                     pix = self._make_line_pixmap([(title, width)], self.font_small, self.COL_UNSUNG,
                                                 strokes=[(self.setlist_color, ow)])
                     tiles[title] = pix
-                    if len(tiles) > self.SETLIST_TILE_LIMIT:
-                        tiles.popitem(last=False)
                 else:
                     tiles.move_to_end(title)
                 p.drawPixmap(QtCore.QPointF(left, y), pix)
             x += period
         p.restore()
+        # 高 DPI 的长歌名位图较大，只保留当前一屏和少数相邻项。短歌名较多时相应放宽。
+        limit = min(self.SETLIST_TILE_LIMIT, max(8, visible + 3))
+        while len(tiles) > limit:
+            tiles.popitem(last=False)
 
     def set_setlist(self, titles):
         new = [str(t) for t in titles]
@@ -517,6 +574,7 @@ class KaraokeWindow(QtWidgets.QWidget):
                                             #   歌卡顿一下。pc-service 每次"点歌入队"都会重推一次歌单(内容
                                             #   其实没变,只是 plays 次数变了触发了曲库回调),故必须在此挡掉。
         self.setlist_titles = new
+        self._frame_key = None
         self._setlist_pix = None            # 内容变了才重建
 
     def _move_setlist(self, d):
@@ -684,6 +742,7 @@ class KaraokeWindow(QtWidgets.QWidget):
         if new == self.gift_items:
             return
         self.gift_items = new
+        self._frame_key = None
         self._gift_pix = None            # 内容变了才重建
 
     def _build_gift_pix(self):
@@ -819,6 +878,8 @@ class KaraokeWindow(QtWidgets.QWidget):
         blue = QtGui.QColor(80, 220, 255)            # 已唱=蓝(旋律高亮,暂沿用青)
         bar_h = self.PITCH_BAR_H
         min_width = 3
+        p.setPen(outline)
+        p.setBrush(white)
         # 边界向外取整，最终仍用像素坐标精确裁剪。
         left_ms = math.floor(now + (x - playhead) / ppms)
         right_ms = math.ceil(now + (x + w - playhead) / ppms)
@@ -830,8 +891,6 @@ class KaraokeWindow(QtWidgets.QWidget):
             ny = self._midi_to_y(n.midi, top, bh)
             rect = QtCore.QRectF(nx, ny - bar_h / 2, nw, bar_h)
             # 像歌词:底色全白 + 描边;播放头左侧(已唱)裁出来染蓝
-            p.setPen(outline)
-            p.setBrush(white)
             p.drawRoundedRect(rect, 3, 3)
             if nx < playhead:                        # 有已唱部分 → 染蓝到播放头
                 p.save()
@@ -850,6 +909,7 @@ class KaraokeWindow(QtWidgets.QWidget):
         - **演唱结束**(过了最后一个音符=没音准线了):**隐藏游标**(不再画)。"""
         if now > self._pitch_notes.last_end:         # 全部音符已过=演唱结束、没音准线 → 隐藏
             self._dot_y = None                       # 复位:下次(如 seek 回去)有音符时重新吸附
+            self._dot_moving = False
             return
         cur = self._pitch_notes.current(now)
         if cur is not None:                          # 有音符:轻阻尼滑向音高
@@ -863,6 +923,7 @@ class KaraokeWindow(QtWidgets.QWidget):
         else:
             self._dot_y += (target - self._dot_y) * damp
         dy = self._dot_y
+        self._dot_moving = abs(target - dy) > .001
         thick = bar_h + self.PITCH_OW                # 音准线总粗
         r_dot = thick * 0.65                         # 直径≈1.3×总粗,稍大于音准线粗细
         glow_r = r_dot * 2.6
@@ -1009,6 +1070,10 @@ class KaraokeWindow(QtWidgets.QWidget):
         """预计算每行的槽位与"乐句起点":大空档(≥PHRASE_GAP)后回到上排(0),句内左右交替。
         这样一段的首句总在上排(顺读)、句内两行永远异槽(不重叠)、起唱不跳位。"""
         lines = self.song.lines
+        # 时间有序的歌词可直接二分定位。异常倒序或长句跨越短句时保留原逐行查找规则。
+        self._line_starts = ([line.start for line in lines]
+                             if all(a.start <= b.start and a.end <= b.end for a, b in pairwise(lines))
+                             else None)
         self._line_slot = [0] * len(lines)     # 0=上行/左对齐,1=下行/右对齐
         self._line_pstart = [False] * len(lines)   # 是否新乐句起点(大空档后)
         for i, ln in enumerate(lines):
@@ -1036,11 +1101,18 @@ class KaraokeWindow(QtWidgets.QWidget):
 
         # 当前活跃行(唱中或刚唱完 300ms 内)
         cur = None
-        for i, ln in enumerate(lines):
-            if ln.start <= now < ln.end + 300:
-                cur = i
-            elif ln.start > now:
-                break
+        if self._line_starts is not None:
+            nxt = bisect_right(self._line_starts, now)
+            if nxt and now < lines[nxt - 1].end + 300:
+                cur = nxt - 1
+        else:
+            nxt = len(lines)
+            for i, ln in enumerate(lines):
+                if ln.start > now:
+                    nxt = i
+                    break
+                if now < ln.end + 300:
+                    cur = i
 
         if cur is not None:
             cy, align = pos(cur)
@@ -1052,8 +1124,7 @@ class KaraokeWindow(QtWidgets.QWidget):
             return
 
         # 无活跃行:即将唱的行 nxt(+同乐句后一行)提前显示;前奏显歌名;前奏/长间奏给圆点
-        nxt = next((i for i, ln in enumerate(lines) if ln.start > now), None)
-        if nxt is None:
+        if nxt == len(lines):
             return
         remain = lines[nxt].start - now
         gap = (lines[nxt].start if nxt == 0
@@ -1212,7 +1283,7 @@ class KaraokeWindow(QtWidgets.QWidget):
                        strokes=[(self.lyric_color, max(1, int(round(self.lyric_outline))))]),
                    "hi": None, "font": font}
             self._word_cache[key] = ent
-            while len(self._word_cache) > 8:     # 有界,防整首歌驻留(本机内存紧)
+            while len(self._word_cache) > 4:     # 当前两行和刚唱过的两行，避免高 DPI 下长期驻留
                 del self._word_cache[next(iter(self._word_cache))]
         return ent
 
@@ -1261,20 +1332,27 @@ class KaraokeWindow(QtWidgets.QWidget):
     def _draw_status(self, p, w, h, now):
         key = "%+d" % self.semitone if self.semitone else "原调"
         src = "原唱" if self.use_vocal else "伴奏"
-        tip = "[%s] 调:%s 音源:%s  %d:%02d/%d:%02d" % (
-            self.song.title, key, src,
-            int(now // 60000), int(now // 1000) % 60,
-            int(self.song.duration_ms() // 60000),
-            int(self.song.duration_ms() // 1000) % 60)
+        tip = "[%s] 调:%s 音源:%s  " % (self.song.title, key, src)
         if self.status_text:
             tip = self.status_text + "   " + tip
+        # 秒数跳动只重建数字，避免每秒重复栅格化整个中文歌名、调式和音源。
+        stamp = int(now // 1000), int(self.song.duration_ms() // 1000)
         if self._status_cache is None or self._status_cache[0] != tip:
-            fm = QtGui.QFontMetrics(self.font_status)   # 文案变了(约1次/秒)才重渲染
-            self._status_cache = (tip, self._make_line_pixmap(
-                [(tip, fm.horizontalAdvance(tip))], self.font_status,
-                QtGui.QColor(230, 230, 230), 3))
-        p.drawPixmap(QtCore.QPointF(10 - self.PAD, h - 26 - self.PAD),
-                     self._status_cache[1])
+            offset = QtGui.QFontMetrics(self.font_status).horizontalAdvance(tip)
+            label = self._make_line_pixmap([(tip, offset)], self.font_status, QtGui.QColor(230, 230, 230), 3)
+            self._status_cache = (tip, label, offset, None, None)
+        _, label, offset, old, clock = self._status_cache
+        # Windows 常见的 125% / 150% / 175% 缩放下，分段位图起点对齐物理像素；
+        # 把余量放在数字位图内部，保持字形与整行绘制时相同的亚像素位置。
+        pad = offset % 4 if offset * self._cache_dpr % 1 else 0
+        if stamp != old:
+            text = "%d:%02d/%d:%02d" % (*divmod(stamp[0], 60), *divmod(stamp[1], 60))
+            width = QtGui.QFontMetrics(self.font_status).horizontalAdvance(text)
+            clock = self._make_line_pixmap([("", pad), (text, width)], self.font_status, QtGui.QColor(230, 230, 230), 3)
+            self._status_cache = (tip, label, offset, stamp, clock)
+        x, y = 10 - self.PAD, h - 26 - self.PAD
+        p.drawPixmap(QtCore.QPointF(x, y), label)
+        p.drawPixmap(QtCore.QPointF(x + offset - pad, y), clock)
 
     def _draw_hotkeys(self, p, w, h):
         """右下角快捷键提示,与左下播放信息同款(font_status + 白字黑描边)。两行,叠在状态栏上方
@@ -1354,7 +1432,7 @@ class KaraokeWindow(QtWidgets.QWidget):
         def _work():
             buf = None
             try:
-                buf = load_pcm(song.kongsinger_path)
+                buf = load_pcm(song.kongsinger_path, compact=True)
             except Exception as e:
                 print("[VOCAL] 加载失败", e, flush=True)
             self.vocal_loaded.emit(song, buf)
@@ -1421,6 +1499,8 @@ class KaraokeWindow(QtWidgets.QWidget):
         self._status_cache = None
         self._title_card = None              # 换歌:标题卡(歌名/原唱)作废,重建
         self._dot_y = None                   # 换歌:音高游标复位(下次绘制吸附到目标)
+        self._dot_moving = False
+        self._frame_key = None
         self.engine.load(self.accompany)     # 换源、归位到0、清调、暂停
         self.smtc.set_song(song.title, song.artist, song.duration_ms() / 1000)
         if song.mid:
@@ -1440,6 +1520,7 @@ class KaraokeWindow(QtWidgets.QWidget):
             st = {"pos": round(self.engine.current_ms()),
                   "dur": round(self.song.duration_ms()),
                   "playing": bool(self.engine.playing),
+                  "ended": self.engine.ended is True,
                   "audio_error": self.audio_error,
                   "key": self.semitone, "vocal": self.use_vocal,
                   "vol": self.engine.volume_pct, "pitch": self.show_pitch,
@@ -1584,6 +1665,7 @@ class KaraokeWindow(QtWidgets.QWidget):
 
     def showEvent(self, e):
         super().showEvent(e)
+        self._frame_key = None
         self.timer.start()
         self._report_vis(True)
 
@@ -1643,7 +1725,7 @@ def main():
         if not os.path.exists(os.path.join(default_dir, MID)):
             print("找不到默认歌曲:", os.path.join(default_dir, MID))
             return
-        song = Song(default_dir, MID)
+        song = Song(default_dir, MID, compact=True)
     win = KaraokeWindow(song, publish_smtc=not options.no_smtc, service_mode=options.hidden,
                         output_name=options.output_name, device=options.device)
     if options.hidden:
@@ -1668,6 +1750,8 @@ def main():
                 win.set_playing(True)
             elif c == "pause":
                 win.set_playing(False)
+            elif c == "unload":
+                win.begin_load()
             elif c == "playpause":
                 win.set_playing(not win.engine.is_playing())
             elif c == "seek" and arg is not None:
@@ -1766,6 +1850,7 @@ def main():
             elif c == "performer" and arg is not None:
                 win.performer = arg
                 win._title_card = None          # 重建标题卡
+                win._frame_key = None
             # 父进程(pc-service)退出/崩溃 → stdin 关闭,本播放器自退,避免成为关不掉的孤儿
             elif c == "__quit__":
                 try:

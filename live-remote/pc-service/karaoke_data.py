@@ -6,7 +6,10 @@ import os
 import re
 import sys
 import json
+import stat
+import threading
 import zlib
+from collections import OrderedDict
 
 import config
 
@@ -14,21 +17,34 @@ sys.path.append(config.KARAOKE_DIR)
 import tripledes  # noqa: E402
 
 _QRC_KEY = b"!@#)(*$%123ZXC!@!@#)(NHL"
-_CACHE = {}   # mid -> payload dict(解析结果缓存,曲库不变则复用)
+# 只保留可直接回送手机的 UTF-8 字节，不让整库同步留下所有逐字字典和音符。
+_MAX_SONGS = 12
+_MAX_BYTES = 2 * 1024 * 1024
+_CACHE = OrderedDict()  # mid -> (来源及文件版本, JSON 字节)
+_cache_lock = threading.Lock()
+_parse_lock = threading.Lock()
 
 _LINE_RE = re.compile(r"\[(\d+),(\d+)\](.*)")
 _WORD_RE = re.compile(r"(.*?)\((\d+),(\d+)\)")
 
 
-def _song_dir(mid):
-    """优先永久曲库,回退 WeSing 缓存 Res。"""
-    lib = os.path.join(config.KARAOKE_LIBRARY_DIR, mid)
-    if os.path.isfile(os.path.join(lib, mid + ".qrc")):
-        return lib
-    res = os.path.join(config.WESING_RES_DIR, mid)
-    if os.path.isfile(os.path.join(res, mid + ".qrc")):
-        return res
-    return None
+def _stamp(path):
+    try:
+        info = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    if stat.S_ISREG(info.st_mode):
+        return info.st_mtime_ns, info.st_size, info.st_ino
+
+
+def _source(mid):
+    """优先永久曲库，回退 WeSing 缓存。重导、补音准或修改副歌都要使旧版失效。"""
+    for root in (config.KARAOKE_LIBRARY_DIR, config.WESING_RES_DIR):
+        directory = os.path.join(root, mid)
+        qrc = _stamp(os.path.join(directory, mid + ".qrc"))
+        if qrc is not None:
+            return (directory, qrc, _stamp(os.path.join(directory, mid + ".note")),
+                    _stamp(os.path.join(directory, "meta.json")))
 
 
 def _qrc_decrypt(raw: bytes) -> str:
@@ -51,7 +67,8 @@ def _qrc_decrypt(raw: bytes) -> str:
 
 def _load_lines(qrc_path):
     """→ [{start,end,chars:[{text,start,dur}]}](逐字,绝对 ms)。"""
-    xml = _qrc_decrypt(open(qrc_path, "rb").read())
+    with open(qrc_path, "rb") as f:
+        xml = _qrc_decrypt(f.read())
     m = re.search(r'LyricContent="(.*?)"\s*/>', xml, re.S)
     content = m.group(1) if m else xml
     lines = []
@@ -102,16 +119,7 @@ def _load_chorus(song_dir):
         return []
 
 
-def song_karaoke(mid):
-    """返回 {mid, lines, notes:[{start,dur,pitch0..1}], chorus:[[s,e]...]} 或 None(找不到 QRC)。
-    lines/notes 供手机演唱页;chorus 为副歌区间标注(原供已移除的自动切镜,现暂无消费方,保留字段)。"""
-    if not mid:
-        return None
-    if mid in _CACHE:
-        return _CACHE[mid]
-    d = _song_dir(mid)
-    if d is None:
-        return None
+def _parse_song(mid, d):
     try:
         lines = _load_lines(os.path.join(d, mid + ".qrc"))
     except Exception:
@@ -125,6 +133,51 @@ def song_karaoke(mid):
         span = (his - los) or 1
         notes = [{"start": s, "dur": du, "pitch": round((mi - los) / span, 3)}
                  for (s, du, mi) in raw_notes]
-    payload = {"mid": mid, "lines": lines, "notes": notes, "chorus": _load_chorus(d)}
-    _CACHE[mid] = payload
-    return payload
+    return {"mid": mid, "lines": lines, "notes": notes, "chorus": _load_chorus(d)}
+
+
+def _lookup(mid):
+    source = _source(mid)
+    with _cache_lock:
+        cached = _CACHE.get(mid)
+        if cached is not None:
+            if cached[0] == source:
+                _CACHE.move_to_end(mid)
+                return source, cached[1]
+            del _CACHE[mid]
+    return source, None
+
+
+def song_karaoke_json(mid):
+    """缓存命中不等其它歌曲解析，冷读串行合并，避免多台手机同时重复解同一首歌。"""
+    if not mid:
+        return None
+    source, body = _lookup(mid)
+    if body is not None or source is None:
+        return body
+    with _parse_lock:
+        # 等锁时可能已有别的请求填好缓存，或者曲库已重新导入。
+        for _ in range(2):
+            source, body = _lookup(mid)
+            if body is not None or source is None:
+                return body
+            data = _parse_song(mid, source[0])
+            if source != _source(mid):
+                continue  # 读取期间文件有变，不能缓存不同版本拼出的歌词和音准。
+            if data is None:
+                return None
+            body = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+            if len(body) <= _MAX_BYTES:
+                with _cache_lock:
+                    size = sum(len(value) for _, value in _CACHE.values())
+                    while _CACHE and (len(_CACHE) >= _MAX_SONGS or size + len(body) > _MAX_BYTES):
+                        size -= len(_CACHE.popitem(last=False)[1][1])
+                    _CACHE[mid] = source, body
+            return body
+    return None
+
+
+def song_karaoke(mid):
+    """保留字典接口，调用方修改结果不影响后续请求。缺少或无法解析 QRC 时返回 None。"""
+    body = song_karaoke_json(mid)
+    return json.loads(body) if body is not None else None

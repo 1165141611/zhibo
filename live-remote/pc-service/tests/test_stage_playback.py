@@ -7,9 +7,9 @@ from unittest.mock import Mock, patch
 import server
 
 
-def frame(playing, error="", *, pos=30):
+def frame(playing, error="", *, pos=30, **extra):
     return "STATE " + json.dumps(dict(mid="song", pos=pos, dur=9000, playing=playing,
-                                     key=0, vocal=False, title="测试", artist="", audio_error=error))
+                                     key=0, vocal=False, title="测试", artist="", audio_error=error, **extra))
 
 
 class StagePlaybackTests(unittest.TestCase):
@@ -47,6 +47,43 @@ class StagePlaybackTests(unittest.TestCase):
             server._player_reader(self.proc)
         self.assertEqual(observed, [False])
         server._player_send.assert_not_called()
+
+    def test_last_song_is_unloaded_only_on_end_or_skip(self):
+        with patch.object(server, "_queue", []), patch.object(server, "_sync_queue_state"):
+            server._now_mid = "song"
+            self.proc.stdout = [frame(True), frame(False, pos=2000), frame(True), frame(False, pos=9000)]
+            server._player_reader(self.proc)
+            server._player_send.assert_called_once_with("unload")
+            self.assertIsNone(server._now_mid)
+            server._player_send.reset_mock()
+            server._now_mid = "song"
+            server.k_clear()
+            server._player_send.assert_not_called()
+            server.k_play_next()
+            server._player_send.assert_called_once_with("unload")
+            self.assertIsNone(server._now_mid)
+
+    def test_pause_in_final_800ms_retains_audio_until_natural_end(self):
+        with patch.object(server, "_queue", []), patch.object(server, "_sync_queue_state"):
+            server._now_mid = "song"
+            self.proc.stdout = [frame(True, pos=8500, ended=False), frame(False, pos=8800, ended=False)]
+            server._player_reader(self.proc)
+            server._player_send.assert_not_called()
+            self.assertEqual(server._now_mid, "song")
+            # 末尾恢复播放的时间可能短于 500ms，来不及上报中间的播放帧。
+            self.proc.stdout = [frame(False, pos=8850, ended=True), frame(False, pos=8850, ended=True)]
+            server._player_reader(self.proc)
+            server._player_send.assert_called_once_with("unload")
+
+    def test_repeated_end_report_cannot_skip_same_track_queued_again(self):
+        with patch.object(server, "_queue", ["song", "other"]), patch.object(server, "_sync_queue_state"), \
+                patch.object(server, "_player_load") as load:
+            server._now_mid = "song"
+            self.proc.stdout = [frame(True), frame(False, ended=True), frame(False, ended=True),
+                                frame(False, pos=0, ended=False)]
+            server._player_reader(self.proc)
+            load.assert_called_once_with("song")
+            self.assertEqual(server._queue, ["other"])
 
     def test_restart_clears_playback_but_old_process_cannot_stop_new_one(self):
         server.STATE.update(k_playing=True, player_visible=True)

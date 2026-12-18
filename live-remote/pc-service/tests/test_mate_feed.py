@@ -1088,6 +1088,9 @@ class CanvasTests(_CanvasCase):
                          viewer="a", gift_id="463", source="dy-bot", snapshot=False,
                          unit_price=1, count=1, _gift_at=at, gift_image=URL+"heart"))
             self.owner.draw()
+            if at == 4:
+                before_combo = right.find_withtag("event0")
+        self.assertEqual(right.find_withtag("event0"), before_combo)
         self.assertEqual(len(self.owner.events["gift"]), 2)
         for i, count in enumerate((2, 1)):
             self.assert_gift_line(f"event{i}")
@@ -1290,6 +1293,57 @@ class CanvasTests(_CanvasCase):
         self.assertIsNone(art.on_ready)
         art.close.assert_not_called()
         self.assertFalse(c.find_all())
+
+    def test_bulk_replacements_keep_canvas_ids_without_stale_content(self):
+        left, right = self.owner.panels.values()
+        original = None
+        for batch in range(30):
+            for kind, events in self.owner.events.items():
+                events.clear()
+                for i in range(60):
+                    events.append(dict(kind=kind, name=f"观众{batch:02}", text=f"内容{i:02}",
+                                       count=batch + 1, unit_price=3, gift_image=URL+"heart",
+                                       badges=[URL+"grade", URL+"fans"]))
+            self.owner.draw()
+            current = [c.find_withtag("feed") for c in (left, right)]
+            if original is None:
+                original = current
+            self.assertEqual(current, original)
+            for c in (left, right):
+                self.assertIn(f"观众{batch:02}", self.labels(c, "event0"))
+                self.assertLess(c.find_all().index(c.find_withtag("feed")[-1]),
+                                c.find_all().index(c.find_withtag("heading")[0]))
+            self.assertIn(f"×{batch + 1}", self.labels(right, "event0"))
+            self.assertIn(f"{3 * (batch + 1)} 抖币", self.labels(right, "event0"))
+
+    def test_reused_rows_match_fresh_layout_after_content_geometry_and_icon_changes(self):
+        for kind in self.owner.events:
+            self.event(kind, "原始")
+            self.event(kind, "内容")
+        self.owner.draw()
+        left, right = self.owner.panels.values()
+        same_shape = [c.find_withtag("event0") for c in (left, right)]
+        icon = tk.PhotoImage(master=self.owner.root, width=30, height=22)
+        self.feed.art.get.return_value = icon
+        for kind, events in self.owner.events.items():
+            events.clear()
+            self.event(kind, "跨行长评论" * 12 if kind == "comment" else "玫瑰", is_admin=True)
+            self.event(kind, "新消息")
+            events[0]["name"] = "花花 $[1]"
+        self.owner.draw()
+        self.assertEqual(same_shape, [c.find_withtag("event0") for c in (left, right)])
+        self.assertNotIn(self.icon, self.feed.images)
+
+        def snapshot():
+            return [(c.type(item), c.coords(item),
+                     c.itemcget(item, "image" if c.type(item) == "image" else "fill"),
+                     c.itemcget(item, "text") if c.type(item) == "text" else "")
+                    for c in (left, right) for tag in ("event0", "event1") for item in c.find_withtag(tag)]
+
+        reused = snapshot()
+        self.feed.reset_room()
+        self.owner.draw()
+        self.assertEqual(reused, snapshot())
 
     def test_full_columns_reuse_items_and_bound_active_rows(self):
         for n in range(80):

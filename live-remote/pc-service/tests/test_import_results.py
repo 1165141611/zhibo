@@ -4,6 +4,7 @@ import threading
 import tkinter as tk
 import unittest
 from unittest.mock import Mock, patch
+from tkinter import ttk
 
 import desktop_theme as ui
 from import_results import ImportPage
@@ -28,6 +29,45 @@ class ImportResultsTest(unittest.TestCase):
             dict(mid="C", title="旧曲", artist="歌手", mtime=3, in_library=True),
         ]
         self.table.append(self.songs)
+
+    def test_online_import_loads_on_first_tab_selection_and_only_once(self):
+        import server
+        root = self.page.master
+        pending = concurrent.futures.Future()
+        background = Mock(return_value=pending)
+        new_window = tk.Toplevel
+
+        def hidden(parent):
+            window = new_window(parent)
+            window.withdraw()
+            return window
+
+        with patch("tkinter.Toplevel", hidden), patch.multiple(
+                server, _ui_root=root, _scan_root=None, _ui_post=lambda fn: fn(),
+                _schedule_dialog_focus=Mock(), _tk_win_close_guard=Mock(),
+                _window_background=background):
+            server._open_scan_window()
+            window = server._scan_root
+            self.addCleanup(window.destroy)
+            nb = next(c for c in window.winfo_children() if isinstance(c, ttk.Notebook))
+            root.update()
+            background.assert_not_called()
+            nb.select(1)
+            root.update()
+            online = nb.nametowidget(nb.tabs()[1]).winfo_children()[0]
+            self.assertTrue(online.busy)
+            nb.select(0)
+            root.update()
+            nb.select(1)
+            root.update()
+            background.assert_called_once()
+            module = Mock()
+            module.logged_in.return_value = False
+            pending.set_result(module)
+            root.after(140, root.quit)
+            root.mainloop()
+            self.assertFalse(online.busy)
+            module.logged_in.assert_called_once()
 
     def test_keep_edits_and_hidden_checks_across_sort_and_filter(self):
         t = self.table

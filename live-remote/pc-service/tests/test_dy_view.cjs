@@ -167,6 +167,33 @@ test('表情目录命中立即传递评论，不扫描网页或等待补图', as
   assert.equal(scans, 1);
 });
 
+test('连续未知表情只扫描一次，增量补图后仍可开启下一轮', async () => {
+  let scans = 0, observe;
+  class Watch {
+    constructor(fn) { observe = fn; }
+    observe() {}
+    disconnect() { observe = null; }
+  }
+  const document = {querySelectorAll: () => { scans++; return []; }};
+  const { window, messages } = page('/123456', undefined, true, bundle, document, Watch);
+  const socket = new window.WebSocket('wss://synthetic.douyin.com/webcast/im/push/v2/');
+  for (let i = 1; i <= 1000; i++)
+    socket.receive(Uint8Array.from(bytes(8, chat(BigInt(i), i % 2 ? '[看]' : '[听]'))));
+  await nextTurn();
+  assert.equal(messages.filter(m => m.event?.type === 'chat').length, 1000);
+  assert.equal(scans, 1);
+  const img = {matches:()=>true, alt:'看', src:cdn+'look.png'};
+  observe([{addedNodes:[{nodeType:1, childElementCount:1, querySelectorAll:()=>[img]}]}]);
+  window.chrome.webview.hostMessage({data:{knownStickers:['[听]']}});
+  assert.equal(observe, null);
+  assert.equal(messages.filter(m => m.event?.type === 'emotes').length, 1);
+  socket.receive(Uint8Array.from(bytes(8, chat(1001n, '[新]'))));
+  await nextTurn();
+  window.chrome.webview.hostMessage({data:{knownStickers:['[新]']}});
+  assert.equal(scans, 2);
+  assert.equal(observe, null);
+});
+
 test('表情图片晚于推送出现时保留顺序并回收观察器', async () => {
   const document = {querySelectorAll: () => []};
   let observe, ended = false;

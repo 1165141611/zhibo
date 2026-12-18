@@ -104,8 +104,11 @@
       return icons.size >= 16 || tokens.every(t => icons.has(t));
     };
     if (complete()) return;
-    for (const img of document.querySelectorAll(selector)) capture(img);
-    if (complete() || typeof MutationObserver === 'undefined') return;
+    // 等待期间观察器已持续收集新增表情，刷同一批未知表情时不必逐条重扫整个页面。
+    if (!observer) {
+      for (const img of document.querySelectorAll(selector)) capture(img);
+      if (complete() || typeof MutationObserver === 'undefined') return;
+    }
     for (const text of tokens) {
       if (!icons.has(text) && !waiting.has(text) && waiting.size < 128)
         waiting.set(text, Date.now() + 30000);
@@ -118,7 +121,8 @@
           for (const el of record.addedNodes) {
             if (el.nodeType !== 1) continue;
             capture(el);
-            for (const img of el.querySelectorAll('img[alt]')) capture(img);
+            if (el.childElementCount)
+              for (const img of el.querySelectorAll('img[alt]')) capture(img);
           }
         }
         updateStickers();

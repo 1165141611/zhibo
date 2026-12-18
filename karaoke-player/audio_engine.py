@@ -20,11 +20,18 @@ SR = 44100
 FEED = 4096       # 每次喂给管线的 source 样本数
 
 
+def _source_buffer(samples):
+    """保留整轨 PCM16。历史调用者传入的归一化浮点数组仍按 float32 使用。"""
+    data = np.asarray(samples)
+    return np.ascontiguousarray(data, None if data.dtype == np.int16 else np.float32)
+
+
 class AudioEngine:
     def __init__(self, buffer: np.ndarray, device=None, start_stream=True, output_name=""):
-        self.source = np.ascontiguousarray(buffer, np.float32)
+        self.source = _source_buffer(buffer)
         self.semitones = 0
         self.playing = False
+        self.ended = False  # 仅在输出队列自然耗尽时置位，暂停或定位到尾部不算结束
         self.xruns = 0
         self._vol_pct = 100       # 音量档位 0..100(=手机媒体音量%);换歌不重置
         self._gain = 1.0          # 实际增益 = 感知曲线(_vol_pct);回调用它,float 赋值原子免锁
@@ -114,11 +121,14 @@ class AudioEngine:
                 tsm.set_speed(speed)
                 cur_speed = speed
             end = min(pos + FEED, len(src))
-            block = np.ascontiguousarray(src[pos:end])
+            block = src[pos:end]
+            pcm16 = block.dtype == np.int16
+            if pcm16:
+                block = np.multiply(block, 1.0 / 32768, dtype=np.float32)
             B = end - pos
 
             if semi == 0:
-                commit = block.copy()
+                commit = block if pcm16 else block.copy()
             else:
                 # 连续喂入 WSOLA(维护状态),收集拉伸输出
                 reader = ArrayReader(np.ascontiguousarray(block.T))
@@ -177,25 +187,34 @@ class AudioEngine:
                 self._pending = np.zeros((0, 2), np.float32)
                 self._pending_gen = gen
             buf = self._pending
-            # 从队列取够 frames
-            while len(buf) < frames:
-                try:
-                    g, chunk = self._q.get_nowait()
-                except queue.Empty:
-                    break
-                self._feed.notify()
-                if g != gen:
-                    continue
-                buf = np.concatenate([buf, chunk], axis=0) if len(buf) else chunk
-            take = min(frames, len(buf))
-            if take:
-                outdata[:take] = buf[:take] * self._gain
+            # 跨变调块时直接写到设备缓冲，避免拼接余量及为增益分配临时数组。
+            gain = self._gain
+            take = 0
+            while take < frames:
+                if not len(buf):
+                    try:
+                        g, chunk = self._q.get_nowait()
+                    except queue.Empty:
+                        break
+                    self._feed.notify()
+                    if g != gen:
+                        continue
+                    buf = chunk
+                n = min(frames - take, len(buf))
+                dest = outdata[take:take + n]
+                if gain == 1.0:
+                    dest[:] = buf[:n]
+                else:
+                    np.multiply(buf[:n], gain, out=dest)
+                take += n
+                buf = buf[n:]
             if take < frames:
                 outdata[take:] = 0
-            self._pending = buf[take:]
+            self._pending = buf
             self._out += take
             # 结束判断
             if take == 0 and self._prod_pos >= len(self.source) and self._q.empty():
+                self.ended = True
                 self.playing = False
 
     # ---------------------------------------------------- 控制接口
@@ -209,7 +228,7 @@ class AudioEngine:
 
     def toggle(self):
         with self._lock:
-            if self._base + self._out >= len(self.source):
+            if self.ended or self._base + self._out >= len(self.source):
                 self._reset_to(0)
             self.playing = not self.playing
             self._feed.notify()
@@ -217,7 +236,7 @@ class AudioEngine:
     def set_playing(self, playing):
         """绝对设置播放/暂停(供 IPC play/pause)。"""
         with self._lock:
-            if playing and self._base + self._out >= len(self.source):
+            if playing and (self.ended or self._base + self._out >= len(self.source)):
                 self._reset_to(0)
             self.playing = bool(playing)
             self._feed.notify()
@@ -257,7 +276,7 @@ class AudioEngine:
     def load(self, source):
         """载入新歌:换源、归位到 0、清调、暂停。"""
         with self._lock:
-            self.source = np.ascontiguousarray(source, np.float32)
+            self.source = _source_buffer(source)
             self.semitones = 0
             self.playing = False
             self._reset_to(0)
@@ -268,12 +287,13 @@ class AudioEngine:
     def swap_buffer(self, new_buf):
         with self._lock:
             cur = self._base + self._out
-            self.source = np.ascontiguousarray(new_buf, np.float32)
+            self.source = _source_buffer(new_buf)
             self._reset_to(min(cur, len(self.source)))
 
     def _reset_to(self, frame, *, seek=False):
         """锁内调用:跳到 source 帧,清队列/pending,时钟归位。"""
         self._gen += 1
+        self.ended = False
         self._base = frame
         # 切调和切原唱只刷新管线，保留最近的定位下限。换歌、重播归零。
         self._seek_floor = frame if seek else min(self._seek_floor, frame)

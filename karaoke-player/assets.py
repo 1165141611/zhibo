@@ -155,8 +155,8 @@ from wesing_pcm_key import PCM_XOR_KEY
 _KEY = np.frombuffer(PCM_XOR_KEY, dtype=np.uint8)
 
 
-def load_pcm(pcm_path: str, decrypt: bool = True) -> np.ndarray:
-    """加密PCM → 解密 → float32 数组 shape (N, 2),范围 [-1,1]。"""
+def load_pcm(pcm_path: str, decrypt: bool = True, *, compact=False) -> np.ndarray:
+    """默认返回归一化 float32。实时播放保留原生 int16，仅在生产者喂块时归一化。"""
     raw = np.fromfile(pcm_path, dtype=np.uint8)
     if decrypt:
         # 直接在输入缓冲上广播，避免为长歌额外复制整段密钥流与中间 PCM。
@@ -168,7 +168,10 @@ def load_pcm(pcm_path: str, decrypt: bool = True) -> np.ndarray:
     samples = raw.view(SAMPLE_DTYPE)
     if samples.size % CHANNELS:
         samples = samples[: samples.size - (samples.size % CHANNELS)]
-    stereo = samples.reshape(-1, CHANNELS).astype(np.float32)
+    stereo = samples.reshape(-1, CHANNELS)
+    if compact:
+        return stereo
+    stereo = stereo.astype(np.float32)
     stereo *= 1.0 / 32768
     return stereo
 
@@ -186,8 +189,9 @@ def save_wav(path: str, audio: np.ndarray, sr: int = SAMPLE_RATE):
 
 # ---------------------------------------------------------------- 一首歌打包
 class Song:
-    def __init__(self, res_dir: str, mid: str, qrc_path: str = None):
+    def __init__(self, res_dir: str, mid: str, qrc_path: str = None, *, compact=False):
         self.mid = mid
+        self._compact = compact
         base = os.path.join(res_dir, mid, mid)  # Res\<mid>\<mid>_*
         self.accompany_path = base + "_accompany.pcm"
         self.kongsinger_path = base + "_kongsinger.pcm"
@@ -227,7 +231,7 @@ class Song:
 
     def accompany(self) -> np.ndarray:
         if self._accompany is None:
-            self._accompany = load_pcm(self.accompany_path)
+            self._accompany = load_pcm(self.accompany_path, compact=self._compact)
         return self._accompany
 
     def duration_ms(self):
